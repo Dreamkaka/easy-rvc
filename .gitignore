@@ -1,0 +1,12 @@
+/target/
+.venv/
+env/
+__pycache__/
+*.pyc
+engine/rvc/models/embedders/contentvec/
+engine/rvc/models/predictors/*.pt
+engine/rvc/models/predictors/*.onnx
+models/
+sounds/
+drivers/
+*.log
