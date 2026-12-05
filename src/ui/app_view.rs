@@ -3,18 +3,28 @@ use crate::config::{AppConfig, CloseAction, F0Method, LatencyMode};
 use crate::engine_bridge::{EngineBridge, EngineTelemetry, ModelLoadState, StartEngineParams};
 use crate::gpu_monitor::{GpuMonitor, GpuStats};
 use crate::i18n::{LanguageSetting, Strings};
-use crate::scanner::{scan_models, scan_sounds, SoundClip, VoiceModel};
+use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
-use crate::ui::theme::{Palette, ThemeMode};
+use crate::ui::theme::{self, ThemeMode};
 use crate::ui::tray::{TrayAction, TrayController};
 use crate::win_audio::{
     AudioEnvironment, apply_recording_route, capture_recording_route, hide_window,
-    inspect_audio_environment, launch_vbcable_installer, launch_vbcable_organizer,
-    open_folder, open_url, set_vbcable_render_visible, show_window,
+    inspect_audio_environment, launch_vbcable_installer, launch_vbcable_organizer, open_folder,
+    open_url, set_vbcable_render_visible, show_window,
 };
-use gpui::{
-    div, px, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window,
+use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::sidebar::{Sidebar, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::{
+    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, Subscription, Styled, Window, div, px, rgba,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
@@ -111,6 +121,15 @@ pub struct EasyRvcApp {
     pub close_dialog_remember: bool,
     pub allow_real_close: bool,
     pub banner_notice: Option<(String, bool)>,
+
+    // gpui-kit interactive component states
+    pub model_search_input: Entity<InputState>,
+    pub model_search_query: String,
+    pub pitch_slider: Entity<SliderState>,
+    pub gate_slider: Entity<SliderState>,
+    pub sfx_vol_slider: Entity<SliderState>,
+    pub index_rate_slider: Entity<SliderState>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EasyRvcApp {
@@ -132,8 +151,9 @@ impl EasyRvcApp {
             config.save();
         }
 
+        theme::apply_theme(config.theme_mode, Some(window), cx);
+
         let audio_env = inspect_audio_environment();
-        // Keep the internal virtual speaker hidden while standing by so the Windows volume list stays clean.
         if audio_env.has_vbcable() {
             let _ = set_vbcable_render_visible(false);
         }
@@ -143,6 +163,103 @@ impl EasyRvcApp {
         let tray = TrayController::new();
         let hotkeys = GlobalHotkeyListener::start();
         let hwnd_raw = Self::extract_hwnd(window);
+
+        let initial_strings = Strings::new(config.language.resolve());
+        let initial_pitch = config.pitch_for_model(config.selected_model_path.as_deref()) as f32;
+        let initial_threshold = config.threshold_db;
+        let initial_sfx_vol = (config.sfx_volume * 100.0).round();
+        let initial_index_rate = (config.index_rate * 100.0).round();
+
+        let model_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(initial_strings.t(
+                "搜索声音模型名称...",
+                "Search voice models...",
+            ))
+        });
+
+        let pitch_slider = cx.new(|_| {
+            SliderState::new()
+                .min(-24.0)
+                .max(24.0)
+                .step(1.0)
+                .default_value(initial_pitch)
+        });
+        let gate_slider = cx.new(|_| {
+            SliderState::new()
+                .min(-75.0)
+                .max(-10.0)
+                .step(1.0)
+                .default_value(initial_threshold)
+        });
+        let sfx_vol_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(initial_sfx_vol)
+        });
+        let index_rate_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(5.0)
+                .default_value(initial_index_rate)
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(
+            &model_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.model_search_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &pitch_slider,
+            |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(val) => {
+                    this.set_pitch_internal(val.end().round() as i32, false, cx);
+                }
+                SliderEvent::Release(val) => {
+                    this.set_pitch_internal(val.end().round() as i32, true, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &gate_slider,
+            |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(val) => {
+                    this.set_threshold_db_internal(val.end().round(), false, cx);
+                }
+                SliderEvent::Release(val) => {
+                    this.set_threshold_db_internal(val.end().round(), true, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &sfx_vol_slider,
+            |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(val) => {
+                    this.set_sfx_volume_internal(val.end() / 100.0, false, cx);
+                }
+                SliderEvent::Release(val) => {
+                    this.set_sfx_volume_internal(val.end() / 100.0, true, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &index_rate_slider,
+            |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(val) => {
+                    this.set_index_rate_internal(val.end() / 100.0, false, cx);
+                }
+                SliderEvent::Release(val) => {
+                    this.set_index_rate_internal(val.end() / 100.0, true, cx);
+                }
+            },
+        ));
 
         let view_entity = cx.entity().clone();
         window.on_window_should_close(cx, move |_window, cx| {
@@ -187,15 +304,18 @@ impl EasyRvcApp {
             close_dialog_remember: true,
             allow_real_close: false,
             banner_notice: recovery_error.map(|error| (error, true)),
+            model_search_input,
+            model_search_query: String::new(),
+            pitch_slider,
+            gate_slider,
+            sfx_vol_slider,
+            index_rate_slider,
+            _subscriptions: subscriptions,
         }
     }
 
     pub fn strings(&self) -> Strings {
         Strings::new(self.config.language.resolve())
-    }
-
-    pub fn palette(&self) -> Palette {
-        Palette::from_mode(self.config.theme_mode)
     }
 
     fn extract_hwnd(window: &Window) -> isize {
@@ -246,8 +366,12 @@ impl EasyRvcApp {
             let label = model_load_label(snap.model_load, s);
             self.tray.set_model_status(label);
             if snap.model_load == ModelLoadState::Failed {
-                self.banner_notice = Some((snap.model_error.clone().unwrap_or_else(|| label.into()), true));
-            } else if snap.model_load == ModelLoadState::Ready && self.active_tab != ActiveTab::Home {
+                self.banner_notice = Some((
+                    snap.model_error.clone().unwrap_or_else(|| label.into()),
+                    true,
+                ));
+            } else if snap.model_load == ModelLoadState::Ready && self.active_tab != ActiveTab::Home
+            {
                 self.banner_notice = Some((label.into(), false));
             }
         }
@@ -320,7 +444,11 @@ impl EasyRvcApp {
             return true;
         }
 
-        if self.pending_audio_start.as_ref().is_some_and(|start| start.can_route(telemetry)) {
+        if self
+            .pending_audio_start
+            .as_ref()
+            .is_some_and(|start| start.can_route(telemetry))
+        {
             let start = self.pending_audio_start.take().expect("pending audio start");
             if let Err(error) = self.route_microphone(start.cable_capture_id) {
                 self.banner_notice = Some((error, true));
@@ -403,7 +531,7 @@ impl EasyRvcApp {
         self.perform_clean_exit(cx);
     }
 
-    pub fn toggle_quick_theme(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_quick_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let currently_dark = self.config.theme_mode.is_dark();
         self.config.theme_mode = if currently_dark {
             ThemeMode::Light
@@ -411,18 +539,30 @@ impl EasyRvcApp {
             ThemeMode::Dark
         };
         self.config.save();
+        theme::apply_theme(self.config.theme_mode, Some(window), cx);
         cx.notify();
     }
 
-    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         self.config.theme_mode = mode;
         self.config.save();
+        theme::apply_theme(mode, Some(window), cx);
         cx.notify();
     }
 
-    pub fn set_language(&mut self, lang: LanguageSetting, cx: &mut Context<Self>) {
+    pub fn set_language(
+        &mut self,
+        lang: LanguageSetting,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.config.language = lang;
         self.config.save();
+        let s = self.strings();
+        let placeholder = s.t("搜索声音模型名称...", "Search voice models...");
+        self.model_search_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
         cx.notify();
     }
 
@@ -442,24 +582,38 @@ impl EasyRvcApp {
             .pitch_for_model(self.config.selected_model_path.as_deref())
     }
 
-    pub fn set_pitch(&mut self, pitch: i32, cx: &mut Context<Self>) {
+    fn set_pitch_internal(&mut self, pitch: i32, persist: bool, cx: &mut Context<Self>) {
         let clamped = pitch.clamp(-24, 24);
         let key = self.config.selected_model_path.clone();
         self.config.set_pitch_for_model(key.as_deref(), clamped);
-        self.config.save();
+        if persist {
+            self.config.save();
+        }
         if self.enabled {
             self.engine.update_live(json!({ "pitch": clamped }));
         }
         cx.notify();
     }
 
-    pub fn select_model(&mut self, pth_path: String, cx: &mut Context<Self>) {
+    pub fn set_pitch(&mut self, pitch: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = pitch.clamp(-24, 24);
+        self.set_pitch_internal(clamped, true, cx);
+        self.pitch_slider.update(cx, |slider, cx| {
+            slider.set_value(clamped as f32, window, cx);
+        });
+    }
+
+    pub fn select_model(&mut self, pth_path: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.config.selected_model_path.as_deref() == Some(&pth_path) {
             return;
         }
         self.config.flush_selected_model_sidecar();
         self.config.selected_model_path = Some(pth_path);
         self.config.save();
+        let pitch = self.current_pitch() as f32;
+        self.pitch_slider.update(cx, |slider, cx| {
+            slider.set_value(pitch, window, cx);
+        });
         if self.enabled {
             self.start_voice_pipeline(true, cx);
         }
@@ -478,14 +632,24 @@ impl EasyRvcApp {
         cx.notify();
     }
 
-    pub fn set_index_rate(&mut self, rate: f32, cx: &mut Context<Self>) {
+    fn set_index_rate_internal(&mut self, rate: f32, persist: bool, cx: &mut Context<Self>) {
         let clamped = rate.clamp(0.0, 1.0);
         self.config.index_rate = clamped;
-        self.config.save();
+        if persist {
+            self.config.save();
+        }
         if self.enabled {
             self.engine.update_live(json!({ "index_rate": clamped }));
         }
         cx.notify();
+    }
+
+    pub fn set_index_rate(&mut self, rate: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = rate.clamp(0.0, 1.0);
+        self.set_index_rate_internal(clamped, true, cx);
+        self.index_rate_slider.update(cx, |slider, cx| {
+            slider.set_value((clamped * 100.0).round(), window, cx);
+        });
     }
 
     pub fn set_latency_mode(&mut self, mode: LatencyMode, cx: &mut Context<Self>) {
@@ -500,36 +664,47 @@ impl EasyRvcApp {
         cx.notify();
     }
 
-    pub fn reset_engine_defaults(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_engine_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.strings();
         self.config.reset_engine_defaults();
         self.config.save();
+        let rate_pct = (self.config.index_rate * 100.0).round();
+        self.index_rate_slider.update(cx, |slider, cx| {
+            slider.set_value(rate_pct, window, cx);
+        });
         if self.enabled {
             self.start_voice_pipeline(true, cx);
         }
         self.banner_notice = Some((
-            s.t(
-                "已恢复默认配置。",
-                "Restored default settings.",
-            )
-            .into(),
+            s.t("已恢复默认配置。", "Restored default settings.")
+                .into(),
             false,
         ));
         cx.notify();
     }
 
-    pub fn set_threshold_db(&mut self, db: f32, cx: &mut Context<Self>) {
+    fn set_threshold_db_internal(&mut self, db: f32, persist: bool, cx: &mut Context<Self>) {
         let clamped = db.clamp(-75.0, -10.0);
         self.config.threshold_db = clamped;
-        self.config.save();
+        if persist {
+            self.config.save();
+        }
         if self.enabled || self.telemetry.running {
             self.engine.update_live(json!({ "threshold_db": clamped }));
         }
         cx.notify();
     }
 
-    pub fn toggle_vad(&mut self, cx: &mut Context<Self>) {
-        self.config.vad_enabled = !self.config.vad_enabled;
+    pub fn set_threshold_db(&mut self, db: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = db.clamp(-75.0, -10.0);
+        self.set_threshold_db_internal(clamped, true, cx);
+        self.gate_slider.update(cx, |slider, cx| {
+            slider.set_value(clamped, window, cx);
+        });
+    }
+
+    pub fn set_vad_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.vad_enabled = enabled;
         self.config.save();
         if self.enabled || self.telemetry.running {
             self.engine
@@ -538,8 +713,8 @@ impl EasyRvcApp {
         cx.notify();
     }
 
-    pub fn toggle_monitor(&mut self, cx: &mut Context<Self>) {
-        self.config.monitor_enabled = !self.config.monitor_enabled;
+    pub fn set_monitor_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.monitor_enabled = enabled;
         self.config.save();
         if self.enabled || self.telemetry.running {
             self.engine
@@ -548,16 +723,18 @@ impl EasyRvcApp {
         cx.notify();
     }
 
-    pub fn set_sfx_volume(&mut self, vol: f32, cx: &mut Context<Self>) {
+    fn set_sfx_volume_internal(&mut self, vol: f32, persist: bool, cx: &mut Context<Self>) {
         let clamped = vol.clamp(0.0, 1.0);
         self.config.sfx_volume = clamped;
-        self.config.save();
+        if persist {
+            self.config.save();
+        }
         self.engine.update_live(json!({ "sfx_volume": clamped }));
         cx.notify();
     }
 
-    pub fn toggle_sfx_monitor(&mut self, cx: &mut Context<Self>) {
-        self.config.sfx_monitor = !self.config.sfx_monitor;
+    pub fn set_sfx_monitor(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.sfx_monitor = enabled;
         self.config.save();
         self.engine
             .update_live(json!({ "sfx_monitor": self.config.sfx_monitor }));
@@ -586,7 +763,7 @@ impl EasyRvcApp {
         cx.notify();
     }
 
-    pub fn rescan_models(&mut self, cx: &mut Context<Self>) {
+    pub fn rescan_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.strings();
         self.models = scan_models(Path::new(&self.config.models_dir));
         let still_exists = self
@@ -601,6 +778,10 @@ impl EasyRvcApp {
                 .first()
                 .map(|m| m.pth_path.to_string_lossy().to_string());
             self.config.save();
+            let pitch = self.current_pitch() as f32;
+            self.pitch_slider.update(cx, |slider, cx| {
+                slider.set_value(pitch, window, cx);
+            });
         }
         self.banner_notice = Some((
             if s.is_zh() {
@@ -635,7 +816,7 @@ impl EasyRvcApp {
         open_folder(&self.config.soundpad_dir);
     }
 
-    pub fn pick_models_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn pick_models_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.strings();
         if let Some(dir) = rfd::FileDialog::new()
             .set_title(s.t("选择声音模型目录", "Select Voice Models Folder"))
@@ -643,7 +824,7 @@ impl EasyRvcApp {
         {
             self.config.models_dir = dir.to_string_lossy().to_string();
             self.config.save();
-            self.rescan_models(cx);
+            self.rescan_models(window, cx);
         }
     }
 
@@ -689,7 +870,8 @@ impl EasyRvcApp {
             let restore = self.cleanup_audio_and_restore_mic();
             self.enabled = false;
             self.telemetry = self.engine.snapshot();
-            self.tray.set_model_status(model_load_label(self.telemetry.model_load, s));
+            self.tray
+                .set_model_status(model_load_label(self.telemetry.model_load, s));
             self.banner_notice = Some(match restore {
                 Ok(()) => (s.t("已关闭变声。", "Voice changer stopped.").into(), false),
                 Err(error) => (error, true),
@@ -745,7 +927,8 @@ impl EasyRvcApp {
 
         if enable_rvc && chosen_mic.is_none() {
             self.banner_notice = Some((
-                s.t("未找到可用的麦克风，请检查设备连接。", "No microphone found.").into(),
+                s.t("未找到可用的麦克风，请检查设备连接。", "No microphone found.")
+                    .into(),
                 true,
             ));
             cx.notify();
@@ -756,14 +939,22 @@ impl EasyRvcApp {
             cx.notify();
             return;
         }
-        if !self.audio_env.render_devices.iter().any(|endpoint| endpoint.id == vb_render.id) {
+        if !self
+            .audio_env
+            .render_devices
+            .iter()
+            .any(|endpoint| endpoint.id == vb_render.id)
+        {
             if let Err(error) = set_vbcable_render_visible(true) {
                 self.banner_notice = Some((error, true));
                 cx.notify();
                 return;
             }
         }
-        let monitor_dev = self.audio_env.default_physical_speaker().map(|d| d.name.clone());
+        let monitor_dev = self
+            .audio_env
+            .default_physical_speaker()
+            .map(|d| d.name.clone());
 
         let (model_path, index_path) = if enable_rvc {
             if let Some(m) = self.selected_model() {
@@ -802,7 +993,8 @@ impl EasyRvcApp {
 
         let started = self.engine.start_stream(params);
         self.telemetry = self.engine.snapshot();
-        self.tray.set_model_status(model_load_label(self.telemetry.model_load, s));
+        self.tray
+            .set_model_status(model_load_label(self.telemetry.model_load, s));
         let Ok(request_id) = started else {
             self.pending_audio_start = None;
             self.enabled = false;
@@ -918,174 +1110,138 @@ impl EasyRvcApp {
         restore
     }
 
-    fn render_sidebar(&self, p: Palette, s: Strings, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, s: Strings, cx: &mut Context<Self>) -> impl IntoElement {
         let vb_ok = self.audio_env.has_vbcable();
-        let nav_items = [
-            (ActiveTab::Home, "●", s.t("变声", "Voice")),
-            (ActiveTab::Soundpad, "♪", s.t("音效板", "Soundpad")),
-            (ActiveTab::Settings, "⚙", s.t("设置", "Settings")),
-        ];
+        let is_dark = cx.theme().is_dark();
+        let voice_ready = self.telemetry.model_load == ModelLoadState::Ready;
+        let success_color = cx.theme().success;
+        let primary_color = cx.theme().primary;
+        let primary_fg = cx.theme().primary_foreground;
+        let fg_color = cx.theme().foreground;
+        let muted_fg = cx.theme().muted_foreground;
 
-        div()
-            .w(px(180.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(p.bg_sidebar)
-            .border_r(px(0.5))
-            .border_color(p.border)
-            .flex()
-            .flex_col()
-            .justify_between()
-            .p(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.0))
-                            // Wordmark
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .pt(px(4.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(13.0))
-                                    .text_color(p.accent_fg)
-                                    .child("R"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .text_color(p.text_primary)
-                                    .child("Easy-RVC"),
-                            ),
-                    )
-                    // Clean vertical nav
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .children(nav_items.into_iter().map(|(tab, icon, label)| {
-                                let active = self.active_tab == tab;
-                                div()
-                                    .id(("sidebar-nav", tab as usize))
-                                    .px(px(10.0))
-                                    .py(px(9.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .bg(if active { p.accent } else { p.bg_sidebar })
-                                    .border(px(0.5))
-                                    .border_color(if active { p.accent } else { p.bg_sidebar })
-                                    .text_color(if active {
-                                        p.accent_fg
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .hover(|st| if active { st } else { st.bg(p.bg_hover) })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.active_tab = tab;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(16.0))
-                                            .flex()
-                                            .justify_center()
-                                            .text_size(px(12.0))
-                                            .text_color(if active {
-                                                p.accent_fg
-                                            } else if tab == ActiveTab::Home
-                                                && self.telemetry.model_load == ModelLoadState::Ready
-                                            {
-                                                p.success_text
-                                            } else {
-                                                p.text_muted
-                                            })
-                                            .child(icon),
-                                    )
-                                    .child(div().text_size(px(13.0)).child(label))
-                            })),
-                    ),
-            )
-            // Bottom quick controls
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .pt(px(12.0))
-                    .border_t(px(0.5))
-                    .border_color(p.border)
-                    .child(
-                        div()
-                            .id("sidebar-theme-toggle")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(8.0))
-                            .bg(p.bg_card)
-                            .border(px(0.5))
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .hover(|st| st.bg(p.bg_hover))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_quick_theme(cx);
-                            }))
-                            .child(if p.is_dark {
-                                s.t("🌙 深色", "🌙 Dark")
-                            } else {
-                                s.t("☀ 浅色", "☀ Light")
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_muted)
-                                    .child(s.t("切换", "Switch")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.0))
-                            .text_color(if vb_ok { p.text_secondary } else { p.warning })
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .bg(if vb_ok { p.success } else { p.warning }),
-                            )
-                            .child(if vb_ok {
-                                s.t("虚拟麦正常", "Virtual Mic OK")
-                            } else {
-                                s.t("需装虚拟麦", "Need VB-CABLE")
-                            }),
-                    ),
-            )
+        let mut home_item = SidebarMenuItem::new(s.t("实时变声", "Voice Changer"))
+            .icon(IconName::Mic)
+            .active(self.active_tab == ActiveTab::Home)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_tab = ActiveTab::Home;
+                cx.notify();
+            }));
+        if voice_ready {
+            home_item = home_item.suffix(move |_, _| {
+                div().size(px(8.0)).rounded_full().bg(success_color)
+            });
+        }
+
+        let soundpad_item = SidebarMenuItem::new(s.t("音效板", "Soundpad"))
+            .icon(IconName::Music)
+            .active(self.active_tab == ActiveTab::Soundpad)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_tab = ActiveTab::Soundpad;
+                cx.notify();
+            }));
+
+        let settings_item = SidebarMenuItem::new(s.t("设置", "Settings"))
+            .icon(IconName::Settings)
+            .active(self.active_tab == ActiveTab::Settings)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_tab = ActiveTab::Settings;
+                cx.notify();
+            }));
+
+        let menu = SidebarMenu::new()
+            .child(home_item)
+            .child(soundpad_item)
+            .child(settings_item);
+
+        let header = SidebarHeader::new().child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(10.0))
+                .py(px(4.0))
+                .child(
+                    div()
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(primary_color)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::AudioWaveform)
+                                .size(px(16.0))
+                                .text_color(primary_fg),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg_color)
+                                .child("Easy-RVC"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(muted_fg)
+                                .child(s.t("实时 AI 变声器", "Realtime Voice AI")),
+                        ),
+                ),
+        );
+
+        let footer = SidebarFooter::new().child(
+            v_flex()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    Button::new("sidebar-theme-toggle")
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .icon(if is_dark { IconName::Moon } else { IconName::Sun })
+                        .label(if is_dark {
+                            s.t("深色外观 · 切换", "Dark · Switch")
+                        } else {
+                            s.t("浅色外观 · 切换", "Light · Switch")
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_quick_theme(window, cx);
+                        })),
+                )
+                .child(if vb_ok {
+                    Tag::success()
+                        .outline()
+                        .small()
+                        .rounded_full()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(Icon::new(IconName::Check).size(px(12.0)))
+                                .child(s.t("虚拟麦正常", "Virtual Mic OK")),
+                        )
+                } else {
+                    Tag::warning()
+                        .outline()
+                        .small()
+                        .rounded_full()
+                        .child(s.t("需安装 VB-CABLE", "Need VB-CABLE"))
+                }),
+        );
+
+        Sidebar::new("main-sidebar")
+            .w(px(208.0))
+            .collapsible(false)
+            .header(header)
+            .footer(footer)
+            .child(menu)
     }
 
-    fn render_telemetry_bar(&self, p: Palette, s: Strings) -> impl IntoElement {
+    fn render_telemetry_bar(&self, s: Strings, cx: &Context<Self>) -> impl IntoElement {
         let model_or_gpu = self
             .selected_model()
             .map(|m| m.display_name.clone())
@@ -1097,7 +1253,7 @@ impl EasyRvcApp {
             LatencyMode::Balanced => "280ms",
             LatencyMode::Quality => "440ms",
         };
-        let engine_spec = format!("{} / {}", self.config.f0_method.short_label(), latency_tag);
+        let engine_spec = format!("{} · {}", self.config.f0_method.short_label(), latency_tag);
 
         let model_vram_text = if self.telemetry.model_load.is_loading() {
             s.t("模型显存 加载中", "Model VRAM ...").into()
@@ -1128,14 +1284,14 @@ impl EasyRvcApp {
                 )
             } else {
                 format!(
-                    "Total {:.0}% ({:.1}/{:.0}G)",
+                    "VRAM {:.0}% ({:.1}/{:.0}G)",
                     self.gpu_stats.vram_pct,
                     self.gpu_stats.vram_used_gb,
                     self.gpu_stats.vram_total_gb
                 )
             }
         } else {
-            s.t("总显存 --", "Total --").into()
+            s.t("总显存 --", "VRAM --").into()
         };
 
         let infer_text = match self.telemetry.model_load {
@@ -1152,243 +1308,186 @@ impl EasyRvcApp {
 
         let gpu_text = format!("GPU {:.0}%", self.gpu_stats.gpu_util_pct);
         let model_vram_active = self.telemetry.model_vram_mb > 0.5;
+        let is_failed = self.telemetry.model_load == ModelLoadState::Failed;
 
-        div()
+        h_flex()
+            .w_full()
             .px(px(16.0))
-            .py(px(9.0))
-            .bg(p.bg_card)
-            .border_t(px(0.5))
-            .border_color(p.border)
-            .flex()
+            .py(px(8.0))
+            .bg(cx.theme().sidebar)
+            .border_t_1()
+            .border_color(cx.theme().border)
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .overflow_hidden()
-            // Model and engine settings
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(p.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
                             .child(model_or_gpu),
                     )
                     .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(p.text_muted)
+                        Tag::secondary()
+                            .outline()
+                            .xsmall()
                             .child(engine_spec),
                     ),
             )
-            // Right: Model VRAM pill + Total GPU VRAM pill + Inference ms (amber) + GPU util % (green)
             .child(
-                div()
+                h_flex()
                     .flex_shrink_0()
-                    .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    // Dedicated RVC model VRAM capsule (highlighted when loaded)
+                    .gap(px(6.0))
                     .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(3.0))
+                        (if model_vram_active {
+                            Tag::primary().outline()
+                        } else {
+                            Tag::secondary().outline()
+                        })
+                        .xsmall()
+                        .rounded_full()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(Icon::new(IconName::Cpu).size(px(11.0)))
+                                .child(model_vram_text),
+                        ),
+                    )
+                    .child(
+                        Tag::secondary()
+                            .outline()
+                            .xsmall()
                             .rounded_full()
-                            .bg(if model_vram_active { p.accent_soft } else { p.bg_pill })
-                            .border(px(0.5))
-                            .border_color(if model_vram_active { p.accent } else { p.border })
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .text_color(if model_vram_active {
-                                p.accent_text
-                            } else {
-                                p.text_secondary
-                            })
-                            .child("◈")
-                            .child(model_vram_text),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(Icon::new(IconName::Gauge).size(px(11.0)))
+                                    .child(total_vram_text),
+                            ),
                     )
-                    // System total VRAM capsule
                     .child(
-                        div()
-                            .px(px(9.0))
-                            .py(px(3.0))
+                        (if is_failed {
+                            Tag::danger().outline()
+                        } else {
+                            Tag::warning().outline()
+                        })
+                        .xsmall()
+                        .rounded_full()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(Icon::new(IconName::Clock).size(px(11.0)))
+                                .child(infer_text),
+                        ),
+                    )
+                    .child(
+                        Tag::success()
+                            .outline()
+                            .xsmall()
                             .rounded_full()
-                            .bg(p.bg_pill)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .child("◐")
-                            .child(total_vram_text),
-                    )
-                    // Inference latency in warm gold/amber
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(if self.telemetry.model_load == ModelLoadState::Failed {
-                                p.danger_text
-                            } else {
-                                p.amber
-                            })
-                            .child("◷")
-                            .child(infer_text),
-                    )
-                    // GPU utilization in crisp green
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(p.success_text)
-                            .child("⚡")
-                            .child(gpu_text),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(Icon::new(IconName::Zap).size(px(11.0)))
+                                    .child(gpu_text),
+                            ),
                     ),
             )
     }
 
-    fn render_close_dialog(
-        &self,
-        p: Palette,
-        s: Strings,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_close_dialog(&self, s: Strings, cx: &mut Context<Self>) -> impl IntoElement {
         let remember = self.close_dialog_remember;
+        let backdrop = if cx.theme().is_dark() {
+            rgba(0x000000B3)
+        } else {
+            rgba(0x00000066)
+        };
+
         div()
             .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(p.modal_backdrop)
+            .inset_0()
+            .bg(backdrop)
             .flex()
             .items_center()
             .justify_center()
             .child(
-                div()
-                    .w(px(400.0))
+                v_flex()
+                    .w(px(420.0))
                     .p(px(22.0))
-                    .rounded(px(14.0))
-                    .bg(p.bg_card)
-                    .border(px(0.5))
-                    .border_color(p.border_strong)
-                    .flex()
-                    .flex_col()
+                    .rounded(cx.theme().radius_lg)
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
                     .gap(px(14.0))
                     .child(
                         div()
-                            .text_size(px(15.0))
-                            .text_color(p.text_primary)
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
                             .child(s.t("关闭窗口", "Close Window")),
                     )
                     .child(
                         div()
                             .text_size(px(13.0))
-                            .text_color(p.text_secondary)
+                            .text_color(cx.theme().muted_foreground)
                             .child(s.t(
                                 "要收进右下角托盘继续在后台变声，还是直接退出并恢复原麦克风？",
                                 "Minimize to system tray to keep running, or exit and restore your microphone?",
                             )),
                     )
                     .child(
-                        div()
-                            .id("close-remember-checkbox")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_dialog_remember = !this.close_dialog_remember;
+                        Checkbox::new("close-remember-checkbox")
+                            .checked(remember)
+                            .label(s.t("记住我的选择，下次不再提示", "Remember my choice"))
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.close_dialog_remember = *checked;
                                 cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .rounded(px(4.0))
-                                    .border(px(0.5))
-                                    .border_color(if remember { p.accent } else { p.border_strong })
-                                    .bg(if remember { p.accent } else { p.bg_input })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .text_color(p.accent_fg)
-                                    .child(if remember { "✓" } else { "" }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_secondary)
-                                    .child(s.t(
-                                        "记住我的选择，下次不再提示",
-                                        "Remember my choice",
-                                    )),
-                            ),
+                            })),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
+                        h_flex()
+                            .w_full()
                             .justify_end()
                             .gap(px(8.0))
                             .mt(px(4.0))
                             .child(
-                                div()
-                                    .id("btn-close-cancel")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.bg_subtle)
-                                    .text_size(px(13.0))
-                                    .text_color(p.text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|st| st.bg(p.bg_hover))
+                                Button::new("btn-close-cancel")
+                                    .ghost()
+                                    .label(s.t("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_close_dialog = false;
                                         cx.notify();
-                                    }))
-                                    .child(s.t("取消", "Cancel")),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("btn-close-exit")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.danger_soft)
-                                    .text_size(px(13.0))
-                                    .text_color(p.danger_text)
-                                    .cursor_pointer()
+                                Button::new("btn-close-exit")
+                                    .danger()
+                                    .label(s.t("直接退出", "Exit"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_close_exit(cx);
-                                    }))
-                                    .child(s.t("直接退出", "Exit")),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("btn-close-tray")
-                                    .px(px(14.0))
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.accent)
-                                    .text_size(px(13.0))
-                                    .text_color(p.accent_fg)
-                                    .cursor_pointer()
+                                Button::new("btn-close-tray")
+                                    .primary()
+                                    .label(s.t("最小化到后台", "Minimize to Tray"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_close_minimize(cx);
-                                    }))
-                                    .child(s.t("最小化到后台", "Minimize to Tray")),
+                                    })),
                             ),
                     ),
             )
@@ -1397,54 +1496,33 @@ impl EasyRvcApp {
 
 impl Render for EasyRvcApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
         let s = self.strings();
 
         let content = match self.active_tab {
-            ActiveTab::Home => self.render_home_tab(p, s, cx).into_any_element(),
-            ActiveTab::Soundpad => self.render_soundpad_tab(p, s, cx).into_any_element(),
-            ActiveTab::Settings => self.render_settings_tab(p, s, cx).into_any_element(),
+            ActiveTab::Home => self.render_home_tab(s, cx).into_any_element(),
+            ActiveTab::Soundpad => self.render_soundpad_tab(s, cx).into_any_element(),
+            ActiveTab::Settings => self.render_settings_tab(s, cx).into_any_element(),
         };
 
-        let mut right_pane = div()
+        let mut right_pane = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .flex()
-            .flex_col()
-            .bg(p.bg_canvas);
+            .bg(cx.theme().background);
 
         if let Some((msg, is_warn)) = &self.banner_notice {
-            right_pane = right_pane.child(
-                div()
-                    .px(px(20.0))
-                    .py(px(9.0))
-                    .bg(if *is_warn { p.danger_soft } else { p.success_soft })
-                    .border_b(px(0.5))
-                    .border_color(if *is_warn { p.danger } else { p.success })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.0))
-                    .text_color(if *is_warn {
-                        p.danger_text
-                    } else {
-                        p.success_text
-                    })
-                    .child(msg.clone())
-                    .child(
-                        div()
-                            .id("dismiss-banner")
-                            .cursor_pointer()
-                            .px(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.banner_notice = None;
-                                cx.notify();
-                            }))
-                            .child("✕"),
-                    ),
-            );
+            let alert = if *is_warn {
+                Alert::error("banner-alert", msg.clone())
+            } else {
+                Alert::success("banner-alert", msg.clone())
+            };
+            right_pane = right_pane.child(alert.banner().small().on_close(cx.listener(
+                |this, _, _, cx| {
+                    this.banner_notice = None;
+                    cx.notify();
+                },
+            )));
         }
 
         right_pane = right_pane
@@ -1452,26 +1530,23 @@ impl Render for EasyRvcApp {
                 div()
                     .id("main-scroll-body")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .px(px(24.0))
-                    .py(px(20.0))
-                    .child(content),
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(div().px(px(22.0)).py(px(16.0)).child(content)),
             )
-            .child(self.render_telemetry_bar(p, s));
+            .child(self.render_telemetry_bar(s, cx));
 
-        let mut root = div()
+        let mut root = h_flex()
             .relative()
             .size_full()
-            .flex()
-            .flex_row()
-            .font_family("Microsoft YaHei UI")
-            .bg(p.bg_canvas)
-            .text_color(p.text_primary)
-            .child(self.render_sidebar(p, s, cx))
+            .font_family(cx.theme().font_family.clone())
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_sidebar(s, cx))
             .child(right_pane);
 
         if self.show_close_dialog {
-            root = root.child(self.render_close_dialog(p, s, cx));
+            root = root.child(self.render_close_dialog(s, cx));
         }
 
         root

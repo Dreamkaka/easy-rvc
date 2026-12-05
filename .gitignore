@@ -11,3 +11,8 @@ models/
 sounds/
 drivers/
 *.log
+/dist/
+/node_modules/
+/src-tauri/
+/rust_helper/
+/flutter_app/

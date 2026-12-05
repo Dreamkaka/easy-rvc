@@ -9,17 +9,81 @@ mod scanner;
 mod ui;
 mod win_audio;
 
-use gpui::{
-    px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
+use gpui_kit::assets::{Assets as DefaultAssets, icon_assets};
+use gpui_kit::{
+    AppContext, AssetSource, Bounds, Result, SharedString, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
+use std::borrow::Cow;
 use ui::app_view::EasyRvcApp;
+
+icon_assets!(
+    AppIcons,
+    [
+        AppWindow,
+        AudioLines,
+        AudioWaveform,
+        Check,
+        Clock,
+        Cpu,
+        Download,
+        ExternalLink,
+        FolderOpen,
+        Gauge,
+        Headphones,
+        Mic,
+        MicOff,
+        Moon,
+        Music,
+        Play,
+        Power,
+        RefreshCw,
+        RotateCcw,
+        Search,
+        Settings,
+        SlidersHorizontal,
+        Sparkles,
+        Square,
+        Sun,
+        Volume2,
+        VolumeX,
+        X,
+        Zap
+    ]
+);
+
+struct EasyRvcAssets;
+
+impl AssetSource for EasyRvcAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Ok(Some(bytes)) = AppIcons.load(path) {
+            return Ok(Some(bytes));
+        }
+        DefaultAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = DefaultAssets.list(path).unwrap_or_default();
+        if let Ok(extra) = AppIcons.list(path) {
+            for item in extra {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+        }
+        Ok(items)
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("--capture-app-audio") {
-        let ids = args.next().and_then(|pid| pid.parse().ok())
+        let ids = args
+            .next()
+            .and_then(|pid| pid.parse().ok())
             .zip(args.next().and_then(|pid| pid.parse().ok()));
-        let result = ids.ok_or_else(|| "Expected audio source and parent process IDs".to_owned())
+        let result = ids
+            .ok_or_else(|| "Expected audio source and parent process IDs".to_owned())
             .and_then(|(pid, parent)| app_audio::capture(pid, parent));
         if let Err(error) = result {
             eprintln!("{error}");
@@ -33,21 +97,26 @@ fn main() {
         return;
     }
 
-    Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(940.0), px(690.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Easy-RVC".into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            window_min_size: Some(size(px(820.0), px(580.0))),
-            ..Default::default()
-        };
+    gpui_kit::application()
+        .with_assets(EasyRvcAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            ui::theme::init_app_theme(cx);
 
-        let _ = cx.open_window(options, |window, cx| {
-            cx.new(|cx| EasyRvcApp::new(window, cx))
+            let bounds = Bounds::centered(None, size(px(960.0), px(710.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Easy-RVC".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(840.0), px(600.0))),
+                ..Default::default()
+            };
+
+            let _ = gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| EasyRvcApp::new(window, cx))
+            });
         });
-    });
 }
