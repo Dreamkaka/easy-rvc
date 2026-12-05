@@ -3,6 +3,7 @@
 env/
 __pycache__/
 *.pyc
+.onnx-cache/
 engine/rvc/models/embedders/contentvec/
 engine/rvc/models/predictors/*.pt
 engine/rvc/models/predictors/*.onnx

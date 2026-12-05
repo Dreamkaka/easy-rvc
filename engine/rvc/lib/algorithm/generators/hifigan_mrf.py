@@ -5,7 +5,8 @@ import numpy as np
 import torch
 from torch.nn.utils import remove_weight_norm
 from torch.nn.utils.parametrizations import weight_norm
-from torch.utils.checkpoint import checkpoint
+
+from rvc.lib.algorithm.commons import upsample_padding
 
 LRELU_SLOPE = 0.1
 
@@ -239,7 +240,6 @@ class HiFiGANMRFGenerator(torch.nn.Module):
         gin_channels (int): Number of global conditioning input channels (0 if no global conditioning).
         sample_rate (int): Sampling rate of the audio.
         harmonic_num (int): Number of harmonics to generate.
-        checkpointing (bool): Whether to use checkpointing to save memory during training (default: False).
     """
 
     def __init__(
@@ -253,11 +253,9 @@ class HiFiGANMRFGenerator(torch.nn.Module):
         gin_channels: int,
         sample_rate: int,
         harmonic_num: int,
-        checkpointing: bool = False,
     ):
         super().__init__()
         self.num_kernels = len(resblock_kernel_sizes)
-        self.checkpointing = checkpointing
 
         self.f0_upsample = torch.nn.Upsample(scale_factor=np.prod(upsample_rates))
         self.m_source = SourceModuleHnNSF(sample_rate, harmonic_num)
@@ -276,12 +274,7 @@ class HiFiGANMRFGenerator(torch.nn.Module):
         ]
 
         for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
-            # handling odd upsampling rates
-            if u % 2 == 0:
-                # old method
-                padding = (k - u) // 2
-            else:
-                padding = u // 2 + u % 2
+            padding, output_padding = upsample_padding(k, u)
 
             self.upsamples.append(
                 weight_norm(
@@ -291,21 +284,10 @@ class HiFiGANMRFGenerator(torch.nn.Module):
                         kernel_size=k,
                         stride=u,
                         padding=padding,
-                        output_padding=u % 2,
+                        output_padding=output_padding,
                     )
                 )
             )
-            """ handling odd upsampling rates
-            #  s   k   p
-            # 40  80  20
-            # 32  64  16
-            #  4   8   2
-            #  2   3   1
-            # 63 125  31
-            #  9  17   4
-            #  3   5   1
-            #  1   1   0
-            """
             stride = stride_f0s[i]
             kernel = 1 if stride == 1 else stride * 2 - stride % 2
             padding = 0 if stride == 1 else (kernel - stride) // 2
@@ -350,14 +332,8 @@ class HiFiGANMRFGenerator(torch.nn.Module):
         for ups, mrf, noise_conv in zip(self.upsamples, self.mrfs, self.noise_convs):
             x = torch.nn.functional.leaky_relu(x, LRELU_SLOPE)
 
-            if self.training and self.checkpointing:
-                x = checkpoint(ups, x, use_reentrant=False)
-                x = x + noise_conv(har_source)
-                xs = sum([checkpoint(layer, x, use_reentrant=False) for layer in mrf])
-            else:
-                x = ups(x)
-                x = x + noise_conv(har_source)
-                xs = sum([layer(x) for layer in mrf])
+            x = ups(x) + noise_conv(har_source)
+            xs = sum(layer(x) for layer in mrf)
             x = xs / self.num_kernels
 
         x = torch.nn.functional.leaky_relu(x)

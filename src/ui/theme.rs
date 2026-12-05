@@ -67,13 +67,16 @@ pub struct Palette {
     pub text_secondary: Rgba,
     pub text_muted: Rgba,
     pub accent: Rgba,
+    pub accent_text: Rgba,
     pub accent_soft: Rgba,
     pub accent_fg: Rgba,
     pub success: Rgba,
+    pub success_text: Rgba,
     pub success_soft: Rgba,
     pub amber: Rgba,
     pub warning: Rgba,
     pub danger: Rgba,
+    pub danger_text: Rgba,
     pub danger_soft: Rgba,
     pub modal_backdrop: Rgba,
 }
@@ -87,61 +90,67 @@ impl Palette {
         }
     }
 
+    // Radix Colors 3.0.0 Slate, Indigo, Green, Amber, Red and Black Alpha.
     pub fn dark() -> Self {
-        // High-contrast Studio Dark: distinct layer steps + vivid blue active highlight
         Self {
             is_dark: true,
-            bg_canvas: rgb(0x0E1117),
-            bg_sidebar: rgb(0x141923),
-            bg_card: rgb(0x1B2230),
-            bg_input: rgb(0x111620),
-            bg_subtle: rgb(0x252E40),
-            bg_hover: rgb(0x2F3B52),
-            bg_pill: rgb(0x232C3D),
-            border: rgb(0x2D374A),
-            border_strong: rgb(0x41506B),
-            text_primary: rgb(0xF8FAFC),
-            text_secondary: rgb(0xB4C0D3),
-            text_muted: rgb(0x7F8EA6),
-            accent: rgb(0x3B82F6),        // Crisp Studio Blue active block
-            accent_soft: rgb(0x1C3254),
-            accent_fg: rgb(0xFFFFFF),
-            success: rgb(0x22C55E),
-            success_soft: rgb(0x133425),
-            amber: rgb(0xF59E0B),
-            warning: rgb(0xF59E0B),
-            danger: rgb(0xEF4444),
-            danger_soft: rgb(0x3E1B20),
-            modal_backdrop: rgba(0x000000BF),
+            bg_canvas: rgb(0x111113),
+            bg_sidebar: rgb(0x18191B),
+            bg_card: rgb(0x18191B),
+            bg_input: rgb(0x212225),
+            bg_subtle: rgb(0x212225),
+            bg_hover: rgb(0x272A2D),
+            bg_pill: rgb(0x212225),
+            border: rgb(0x363A3F),
+            border_strong: rgb(0x5A6169),
+            text_primary: rgb(0xEDEEF0),
+            text_secondary: rgb(0xB0B4BA),
+            text_muted: rgb(0xB0B4BA),
+            accent: rgb(0x3E63DD),
+            accent_text: rgb(0x9EB1FF),
+            accent_soft: rgb(0x253974),
+            accent_fg: rgb(0xFCFCFD),
+            success: rgb(0x30A46C),
+            success_text: rgb(0x3DD68C),
+            success_soft: rgb(0x132D21),
+            amber: rgb(0xFFCA16),
+            warning: rgb(0xFFCA16),
+            danger: rgb(0xE5484D),
+            danger_text: rgb(0xFF9592),
+            danger_soft: rgb(0x3B1219),
+            modal_backdrop: rgba(0x000000B3),
         }
     }
 
     pub fn light() -> Self {
-        // High-contrast Daylight Slate: unmistakable card separation + crisp blue active blocks
         Self {
             is_dark: false,
-            bg_canvas: rgb(0xE8EDF4),     // Distinct cool slate backdrop so white cards pop
-            bg_sidebar: rgb(0xDCE3EE),    // Grounded sidebar surface
-            bg_card: rgb(0xFFFFFF),       // Crisp white elevated cards
-            bg_input: rgb(0xE2E8F0),      // Clearly visible input & meter track
-            bg_subtle: rgb(0xE2E8F0),     // Clearly visible segmented track & buttons
-            bg_hover: rgb(0xCBD5E1),      // Clear hover feedback
-            bg_pill: rgb(0xE2E8F0),       // Distinct telemetry capsule
-            border: rgb(0xCBD5E1),        // Crisp visible card & control borders
-            border_strong: rgb(0x94A3B8),
-            text_primary: rgb(0x0F172A),
-            text_secondary: rgb(0x334155),
-            text_muted: rgb(0x64748B),
-            accent: rgb(0x2563EB),        // Vivid Royal Blue for unmistakable active state
-            accent_soft: rgb(0xDBEAFE),   // Soft Sky Blue for selected row/sidebar
-            accent_fg: rgb(0xFFFFFF),
-            success: rgb(0x16A34A),
-            success_soft: rgb(0xDCFCE7),
-            amber: rgb(0xB45309),
-            warning: rgb(0xD97706),
-            danger: rgb(0xDC2626),
-            danger_soft: rgb(0xFEE2E2),
-            modal_backdrop: rgba(0x0F172A80),
+            bg_canvas: rgb(0xF9F9FB),
+            bg_sidebar: rgb(0xF9F9FB),
+            bg_card: rgb(0xFCFCFD),
+            bg_input: rgb(0xF0F0F3),
+            bg_subtle: rgb(0xF0F0F3),
+            bg_hover: rgb(0xE8E8EC),
+            bg_pill: rgb(0xF0F0F3),
+            border: rgb(0xD9D9E0),
+            border_strong: rgb(0xB9BBC6),
+            text_primary: rgb(0x1C2024),
+            text_secondary: rgb(0x60646C),
+            text_muted: rgb(0x60646C),
+            accent: rgb(0x3E63DD),
+            accent_text: rgb(0x3A5BC7),
+            accent_soft: rgb(0xD2DEFF),
+            accent_fg: rgb(0xFCFCFD),
+            success: rgb(0x30A46C),
+            success_text: rgb(0x218358),
+            success_soft: rgb(0xE6F6EB),
+            amber: rgb(0xAB6400),
+            warning: rgb(0xAB6400),
+            danger: rgb(0xE5484D),
+            danger_text: rgb(0xCE2C31),
+            danger_soft: rgb(0xFEEBEC),
+            modal_backdrop: rgba(0x00000080),
         }
     }
+
 }

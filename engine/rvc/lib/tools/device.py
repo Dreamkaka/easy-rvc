@@ -1,4 +1,4 @@
-"""Small device adaptations shared by standalone inference and training."""
+"""Device adaptations for inference."""
 
 import torch
 

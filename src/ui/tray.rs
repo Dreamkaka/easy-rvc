@@ -8,7 +8,7 @@ pub enum TrayAction {
 }
 
 pub struct TrayController {
-    _tray: Option<TrayIcon>,
+    tray: Option<TrayIcon>,
     id_show: MenuId,
     id_toggle: MenuId,
     id_quit: MenuId,
@@ -84,10 +84,16 @@ impl TrayController {
         });
 
         Self {
-            _tray: tray,
+            tray,
             id_show,
             id_toggle,
             id_quit,
+        }
+    }
+
+    pub fn set_model_status(&self, status: &str) {
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_tooltip(Some(format!("Easy-RVC — {status}")));
         }
     }
 

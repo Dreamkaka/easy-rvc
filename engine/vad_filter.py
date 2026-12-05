@@ -17,10 +17,7 @@ def compute_rms_db(audio: np.ndarray) -> float:
 class NoiseGateVAD:
     """Filters out background noise, breathing, keyboard clicks, and music when not speaking.
 
-    Backend priority:
-      1. Silero VAD (ONNX / torch if installed) - best rejection of breathing/keyboard/music
-      2. Applio's enhanced WebRTC VAD (`rvc.realtime.utils.vad.VADProcessor`)
-      3. Pure energy + voice-band periodicity gate (zero extra deps fallback)
+    Uses WebRTC VAD with a periodicity check and falls back to a voice-band gate.
     """
 
     def __init__(

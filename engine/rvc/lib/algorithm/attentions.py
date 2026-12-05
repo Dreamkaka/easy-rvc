@@ -11,7 +11,6 @@ class MultiHeadAttention(torch.nn.Module):
         channels (int): Number of input channels.
         out_channels (int): Number of output channels.
         n_heads (int): Number of attention heads.
-        p_dropout (float, optional): Dropout probability. Defaults to 0.0.
         window_size (int, optional): Window size for relative positional encoding. Defaults to None.
         heads_share (bool, optional): Whether to share relative positional embeddings across heads. Defaults to True.
         block_length (int, optional): Block length for local attention. Defaults to None.
@@ -24,7 +23,6 @@ class MultiHeadAttention(torch.nn.Module):
         channels: int,
         out_channels: int,
         n_heads: int,
-        p_dropout: float = 0.0,
         window_size: int = None,
         heads_share: bool = True,
         block_length: int = None,
@@ -49,8 +47,6 @@ class MultiHeadAttention(torch.nn.Module):
         self.conv_k = torch.nn.Conv1d(channels, channels, 1)
         self.conv_v = torch.nn.Conv1d(channels, channels, 1)
         self.conv_o = torch.nn.Conv1d(channels, out_channels, 1)
-
-        self.drop = torch.nn.Dropout(p_dropout)
 
         # Relative positional encodings
         if window_size:
@@ -81,7 +77,7 @@ class MultiHeadAttention(torch.nn.Module):
         q, k, v = self.conv_q(x), self.conv_k(c), self.conv_v(c)
 
         # Compute attention
-        x, self.attn = self.attention(q, k, v, mask=attn_mask)
+        x = self.attention(q, k, v, mask=attn_mask)
 
         # Final output projection
         return self.conv_o(x)
@@ -113,8 +109,7 @@ class MultiHeadAttention(torch.nn.Module):
                 )
                 scores = scores.masked_fill(block_mask == 0, -1e4)
 
-        # Apply softmax and dropout
-        p_attn = self.drop(torch.nn.functional.softmax(scores, dim=-1))
+        p_attn = torch.nn.functional.softmax(scores, dim=-1)
 
         # Compute attention output
         output = torch.matmul(p_attn, value)
@@ -122,7 +117,7 @@ class MultiHeadAttention(torch.nn.Module):
         if self.window_size:
             output += self._apply_relative_values(p_attn, t_s)
 
-        return output.transpose(2, 3).contiguous().view(b, d, t_t), p_attn
+        return output.transpose(2, 3).contiguous().view(b, d, t_t)
 
     def _compute_relative_scores(self, query, length):
         rel_emb = self._get_relative_embeddings(self.emb_rel_k, length)
@@ -194,7 +189,6 @@ class FFN(torch.nn.Module):
         out_channels (int): Number of output channels.
         filter_channels (int): Number of filter channels in the convolution layers.
         kernel_size (int): Kernel size of the convolution layers.
-        p_dropout (float, optional): Dropout probability. Defaults to 0.0.
         activation (str, optional): Activation function to use. Defaults to None.
         causal (bool, optional): Whether to use causal padding in the convolution layers. Defaults to False.
     """
@@ -205,7 +199,6 @@ class FFN(torch.nn.Module):
         out_channels: int,
         filter_channels: int,
         kernel_size: int,
-        p_dropout: float = 0.0,
         activation: str = None,
         causal: bool = False,
     ):
@@ -214,14 +207,12 @@ class FFN(torch.nn.Module):
 
         self.conv_1 = torch.nn.Conv1d(in_channels, filter_channels, kernel_size)
         self.conv_2 = torch.nn.Conv1d(filter_channels, out_channels, kernel_size)
-        self.drop = torch.nn.Dropout(p_dropout)
 
         self.activation = activation
 
     def forward(self, x, x_mask):
         x = self.conv_1(self.padding_fn(x * x_mask))
         x = self._apply_activation(x)
-        x = self.drop(x)
         x = self.conv_2(self.padding_fn(x * x_mask))
         return x * x_mask
 

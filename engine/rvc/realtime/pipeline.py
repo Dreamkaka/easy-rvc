@@ -1,30 +1,24 @@
 import os
-import sys
+import math
 import types
 import numpy as np
 import torch
 import torch.nn.utils.parametrize
 import torch.nn.functional as F
 from torch import Tensor
-import torchcrepe
-
-now_dir = os.getcwd()
-sys.path.append(now_dir)
-
 
 class CudaGraphCaptureError(RuntimeError):
     """The service must restart before it can safely use eager CUDA inference."""
 
 
-from rvc.realtime.utils.torch import circular_write, AudioProcessorTorch, IndexWrapper
+from rvc.realtime.utils.torch import AudioProcessorTorch, IndexWrapper
 from rvc.realtime.utils.fcpe import RealtimeMel, local_decoder
 from rvc.configs.config import inference_config
 from rvc.infer.pipeline import Autotune
 from rvc.lib.algorithm.synthesizers import Synthesizer
 from rvc.lib.predictors.f0 import FCPE, RMVPE, SWIFT
 from rvc.lib.utils import load_embedding, HubertModelWithFinalProj
-from rvc.realtime.precision import enable_experimental_tf32
-from rvc.infer.wrapper import ONNXRVC
+from rvc.realtime.precision import enable_experimental_tf32, realtime_model_dtype
 
 
 class RealtimeVoiceConverter:
@@ -46,7 +40,7 @@ class RealtimeVoiceConverter:
         self.version = None  # Model version
         self.use_f0 = None  # Whether the model uses F0
         # Change this when you need to test FP16, and it may not be faster.
-        self.dtype = torch.float32  # torch.float16 if config.is_half else torch.float32
+        self.dtype = torch.float32
         self.decoder_fp16 = False
         self.onnx_decoder = False
         # load weights and setup model network.
@@ -61,6 +55,8 @@ class RealtimeVoiceConverter:
             weight_root (str): Path to the model weights.
         """
         self.model_path = weight_root
+        if not weight_root or not os.path.isfile(weight_root):
+            raise FileNotFoundError(f"Voice model not found: {weight_root}")
         self.model_checksum = None
         if os.environ.get("APPLIO_EXPERIMENTAL_ONNX_DECODER") and os.path.isfile(
             weight_root
@@ -68,15 +64,14 @@ class RealtimeVoiceConverter:
             from rvc.realtime.onnx_decoder import checkpoint_hash
 
             self.model_checksum = checkpoint_hash(weight_root)
-        self.cpt = (
-            torch.load(weight_root, map_location="cpu", weights_only=True)
-            if weight_root.endswith(".pth")
-            else (
-                ONNXRVC(weight_root, device=self.config.device, capture=False)
-                if os.path.isfile(weight_root)
-                else None
-            )
-        )
+        if weight_root.lower().endswith(".pth"):
+            self.cpt = torch.load(weight_root, map_location="cpu", weights_only=True)
+        elif weight_root.lower().endswith(".onnx"):
+            from rvc.infer.wrapper import ONNXRVC
+
+            self.net_g = ONNXRVC(weight_root, device=self.config.device, capture=False)
+        else:
+            raise ValueError(f"Unsupported voice model file: {weight_root}")
         if (
             self.model_checksum is not None
             and checkpoint_hash(weight_root) != self.model_checksum
@@ -87,25 +82,24 @@ class RealtimeVoiceConverter:
         """
         Sets up the network configuration based on the loaded checkpoint.
         """
+        if self.net_g is not None:
+            self.tgt_sr = self.net_g.tgt_sr
+            self.use_f0 = self.net_g.use_f0
+            self.version = self.net_g.version
+            self.vocoder = self.net_g.vocoder
+            self.text_enc_hidden_dim = 768 if self.version == "v2" else 256
+            return
         if self.cpt is not None:
-            if isinstance(self.cpt, ONNXRVC):
-                self.net_g = self.cpt
-                self.tgt_sr = self.cpt.tgt_sr
-                self.use_f0 = self.cpt.use_f0
-                self.version = self.cpt.version
-                self.vocoder = self.cpt.vocoder
-                self.text_enc_hidden_dim = 768 if self.version == "v2" else 256
-                return
-
-            self.tgt_sr = self.cpt["config"][-1]
-            self.cpt["config"][-3] = self.cpt["weight"]["emb_g.weight"].shape[0]
+            model_config = list(self.cpt["config"])
+            self.tgt_sr = model_config[-1]
+            model_config[-3] = self.cpt["weight"]["emb_g.weight"].shape[0]
             self.use_f0 = self.cpt.get("f0", 1)
 
             self.version = self.cpt.get("version", "v1")
             self.text_enc_hidden_dim = 768 if self.version == "v2" else 256
             self.vocoder = self.cpt.get("vocoder", "HiFi-GAN")
             self.net_g = Synthesizer(
-                *self.cpt["config"],
+                *model_config,
                 use_f0=self.use_f0,
                 text_enc_hidden_dim=self.text_enc_hidden_dim,
                 vocoder=self.vocoder,
@@ -113,8 +107,6 @@ class RealtimeVoiceConverter:
 
             self.net_g.load_state_dict(self.cpt["weight"], strict=False)
             strip_parametrizations(self.net_g)
-            self.net_g = self.net_g.to(self.dtype).to(self.config.device)
-            self.net_g.eval()
             # The network owns its weights now; retaining the CPU checkpoint
             # duplicates the model even when inference runs on an accelerator.
             self.cpt = None
@@ -137,6 +129,7 @@ class RealtimeVoiceConverter:
                     self.config.device,
                     expected_checkpoint_hash=self.model_checksum,
                 )
+            self.net_g.to(device=self.config.device, dtype=self.dtype).eval()
 
     def inference(
         self,
@@ -168,14 +161,13 @@ class Realtime_Pipeline:
         vc: RealtimeVoiceConverter,
         hubert_model: HubertModelWithFinalProj = None,
         index=None,
-        big_tsr=None,
         f0_method: str = "rmvpe",
         sid: int = 0,
     ):
         self.vc = vc
         self.hubert_model = hubert_model
+        self.embedder_dtype = next(self.hubert_model.parameters()).dtype
         self.index = index
-        self.big_tsr = big_tsr
         self.use_f0 = vc.use_f0
         self.version = vc.version
         self.f0_method = f0_method
@@ -184,6 +176,8 @@ class Realtime_Pipeline:
         self.window = 160
         self.f0_min = 50.0
         self.f0_max = 1100.0
+        self.f0_mel_min = 1127.0 * math.log1p(self.f0_min / 700.0)
+        self.f0_mel_max = 1127.0 * math.log1p(self.f0_max / 700.0)
         self.device = vc.config.device
         self.sid = sid
         self.torch_sid = torch.tensor([sid], device=self.device, dtype=torch.int64)
@@ -199,18 +193,9 @@ class Realtime_Pipeline:
         self._graph_cache = None
         self._graph_failed = False
         gpu_name = (vc.config.gpu_name or "").upper()
-        # Local opt-in experiment: preserve FP32 retrieval/synthesis features
-        # while autocasting the large HuBERT network on NVIDIA CUDA.
-        self.embedder_fp16 = (
-            os.environ.get("APPLIO_EXPERIMENTAL_HUBERT_FP16") == "1"
-            and str(self.device).startswith("cuda")
-            and "NVIDIA" in gpu_name
-            and getattr(torch.version, "hip", None) is None
-        )
-        if self.embedder_fp16:
-            print("[Experimental] HuBERT FP16 autocast enabled for realtime.")
         self._graph_supported = (
-            (
+            isinstance(vc.net_g, torch.nn.Module)
+            and (
                 not getattr(vc, "onnx_decoder", False)
                 or getattr(vc.net_g.dec, "cuda_device", None) is not None
             )
@@ -236,11 +221,11 @@ class Realtime_Pipeline:
         if f0_method == "rmvpe":
 
             def _infer_from_audio(self, audio, thred=0.03):
-                mel = self.mel_extractor(audio.unsqueeze(0), center=True)
-                hidden = self.mel2hidden(mel)
-                hidden = hidden.squeeze(0)
-                f0 = self.decode(hidden, thred=thred)
-                return f0
+                mel = self.mel_extractor(audio.to(self.device).unsqueeze(0), center=True)
+                hidden = self.mel2hidden(mel).squeeze(0).to(
+                    device=audio.device, dtype=torch.float32
+                )
+                return self.decode(hidden, thred=thred)
 
             def _to_local_average_cents(self, salience, thred=0.05):
                 center = torch.argmax(salience, dim=1)
@@ -267,6 +252,7 @@ class Realtime_Pipeline:
                 # (numpy/librosa) and this path swaps infer_from_audio for a
                 # tensor-based variant, so it stays disabled here.
                 high_register={"enabled": False},
+                model_dtype=realtime_model_dtype(self.device),
             )
 
             f0_model.model.cents_mapping = (
@@ -298,16 +284,16 @@ class Realtime_Pipeline:
                 sample_rate=self.sample_rate,
                 hop_size=self.window,
             )
-        elif self.f0_method == "crepe":
+        elif f0_method == "crepe":
             f0_model = None
+        else:
+            raise ValueError(f"Unsupported pitch predictor: {f0_method}")
 
         return f0_model
 
     def get_f0(
         self,
         x: Tensor,
-        pitch: Tensor = None,
-        pitchf: Tensor = None,
         f0_up_key: int = 0,
         f0_autotune: bool = False,
         f0_autotune_strength: float = 1.0,
@@ -338,6 +324,8 @@ class Realtime_Pipeline:
             )
             f0 = torch.from_numpy(f0).float().to(self.device)
         elif self.f0_method == "crepe":
+            import torchcrepe
+
             f0, pd = torchcrepe.predict(
                 x.float()
                 .to("cpu" if self.device == "mps" else self.device)
@@ -356,7 +344,7 @@ class Realtime_Pipeline:
             f0[pd < 0.1] = 0
             f0 = f0[0]
 
-        f0 = torch.as_tensor(f0, dtype=torch.float32, device=self.device)
+        f0 = torch.as_tensor(f0, dtype=torch.float32, device=self.device).reshape(-1)
         # f0 adjustments
         if f0_autotune is True:
             f0 = self.autotune_f0(f0, f0_autotune_strength)
@@ -394,50 +382,36 @@ class Realtime_Pipeline:
         else:
             f0 *= 2 ** (f0_up_key / 12)
 
-        # Convert to Tensor for computational use
-        # f0 = torch.from_numpy(f0).to(self.device).float()
-
         # quantizing f0 to 255 buckets to make coarse f0
-        f0_mel = 1127.0 * torch.log(1.0 + f0 / 700.0)
+        f0_mel = 1127.0 * torch.log1p(f0 / 700.0)
         f0_mel = torch.clip(
-            (f0_mel - self.f0_min) * 254 / (self.f0_max - self.f0_min) + 1,
+            (f0_mel - self.f0_mel_min) * 254 / (self.f0_mel_max - self.f0_mel_min) + 1,
             1,
             255,
             out=f0_mel,
         )
         f0_coarse = torch.round(f0_mel, out=f0_mel).long()
 
-        if pitch is not None and pitchf is not None:
-            # Trim unreliable boundary frames before writing to cache.
-            f0_interior = f0_coarse[3:-1] if f0_coarse.shape[0] > 4 else f0_coarse
-            f0f_interior = f0[3:-1] if f0.shape[0] > 4 else f0
-            circular_write(f0_interior, pitch)
-            circular_write(f0f_interior, pitchf)
-        else:
-            pitch = f0_coarse
-            pitchf = f0
-
-        return pitch.unsqueeze(0), pitchf.unsqueeze(0)
+        return f0_coarse, f0
 
     def _voice_conversion(
         self,
         audio: Tensor,
-        pitch: Tensor = None,
-        pitchf: Tensor = None,
+        pitch: Tensor,
+        pitchf: Tensor,
+        *,
+        p_len: int,
+        skip_head: int,
+        return_length: int,
+        block_size_16k: int,
         f0_up_key: int = 0,
         index_rate: float = 0.5,
-        p_len: int = 0,
-        silence_front: int = 0,
-        skip_head: int = None,
-        return_length: int = None,
         protect: float = 0.5,
         volume_envelope: float = 1,
         f0_autotune: bool = False,
         f0_autotune_strength: float = 1,
         proposed_pitch: bool = False,
         proposed_pitch_threshold: float = 155.0,
-        reduced_noise=None,
-        block_size_16k: int = None,
         return_decoder_inputs: bool = False,
     ):
         """
@@ -445,18 +419,10 @@ class Realtime_Pipeline:
         """
         with torch.no_grad():
             assert audio.dim() == 1, audio.dim()
-            feats = audio.view(1, -1).to(self.device)
-
-            formant_length = int(np.ceil(return_length * 1.0))
-
             if self.use_f0:
                 # Extract F0 from the most recent audio window only.
-                shift = (block_size_16k or skip_head * self.window) // self.window
-                f0_frame = (
-                    block_size_16k + 800
-                    if block_size_16k
-                    else skip_head * self.window + 800
-                )
+                shift = block_size_16k // self.window
+                f0_frame = block_size_16k + 800
                 if self.f0_method == "rmvpe":
                     f0_frame = 5120 * ((f0_frame - 1) // 5120 + 1) - 160
                 elif self.f0_method == "fcpe":
@@ -468,18 +434,12 @@ class Realtime_Pipeline:
 
                 f0_coarse_new, f0_new = self.get_f0(
                     audio[-f0_frame:],
-                    None,
-                    None,
                     f0_up_key,
                     f0_autotune,
                     f0_autotune_strength,
                     proposed_pitch,
                     proposed_pitch_threshold,
                 )
-                # Remove batch dimension.
-                f0_coarse_new = f0_coarse_new.squeeze(0)
-                f0_new = f0_new.squeeze(0)
-
                 # Shift pitch cache left by one block and append new frames (trimmed [3:-1]).
                 if shift > 0:
                     pitch[:-shift] = pitch[shift:].clone()
@@ -493,32 +453,36 @@ class Realtime_Pipeline:
             else:
                 pitch, pitchf = None, None
 
-            # extract features
-            with torch.autocast(
-                "cuda", dtype=torch.float16, enabled=self.embedder_fp16
-            ):
-                feats = self.hubert_model(feats)["last_hidden_state"]
-            feats = feats.to(self.dtype)
-            feats = (
-                self.hubert_model.final_proj(feats[0]).unsqueeze(0)
-                if self.version == "v1"
-                else feats
+            model_input = audio.unsqueeze(0).to(dtype=self.embedder_dtype)
+            feats = self.hubert_model(model_input).last_hidden_state
+            use_index = self.index.loaded and index_rate > 0
+            raw_index = (
+                self.version == "v1"
+                and use_index
+                and self.index.index.d != self.vc.text_enc_hidden_dim
             )
+            if self.version == "v1" and not raw_index:
+                feats = self.hubert_model.final_proj(feats)
+            feats = feats.to(self.dtype)
 
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
-            # make a copy for pitch guidance and protection
-            feats0 = feats.detach().clone() if self.use_f0 and protect < 0.5 else None
+            feats0 = None
+            if use_index:
+                skip_offset = skip_head // 2
+                queries = feats[0, skip_offset:]
+                retrieved = self.index.retrieve(queries)
+                if retrieved is not None:
+                    if self.use_f0 and protect < 0.5:
+                        feats0 = feats.clone()
+                    queries.lerp_(retrieved, index_rate)
 
-            try:
-                if (
-                    self.index and self.big_tsr is not None and index_rate > 0
-                ):  # set by parent function, only true if index is available, loaded, and index rate > 0
-                    feats = self._retrieve_speaker_embeddings(
-                        skip_head, feats, self.index, self.big_tsr, index_rate
-                    )
-            except AssertionError:
-                print("The index file structure is incompatible with the model.")
-                self.index = self.big_tsr = None
+            # Some v1 exports pair their 256-channel synthesizer with an
+            # unprojected HuBERT index. Search in that space, then project.
+            if raw_index:
+                project = self.hubert_model.final_proj
+                feats = project(feats.to(self.embedder_dtype)).to(self.dtype)
+                if feats0 is not None:
+                    feats0 = project(feats0.to(self.embedder_dtype)).to(self.dtype)
 
             # feature upsampling
             feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(
@@ -526,28 +490,18 @@ class Realtime_Pipeline:
             )[:, :p_len, :]
 
             if self.use_f0:
+                pitch_p = pitch[-p_len:].unsqueeze(0)
+                pitchf_p = pitchf[-p_len:].unsqueeze(0)
+                # Pitch protection applies only when retrieval changed the features.
                 if feats0 is not None:
                     feats0 = F.interpolate(
                         feats0.permute(0, 2, 1), scale_factor=2
                     ).permute(0, 2, 1)[:, :p_len, :]
-                pitch_p = pitch[-p_len:].unsqueeze(0)
-                pitchf_p = pitchf[-p_len:].unsqueeze(0) * (
-                    formant_length / return_length
-                )
-
-                # Pitch protection blending
-                if protect < 0.5:
-                    pitchff = pitchf_p.detach().clone()
-                    pitchff[pitchf_p > 0] = 1
-                    pitchff[pitchf_p < 1] = protect
-                    feats = feats * pitchff.unsqueeze(-1) + feats0 * (
-                        1 - pitchff.unsqueeze(-1)
-                    )
-                    feats = feats.to(feats0.dtype)
+                    blend = torch.where(pitchf_p < 1, protect, 1.0).unsqueeze(-1)
+                    feats = torch.lerp(feats0, feats, blend)
             else:
                 pitch_p, pitchf_p = None, None
 
-            pitchf_p = pitchf_p.to(self.dtype) if self.use_f0 else None
             # Trim oldest context so model output covers only the current block.
             # Match the legacy float32 rate rounding without a GPU .item()
             # synchronization inside the synthesizer.
@@ -581,13 +535,9 @@ class Realtime_Pipeline:
                 None,
                 head,
             )
-            return self._finish_audio(
-                out_audio, audio, return_length, volume_envelope, reduced_noise
-            )
+            return self._finish_audio(out_audio, audio, return_length, volume_envelope)
 
-    def _finish_audio(
-        self, out_audio, audio, return_length, volume_envelope, reduced_noise
-    ):
+    def _finish_audio(self, out_audio, audio, return_length, volume_envelope):
         with torch.no_grad():
             # Match output RMS to the current block's input RMS.
             if volume_envelope < 1:
@@ -602,55 +552,41 @@ class Realtime_Pipeline:
                     dtype=self.dtype,
                 )
 
-            if reduced_noise is not None:
-                out_audio = reduced_noise(out_audio.unsqueeze(0)).squeeze(0)
-
         return out_audio.float()
 
     def prepare_index(self, index_rate):
         """Load retrieval data only while it is used, outside CUDA capture."""
-        if self.index is None:
-            return
         if index_rate <= 0:
-            if self.index.load_attempted or self.big_tsr is not None:
-                # Captured graphs can retain the retrieval tensors as well.
-                self._graph_cache = None
-                self.big_tsr = None
+            if self.index.load_attempted:
                 self.index.unload()
         elif not self.index.load_attempted:
             self._graph_cache = None
-            self.big_tsr, _ = self.index.read_index_tensor()
+            self.index.load()
 
-    def voice_conversion(self, audio, pitch=None, pitchf=None, *args, **kwargs):
-        index_rate = args[1] if len(args) > 1 else kwargs.get("index_rate", 0.5)
+    def voice_conversion(self, audio, pitch, pitchf, **options):
+        index_rate = options.get("index_rate", 0.5)
         self.prepare_index(index_rate)
-        # Graphs eliminate hundreds of host kernel submissions per block. Keep
-        # eager execution for CPU/AMD and noise effects that transfer audio
-        # to the CPU.
-        proposed = args[10] if len(args) > 10 else kwargs.get("proposed_pitch", False)
-        noise = args[12] if len(args) > 12 else kwargs.get("reduced_noise")
+        # CPU retrieval and pitch analysis must run outside CUDA graph capture.
         if (
             not self._graph_supported
             or self._graph_failed
+            or (index_rate > 0 and self.index.loaded)
             or self.f0_method not in ("fcpe", "rmvpe")
-            or proposed
-            or noise is not None
+            or options.get("proposed_pitch", False)
         ):
             self._graph_cache = None
-            return self._voice_conversion(audio, pitch, pitchf, *args, **kwargs)
+            return self._voice_conversion(audio, pitch, pitchf, **options)
         key = (
             audio.data_ptr(),
             pitch.data_ptr() if pitch is not None else None,
             pitchf.data_ptr() if pitchf is not None else None,
-            tuple(args),
-            tuple(sorted(kwargs.items())),
+            tuple(sorted(options.items())),
             id(self.vc.net_g),
             id(self.hubert_model),
             id(self.f0_model),
-            id(self.big_tsr),
             id(self.torch_sid),
             self.vc.decoder_fp16,
-            self.embedder_fp16,
+            self.embedder_dtype,
             torch.backends.cuda.matmul.allow_tf32,
             torch.backends.cudnn.allow_tf32,
             torch.backends.cudnn.benchmark,
@@ -666,8 +602,7 @@ class Realtime_Pipeline:
                         audio,
                         pitch,
                         pitchf,
-                        *args,
-                        **kwargs,
+                        **options,
                         return_decoder_inputs=getattr(self.vc, "onnx_decoder", False),
                     )
                 graph = torch.cuda.CUDAGraph()
@@ -676,8 +611,7 @@ class Realtime_Pipeline:
                         audio,
                         pitch,
                         pitchf,
-                        *args,
-                        **kwargs,
+                        **options,
                         return_decoder_inputs=getattr(self.vc, "onnx_decoder", False),
                     )
                 self._graph_cache = (key, graph, output)
@@ -694,42 +628,15 @@ class Realtime_Pipeline:
                 if saved_pitch is not None and not self._graph_failed:
                     pitch.copy_(saved_pitch)
                     pitchf.copy_(saved_pitchf)
-        if self._graph_cache is None:
-            return self._voice_conversion(audio, pitch, pitchf, *args, **kwargs)
         self._graph_cache[1].replay()
         output = self._graph_cache[2]
         if getattr(self.vc, "onnx_decoder", False):
             output = self.vc.net_g.dec.run_decoder(*output)[0, 0]
             output = torch.clip(output, -1.0, 1.0)
-            return_length = args[5] if len(args) > 5 else kwargs["return_length"]
-            volume = args[7] if len(args) > 7 else kwargs.get("volume_envelope", 1)
-            return self._finish_audio(output, audio, return_length, volume, None, None)
+            return_length = options["return_length"]
+            volume = options.get("volume_envelope", 1)
+            return self._finish_audio(output, audio, return_length, volume)
         return output
-
-    def _retrieve_speaker_embeddings(
-        self,
-        skip_head,
-        feats: torch.Tensor,
-        index: IndexWrapper,
-        big_tsr: torch.Tensor,
-        index_rate: float,
-    ):
-        #     npy = npy.astype(np.float32)
-        #     npy = npy.astype(np.float16)
-        #     torch.from_numpy(npy).unsqueeze(0).to(self.device) * index_rate
-        #     + (1 - index_rate) * feats[0][skip_offset:]
-        skip_offset = skip_head // 2
-        tsr = feats[0][skip_offset:]
-        score, ix = index.search(tsr, k=8)
-        weight = (1 / score).square()
-        weight /= weight.sum(dim=1, keepdim=True)
-        query = (big_tsr[ix] * weight.unsqueeze(2)).sum(dim=1)
-
-        feats[0][skip_offset:] = (
-            query.unsqueeze(0) * index_rate
-            + (1.0 - index_rate) * feats[0][skip_offset:]
-        )
-        return feats
 
 
 def create_pipeline(
@@ -738,7 +645,6 @@ def create_pipeline(
     f0_method: str = "rmvpe",
     embedder_model: str = None,
     embedder_model_custom: str = None,
-    # device: str = "cuda",
     sid: int = 0,
     device: str = None,
 ):
@@ -747,30 +653,26 @@ def create_pipeline(
     """
 
     vc = RealtimeVoiceConverter(model_path, device=device)
-    index = IndexWrapper(
-        (index_path or "")
-        .strip()
-        .strip('"')
-        .strip("\n")
-        .strip('"')
-        .strip()
-        .replace("trained", "added"),
-        device=vc.config.device,
-        dtype=vc.dtype,
-    )
-    # Keep only the path until a positive retrieval strength is used.
-    big_tsr = None
-
+    embedder_model = embedder_model or "contentvec"
     hubert_model = load_embedding(embedder_model, embedder_model_custom)
+    dimensions = (vc.text_enc_hidden_dim,)
+    if vc.version == "v1" and hubert_model.config.hidden_size != vc.text_enc_hidden_dim:
+        dimensions += (hubert_model.config.hidden_size,)
+    index = IndexWrapper(index_path, dimensions)
     strip_parametrizations(hubert_model)
-    hubert_model = hubert_model.to(vc.dtype).to(vc.config.device)
-    hubert_model.eval()
+    experimental_half = os.environ.get("APPLIO_EXPERIMENTAL_HUBERT_FP16") == "1"
+    dtype = realtime_model_dtype(
+        vc.config.device,
+        enabled=embedder_model == "contentvec" or experimental_half,
+        nvidia_opt_in=experimental_half,
+    )
+    hubert_model.to(device=vc.config.device, dtype=dtype).eval()
+    print(f"HuBERT weights: {dtype}.", flush=True)
 
     pipeline = Realtime_Pipeline(
         vc,
         hubert_model,
         index,
-        big_tsr,
         f0_method,
         sid,
     )

@@ -5,7 +5,7 @@ from torch.nn.utils.parametrizations import weight_norm
 from typing import Optional
 
 from rvc.lib.algorithm.residuals import LRELU_SLOPE, ResBlock
-from rvc.lib.algorithm.commons import init_weights
+from rvc.lib.algorithm.commons import init_weights, upsample_padding
 
 
 class HiFiGANGenerator(torch.nn.Module):
@@ -47,6 +47,7 @@ class HiFiGANGenerator(torch.nn.Module):
         self.resblocks = torch.nn.ModuleList()
 
         for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
+            padding, output_padding = upsample_padding(k, u)
             self.ups.append(
                 weight_norm(
                     torch.nn.ConvTranspose1d(
@@ -54,7 +55,8 @@ class HiFiGANGenerator(torch.nn.Module):
                         upsample_initial_channel // (2 ** (i + 1)),
                         k,
                         u,
-                        padding=(k - u) // 2,
+                        padding=padding,
+                        output_padding=output_padding,
                     )
                 )
             )

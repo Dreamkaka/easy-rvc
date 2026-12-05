@@ -5,6 +5,22 @@ import os
 import torch
 
 
+def realtime_model_dtype(device, *, enabled=True, nvidia_opt_in=False):
+    """Use FP16 model weights on tested RDNA 4 devices."""
+    if (
+        not enabled
+        or torch.device(device).type != "cuda"
+        or os.environ.get("EASY_RVC_FP16") == "0"
+    ):
+        return torch.float32
+    properties = torch.cuda.get_device_properties(device)
+    rdna4 = getattr(properties, "gcnArchName", "").startswith("gfx120")
+    nvidia = (
+        nvidia_opt_in and "NVIDIA" in properties.name.upper() and properties.major >= 7
+    )
+    return torch.float16 if rdna4 or nvidia else torch.float32
+
+
 def enable_experimental_tf32(device, gpu_name):
     if (
         os.environ.get("APPLIO_EXPERIMENTAL_TF32") != "1"

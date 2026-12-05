@@ -40,7 +40,7 @@ impl EasyRvcApp {
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
+            .border(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()
@@ -63,12 +63,12 @@ impl EasyRvcApp {
                             .text_color(p.text_secondary)
                             .child(if s.is_zh() {
                                 format!(
-                                    "声音模型目录（已扫描 {} 个 · 自动兼容 48k / 40k / 32k 模型）",
+                                    "声音模型目录（已扫描 {} 个 · 自动兼容 48k / 44.1k / 40k 模型）",
                                     self.models.len()
                                 )
                             } else {
                                 format!(
-                                    "Voice Models Folder ({} found · auto-supports 48k / 40k / 32k)",
+                                    "Voice Models Folder ({} found · auto-supports 48k / 44.1k / 40k)",
                                     self.models.len()
                                 )
                             }),
@@ -87,7 +87,7 @@ impl EasyRvcApp {
                                     .py(px(7.0))
                                     .rounded(px(8.0))
                                     .bg(p.bg_input)
-                                    .border_1()
+                                    .border(px(0.5))
                                     .border_color(p.border)
                                     .text_size(px(12.0))
                                     .text_color(p.text_secondary)
@@ -146,10 +146,10 @@ impl EasyRvcApp {
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .bg(p.accent_soft)
-                                    .border_1()
+                                    .border(px(0.5))
                                     .border_color(p.accent)
                                     .cursor_pointer()
-                                    .text_color(if p.is_dark { p.text_primary } else { p.accent })
+                                    .text_color(p.accent_text)
                                     .hover(|st| st.bg(p.accent).text_color(p.accent_fg))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.open_external_link(MODELSCOPE_URL);
@@ -166,10 +166,10 @@ impl EasyRvcApp {
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .bg(p.accent_soft)
-                                    .border_1()
+                                    .border(px(0.5))
                                     .border_color(p.accent)
                                     .cursor_pointer()
-                                    .text_color(if p.is_dark { p.text_primary } else { p.accent })
+                                    .text_color(p.accent_text)
                                     .hover(|st| st.bg(p.accent).text_color(p.accent_fg))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.open_external_link(HUGGINGFACE_URL);
@@ -181,7 +181,7 @@ impl EasyRvcApp {
                             ),
                     ),
             )
-            .child(div().h(px(1.0)).w_full().bg(p.border))
+            .child(div().h(px(0.5)).w_full().bg(p.border))
             // Soundpad dir
             .child(
                 div()
@@ -212,7 +212,7 @@ impl EasyRvcApp {
                                     .py(px(7.0))
                                     .rounded(px(8.0))
                                     .bg(p.bg_input)
-                                    .border_1()
+                                    .border(px(0.5))
                                     .border_color(p.border)
                                     .text_size(px(12.0))
                                     .text_color(p.text_secondary)
@@ -279,7 +279,7 @@ impl EasyRvcApp {
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
+            .border(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()
@@ -460,8 +460,8 @@ impl EasyRvcApp {
                     .text_size(px(12.0))
                     .text_color(p.text_muted)
                     .child(s.t(
-                        "默认参数：切片 280ms · 平滑衔接 80ms · 上下文 500ms · 48k / 40k / 32k 自动重采样",
-                        "Defaults: 280ms chunk · 80ms crossfade · 500ms context · auto 48k/40k/32k resample",
+                        "默认参数：切片 280ms · 平滑衔接 80ms · 上下文 500ms · 48k / 44.1k / 40k 自动重采样",
+                        "Defaults: 280ms chunk · 80ms crossfade · 500ms context · auto 48k/44.1k/40k resample",
                     )),
             )
     }
@@ -480,7 +480,7 @@ impl EasyRvcApp {
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
+            .border(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()
@@ -504,7 +504,7 @@ impl EasyRvcApp {
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(if vb_ok { p.success } else { p.warning })
+                                    .text_color(if vb_ok { p.success_text } else { p.warning })
                                     .child(if vb_ok {
                                         s.t("VB-CABLE 虚拟声卡已就绪", "VB-CABLE is ready")
                                     } else {
@@ -545,10 +545,10 @@ impl EasyRvcApp {
                                         .py(px(6.0))
                                         .rounded(px(8.0))
                                         .bg(p.accent_soft)
-                                        .border_1()
+                                        .border(px(0.5))
                                         .border_color(p.accent)
                                         .text_size(px(12.0))
-                                        .text_color(if p.is_dark { p.text_primary } else { p.accent })
+                                        .text_color(p.accent_text)
                                         .cursor_pointer()
                                         .hover(|st| st.bg(p.accent).text_color(p.accent_fg))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -578,7 +578,7 @@ impl EasyRvcApp {
                             ),
                     ),
             )
-            .child(div().h(px(1.0)).w_full().bg(p.border))
+            .child(div().h(px(0.5)).w_full().bg(p.border))
             .child(
                 div()
                     .flex()
@@ -682,7 +682,7 @@ impl EasyRvcApp {
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
+            .border(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()

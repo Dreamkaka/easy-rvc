@@ -1,7 +1,34 @@
 //! Windows Core Audio endpoint enumeration, one-click default microphone hijacking/restoration
 //! via IPolicyConfig, VB-CABLE detection/silent install, and HWND hide/show for system tray.
 
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+type RoleDefaults = [Option<String>; 3];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MicRouteBackup {
+    cable_id: String,
+    previous: RoleDefaults,
+}
+
+impl MicRouteBackup {
+    pub fn from_legacy(cable_id: String, original: &str) -> Self {
+        Self { cable_id, previous: std::array::from_fn(|_| Some(original.into())) }
+    }
+}
+
+fn defaults_to_restore<'a>(
+    previous: &'a RoleDefaults,
+    current: &RoleDefaults,
+    cable_id: &str,
+) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    let still_using_cable = current.each_ref().map(|id| id.as_deref() == Some(cable_id));
+    previous.iter().enumerate().filter_map(move |(index, original)| {
+        let original = original.as_deref()?;
+        still_using_cable[index].then_some((index, original))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioEndpoint {
@@ -94,7 +121,7 @@ mod win_impl {
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
         STGM_READ,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -105,6 +132,23 @@ mod win_impl {
 
     // Standard Windows Vista+ undocumented IPolicyConfig interface for setting default audio device
     const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
+
+    struct ComApartment(bool);
+
+    impl ComApartment {
+        fn enter() -> Self {
+            Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() })
+        }
+    }
+
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
     #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
     unsafe trait IPolicyConfig: windows_core::IUnknown {
@@ -197,7 +241,7 @@ mod win_impl {
 
     pub fn inspect_audio_environment() -> AudioEnvironment {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com = ComApartment::enter();
             let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
@@ -257,48 +301,109 @@ mod win_impl {
         let Some(vb_render) = env.vbcable_render.clone() else {
             return Ok(());
         };
-        let real_speaker_id = env.default_physical_speaker().map(|d| d.id.clone());
-
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let policy: IPolicyConfig =
-                CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
-                    .map_err(|e| format!("无法初始化 IPolicyConfig: {e}"))?;
+            let _com = ComApartment::enter();
+            let (enumerator, policy) = audio_interfaces()?;
+            let previous = role_defaults(&enumerator, eRender)?;
+            if !visible && previous.iter().any(|id| id.as_deref() == Some(vb_render.id.as_str())) {
+                return Ok(());
+            }
 
             let wide = to_wide(&vb_render.id);
             let hr = policy.set_endpoint_visibility(PCWSTR(wide.as_ptr()), if visible { 1 } else { 0 });
             if hr.is_err() {
                 return Err(format!("切换内部通道显隐失败 ({:?})", hr));
             }
-        }
-
-        if visible {
-            // Give Windows Audiosrv time to bring the endpoint online, and ensure the user's
-            // real headphones/speakers remain the default playback output.
-            std::thread::sleep(std::time::Duration::from_millis(320));
-            if let Some(spk_id) = real_speaker_id {
-                let _ = set_default_audio_endpoint(&spk_id);
+            if visible {
+                // Wait for Audiosrv to publish the newly enabled endpoint.
+                std::thread::sleep(std::time::Duration::from_millis(320));
+                let current = role_defaults(&enumerator, eRender)?;
+                restore_roles(&policy, &previous, &current, &vb_render.id)?;
             }
+            Ok(())
         }
-        Ok(())
     }
 
-    pub fn set_default_audio_endpoint(device_id: &str) -> Result<(), String> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let policy: IPolicyConfig =
-                CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
-                    .map_err(|e| format!("无法初始化 Windows IPolicyConfig COM 接口: {e}"))?;
+    unsafe fn audio_interfaces() -> Result<(IMMDeviceEnumerator, IPolicyConfig), String> {
+        let enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|e| format!("无法枚举 Windows 音频设备：{e}"))?;
+        let policy = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+            .map_err(|e| format!("无法初始化 Windows 音频切换接口：{e}"))?;
+        Ok((enumerator, policy))
+    }
 
-            let wide = to_wide(device_id);
-            let pcw = PCWSTR(wide.as_ptr());
-            for role in [eConsole, eMultimedia, eCommunications] {
-                let hr = policy.set_default_endpoint(pcw, role);
-                if hr.is_err() {
-                    return Err(format!("切换系统默认录音设备失败 (HRESULT={:?})", hr));
+    unsafe fn role_defaults(
+        enumerator: &IMMDeviceEnumerator,
+        flow: EDataFlow,
+    ) -> Result<RoleDefaults, String> {
+        let mut defaults: RoleDefaults = Default::default();
+        for (index, role) in ROLES.into_iter().enumerate() {
+            match enumerator.GetDefaultAudioEndpoint(flow, role) {
+                Ok(endpoint) => {
+                    defaults[index] = Some(device_id(&endpoint).ok_or("无法读取默认音频设备 ID")?);
+                }
+                // HRESULT_FROM_WIN32(ERROR_NOT_FOUND): no default for this role.
+                Err(error) if error.code() == HRESULT(0x80070490u32 as i32) => {}
+                Err(error) => return Err(format!("无法读取 Windows 默认音频设备：{error}")),
+            }
+        }
+        Ok(defaults)
+    }
+
+    unsafe fn set_role(policy: &IPolicyConfig, index: usize, device_id: &str) -> Result<(), String> {
+        let wide = to_wide(device_id);
+        policy.set_default_endpoint(PCWSTR(wide.as_ptr()), ROLES[index])
+            .ok().map_err(|error| format!("切换系统默认音频设备失败：{error}"))
+    }
+
+    unsafe fn restore_roles(
+        policy: &IPolicyConfig,
+        previous: &RoleDefaults,
+        current: &RoleDefaults,
+        cable_id: &str,
+    ) -> Result<(), String> {
+        let mut result = Ok(());
+        for (index, original) in defaults_to_restore(previous, current, cable_id) {
+            if original != cable_id {
+                if let Err(error) = set_role(policy, index, original) {
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    }
+
+    pub fn capture_recording_route(cable_id: String) -> Result<MicRouteBackup, String> {
+        unsafe {
+            let _com = ComApartment::enter();
+            let (enumerator, _) = audio_interfaces()?;
+            let previous = role_defaults(&enumerator, eCapture)?;
+            Ok(MicRouteBackup { cable_id, previous })
+        }
+    }
+
+    pub fn apply_recording_route(backup: &MicRouteBackup) -> Result<(), String> {
+        unsafe {
+            let _com = ComApartment::enter();
+            let (enumerator, policy) = audio_interfaces()?;
+            let current = role_defaults(&enumerator, eCapture)?;
+            for (index, original) in backup.previous.iter().enumerate() {
+                if original.is_some() && current[index] == *original
+                    && original.as_deref() != Some(backup.cable_id.as_str())
+                {
+                    set_role(&policy, index, &backup.cable_id)?;
                 }
             }
             Ok(())
+        }
+    }
+
+    pub fn restore_recording_route(backup: &MicRouteBackup) -> Result<(), String> {
+        unsafe {
+            let _com = ComApartment::enter();
+            let (enumerator, policy) = audio_interfaces()?;
+            let current = role_defaults(&enumerator, eCapture)?;
+            restore_roles(&policy, &backup.previous, &current, &backup.cable_id)
         }
     }
 
@@ -565,9 +670,10 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    apply_vbcable_friendly_names_elevated, hide_window, inspect_audio_environment,
+    apply_recording_route, apply_vbcable_friendly_names_elevated, capture_recording_route,
+    hide_window, inspect_audio_environment,
     launch_vbcable_installer, launch_vbcable_organizer, open_folder, open_url,
-    set_default_audio_endpoint, set_vbcable_render_visible, show_window,
+    restore_recording_route, set_vbcable_render_visible, show_window,
 };
 
 #[cfg(not(windows))]
@@ -588,9 +694,13 @@ pub fn inspect_audio_environment() -> AudioEnvironment {
     AudioEnvironment::default()
 }
 #[cfg(not(windows))]
-pub fn set_default_audio_endpoint(_device_id: &str) -> Result<(), String> {
-    Ok(())
+pub fn capture_recording_route(_cable_id: String) -> Result<MicRouteBackup, String> {
+    Err("仅支持 Windows".into())
 }
+#[cfg(not(windows))]
+pub fn apply_recording_route(_backup: &MicRouteBackup) -> Result<(), String> { Ok(()) }
+#[cfg(not(windows))]
+pub fn restore_recording_route(_backup: &MicRouteBackup) -> Result<(), String> { Ok(()) }
 #[cfg(not(windows))]
 pub fn hide_window(_hwnd_raw: isize) {}
 #[cfg(not(windows))]
@@ -604,4 +714,17 @@ pub fn launch_vbcable_installer() -> Result<String, String> {
 #[cfg(not(windows))]
 pub fn open_url(_url: &str) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoration_keeps_roles_the_user_changed() {
+        let previous = [Some("desktop".into()), Some("media".into()), Some("headset".into())];
+        let current = [Some("cable".into()), Some("external-speaker".into()), Some("cable".into())];
+        let restored: Vec<_> = defaults_to_restore(&previous, &current, "cable").collect();
+        assert_eq!(restored, [(0, "desktop"), (2, "headset")]);
+    }
 }

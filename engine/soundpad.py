@@ -2,10 +2,24 @@
 
 import os
 import threading
+from collections import OrderedDict
 import numpy as np
 
 
 TARGET_SR = 48000
+
+
+def _resample(audio, src, dst):
+    if src == dst or not audio.size:
+        return audio
+    try:
+        import soxr
+
+        return soxr.resample(audio, src, dst, quality="HQ")
+    except (ImportError, ValueError):
+        length = round(audio.size * dst / src)
+        positions = np.arange(length, dtype=np.float64) * (src / dst)
+        return np.interp(positions, np.arange(audio.size), audio).astype(np.float32)
 
 
 def _decode_audio_48k_mono(file_path: str) -> np.ndarray:
@@ -31,25 +45,10 @@ def _decode_audio_48k_mono(file_path: str) -> np.ndarray:
             import librosa
 
             audio, sr = librosa.load(file_path, sr=TARGET_SR, mono=True)
-            return np.asarray(audio, dtype=np.float32)
         except Exception as err:
             raise RuntimeError(f"Failed to decode audio '{file_path}': {err}") from err
 
-    if sr != TARGET_SR:
-        try:
-            import soxr
-
-            audio = soxr.resample(audio, sr, TARGET_SR, quality="HQ")
-        except Exception:
-            # Linear interpolation fallback if soxr is unavailable
-            new_len = int(round(len(audio) * TARGET_SR / float(sr)))
-            if new_len <= 0:
-                return np.zeros(0, dtype=np.float32)
-            x_old = np.linspace(0.0, 1.0, len(audio), endpoint=False)
-            x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
-            audio = np.interp(x_new, x_old, audio)
-
-    audio = np.asarray(audio, dtype=np.float32)
+    audio = np.asarray(_resample(audio, sr, TARGET_SR), dtype=np.float32)
     peak = float(np.max(np.abs(audio))) if audio.size > 0 else 0.0
     if peak > 1.0:
         audio = audio / peak
@@ -59,68 +58,108 @@ def _decode_audio_48k_mono(file_path: str) -> np.ndarray:
 class SoundpadPlayer:
     """Plays decoded audio directly into the virtual mic mixer without RVC processing."""
 
-    def __init__(self, target_sr: int = TARGET_SR):
-        self.target_sr = target_sr
+    def __init__(self):
         self._lock = threading.Lock()
-        self._cache: dict[str, np.ndarray] = {}
-        self._buffer: np.ndarray | None = None
-        self._cursor: int = 0
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
+        self._tracks = [None, None]
+        self._cursors = [0, 0]
         self._current_path: str | None = None
+        self._playback_id = None
+        self._app_source = None
         self.volume: float = 0.85
         self.monitor_enabled: bool = True
 
-    def play(self, file_path: str) -> str:
+    def play(self, file_path: str, output_sr=TARGET_SR, monitor_sr=None, playback_id=None) -> str:
         norm = os.path.abspath(file_path)
-        audio = self._cache.get(norm)
+        stat = os.stat(norm)
+        key = (norm, stat.st_size, stat.st_mtime_ns)
+        audio = self._cache.get(key)
         if audio is None:
             audio = _decode_audio_48k_mono(norm)
-            # Keep cache bounded to 24 clips to keep RAM lean
-            if len(self._cache) >= 24:
-                self._cache.pop(next(iter(self._cache)))
-            self._cache[norm] = audio
+            budget = 32 * 1024**2
+            if audio.nbytes <= budget:
+                while self._cache and (
+                    self._cache_bytes + audio.nbytes > budget or len(self._cache) >= 24
+                ):
+                    _, evicted = self._cache.popitem(last=False)
+                    self._cache_bytes -= evicted.nbytes
+                self._cache[key] = audio
+                self._cache_bytes += audio.nbytes
+        else:
+            self._cache.move_to_end(key)
 
+        output = _resample(audio, TARGET_SR, output_sr)
+        monitor = None
+        if monitor_sr is not None:
+            monitor = output if monitor_sr == output_sr else _resample(audio, TARGET_SR, monitor_sr)
         with self._lock:
-            self._buffer = audio
-            self._cursor = 0
+            self._tracks[:] = [output, monitor]
+            self._cursors[:] = [0, 0]
             self._current_path = norm
+            self._playback_id = playback_id
         return os.path.basename(norm)
+
+    def use_app_audio(self, source, name, playback_id):
+        with self._lock:
+            self._app_source = source
+            self._current_path = name
+            self._playback_id = playback_id
 
     def stop(self) -> None:
         with self._lock:
-            self._buffer = None
-            self._cursor = 0
+            source, self._app_source = self._app_source, None
+            self._tracks[:] = [None, None]
+            self._cursors[:] = [0, 0]
             self._current_path = None
+            self._playback_id = None
+        if source is not None:
+            source.close()
 
     @property
     def is_playing(self) -> bool:
-        with self._lock:
-            return self._buffer is not None and self._cursor < len(self._buffer)
+        return self.current_path is not None
 
     @property
     def current_path(self) -> str | None:
+        return self.playback_state()[1]
+
+    def playback_state(self):
         with self._lock:
-            if self._buffer is None or self._cursor >= len(self._buffer):
-                return None
-            return self._current_path
+            source = self._app_source
+            playing = source.active if source is not None else self._tracks[0] is not None
+            path = self._current_path if playing else None
+            return self._playback_id, path
 
-    def pull_frames(self, num_frames: int) -> np.ndarray | None:
-        """Pull `num_frames` mono float32 samples scaled by `self.volume`, or None if idle."""
+    def pull_frames(self, num_frames: int, *, monitor=False) -> np.ndarray | None:
+        """Pull float32 samples at the output rate, or None when idle."""
         with self._lock:
-            if self._buffer is None or self._cursor >= len(self._buffer):
-                self._buffer = None
-                self._current_path = None
+            source = self._app_source
+            volume = self.volume
+        if source is not None:
+            # The selected app already plays to its local headphones/speakers.
+            return source.pull_frames(num_frames, volume) if not monitor and source.active else None
+
+        with self._lock:
+            track = int(monitor)
+            audio = self._tracks[track]
+            if audio is None:
                 return None
+            start = self._cursors[track]
+            if start >= audio.size:
+                self._tracks[track] = None
+                return None
+            end = start + num_frames
+            chunk = audio[start:end]
+            self._cursors[track] = end
+            audible = not monitor or self.monitor_enabled
+            volume = self.volume
 
-            end = self._cursor + num_frames
-            chunk = self._buffer[self._cursor : end]
-            self._cursor = end
-            if self._cursor >= len(self._buffer):
-                self._buffer = None
-                self._current_path = None
-
-            out = np.zeros(num_frames, dtype=np.float32)
-            out[: len(chunk)] = chunk * float(self.volume)
-            return out
+        if not audible:
+            return None
+        out = np.zeros(num_frames, dtype=np.float32)
+        np.multiply(chunk, volume, out=out[: chunk.size])
+        return out
 
 
 def soft_mix(voice: np.ndarray, sfx: np.ndarray | None) -> np.ndarray:
@@ -131,5 +170,6 @@ def soft_mix(voice: np.ndarray, sfx: np.ndarray | None) -> np.ndarray:
     peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
     if peak <= 0.95:
         return mixed
-    # Smooth knee compression above 0.95
-    return np.tanh(mixed).astype(np.float32)
+    amplitude = np.abs(mixed)
+    excess = np.maximum(amplitude - 0.95, 0.0)
+    return np.copysign(amplitude - excess + excess / (1 + 20 * excess), mixed)

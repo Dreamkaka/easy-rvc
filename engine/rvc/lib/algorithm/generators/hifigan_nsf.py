@@ -4,9 +4,8 @@ from typing import Optional
 import torch
 from torch.nn.utils import remove_weight_norm
 from torch.nn.utils.parametrizations import weight_norm
-from torch.utils.checkpoint import checkpoint
 
-from rvc.lib.algorithm.commons import init_weights
+from rvc.lib.algorithm.commons import init_weights, upsample_padding
 from rvc.lib.algorithm.generators.hifigan import SineGenerator
 from rvc.lib.algorithm.residuals import LRELU_SLOPE, ResBlock
 
@@ -69,7 +68,6 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         upsample_kernel_sizes (list): List of kernel sizes for the transposed convolutional layers used for upsampling.
         gin_channels (int): Number of input channels for the global conditioning. If 0, no global conditioning is used.
         sr (int): Sampling rate of the audio.
-        checkpointing (bool, optional): Whether to use gradient checkpointing to save memory during training. Defaults to False.
     """
 
     def __init__(
@@ -82,13 +80,11 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         upsample_kernel_sizes: list,
         gin_channels: int,
         sr: int,
-        checkpointing: bool = False,
     ):
         super(HiFiGANNSFGenerator, self).__init__()
 
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
-        self.checkpointing = checkpointing
         self.f0_upsamp = torch.nn.Upsample(scale_factor=math.prod(upsample_rates))
         self.m_source = SourceModuleHnNSF(sample_rate=sr, harmonic_num=0)
 
@@ -109,12 +105,7 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         ]
 
         for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
-            # handling odd upsampling rates
-            if u % 2 == 0:
-                # old method
-                padding = (k - u) // 2
-            else:
-                padding = u // 2 + u % 2
+            padding, output_padding = upsample_padding(k, u)
 
             self.ups.append(
                 weight_norm(
@@ -124,21 +115,10 @@ class HiFiGANNSFGenerator(torch.nn.Module):
                         k,
                         u,
                         padding=padding,
-                        output_padding=u % 2,
+                        output_padding=output_padding,
                     )
                 )
             )
-            """ handling odd upsampling rates
-            #  s   k   p
-            # 40  80  20
-            # 32  64  16
-            #  4   8   2
-            #  2   3   1
-            # 63 125  31
-            #  9  17   4
-            #  3   5   1
-            #  1   1   0
-            """
             stride = stride_f0s[i]
             kernel = 1 if stride == 1 else stride * 2 - stride % 2
             padding = 0 if stride == 1 else (kernel - stride) // 2
@@ -183,27 +163,13 @@ class HiFiGANNSFGenerator(torch.nn.Module):
 
         for i, (ups, noise_convs) in enumerate(zip(self.ups, self.noise_convs)):
             x = torch.nn.functional.leaky_relu(x, self.lrelu_slope)
-            # Apply upsampling layer
-            if self.training and self.checkpointing:
-                x = checkpoint(ups, x, use_reentrant=False)
-                x = x + noise_convs(har_source)
-                xs = sum(
-                    [
-                        checkpoint(resblock, x, use_reentrant=False)
-                        for j, resblock in enumerate(self.resblocks)
-                        if j in range(i * self.num_kernels, (i + 1) * self.num_kernels)
-                    ]
-                )
-            else:
-                x = ups(x)
-                x = x + noise_convs(har_source)
-                xs = sum(
-                    [
-                        resblock(x)
-                        for j, resblock in enumerate(self.resblocks)
-                        if j in range(i * self.num_kernels, (i + 1) * self.num_kernels)
-                    ]
-                )
+            x = ups(x) + noise_convs(har_source)
+            start = i * self.num_kernels
+            xs = sum(
+                resblock(x)
+                for j, resblock in enumerate(self.resblocks)
+                if start <= j < start + self.num_kernels
+            )
             x = xs / self.num_kernels
 
         x = torch.nn.functional.leaky_relu(x)

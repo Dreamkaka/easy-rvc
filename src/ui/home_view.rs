@@ -1,8 +1,9 @@
+use crate::engine_bridge::ModelLoadState;
 use crate::i18n::Strings;
-use crate::ui::app_view::{ActiveTab, EasyRvcApp};
+use crate::ui::app_view::{model_load_label, ActiveTab, EasyRvcApp};
 use crate::ui::theme::Palette;
 use gpui::{
-    div, px, relative, Context, InteractiveElement, IntoElement, ParentElement,
+    div, px, relative, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled,
 };
 
@@ -29,13 +30,45 @@ impl EasyRvcApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let on = self.enabled;
+        let status = self.telemetry.model_load;
+        let title = if status != ModelLoadState::Idle {
+            model_load_label(status, s)
+        } else if on && self.telemetry.running {
+            s.t("原声直通", "Mic Passthrough")
+        } else if on && self.telemetry.last_error.is_some() {
+            s.t("音频启动失败", "Audio Startup Failed")
+        } else if on {
+            s.t("正在启动音频", "Starting Audio")
+        } else {
+            s.t("实时变声", "Voice Changer")
+        };
+        let hint = if status == ModelLoadState::Idle {
+            s.t("热键 Ctrl+Alt+M", "Shortcut Ctrl+Alt+M").to_owned()
+        } else {
+            self.selected_model().map(|model| model.display_name.clone()).unwrap_or_default()
+        };
+        let stage = match status {
+            ModelLoadState::Preparing => Some(0),
+            ModelLoadState::Loading => Some(1),
+            ModelLoadState::WarmingUp => Some(2),
+            _ => None,
+        };
+        let monitor_output = if self.telemetry.running {
+            self.telemetry.monitor_device.as_deref().map(|device| {
+                format!("{} {device}", s.t("耳返输出", "Monitor output"))
+            }).or_else(|| {
+                self.config.monitor_enabled.then(|| s.t("耳返输出不可用", "Monitor output unavailable").into())
+            })
+        } else {
+            None
+        };
 
         div()
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
-            .border_color(if on { p.success } else { p.border })
+            .border(px(0.5))
+            .border_color(p.border)
             .flex()
             .items_center()
             .justify_between()
@@ -50,29 +83,41 @@ impl EasyRvcApp {
                     .child(
                         div()
                             .text_size(px(15.0))
-                            .text_color(p.text_primary)
-                            .child(if on {
-                                s.t("变声已开启，直接说话即可", "Voice Changer Is Live")
-                            } else {
-                                s.t("一键开启实时变声", "Start Voice Changer")
-                            }),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(match status {
+                                ModelLoadState::Ready => p.success_text,
+                                ModelLoadState::Failed => p.danger_text,
+                                _ => p.text_primary,
+                            })
+                            .child(title),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(p.text_secondary)
-                            .child(if on {
-                                s.t(
-                                    "已自动接管系统麦克风，微信、游戏、语音软件直接生效（热键 Ctrl+Alt+M）",
-                                    "System default mic hijacked; apps receive converted voice (Ctrl+Alt+M)",
-                                )
-                            } else {
-                                s.t(
-                                    "开启后自动接管当前麦克风并输出到虚拟麦，关闭时自动还原（热键 Ctrl+Alt+M）",
-                                    "Automatically routes your mic through VB-CABLE and restores on stop (Ctrl+Alt+M)",
-                                )
-                            }),
-                    ),
+                            .child(hint),
+                    )
+                    .children(monitor_output.map(|device| {
+                        div().text_size(px(12.0)).text_color(p.text_secondary).child(device)
+                    }))
+                    .children(stage.map(|active| {
+                        div()
+                            .w(px(112.0))
+                            .h(px(4.0))
+                            .mt(px(3.0))
+                            .flex()
+                            .gap(px(3.0))
+                            .children((0..3).map(|index| {
+                                let segment = div().flex_1().rounded(px(2.0));
+                                if index < active {
+                                    segment.bg(p.accent)
+                                } else if index == active {
+                                    segment.bg(p.accent_soft).border(px(0.5)).border_color(p.accent)
+                                } else {
+                                    segment.bg(p.bg_subtle)
+                                }
+                            }))
+                    })),
             )
             .child(
                 div()
@@ -94,7 +139,7 @@ impl EasyRvcApp {
                                 p.bg_subtle
                             })
                             .text_color(if self.config.monitor_enabled {
-                                p.success
+                                p.success_text
                             } else {
                                 p.text_secondary
                             })
@@ -109,9 +154,9 @@ impl EasyRvcApp {
                                 this.toggle_monitor(cx);
                             }))
                             .child(if self.config.monitor_enabled {
-                                s.t("听自己：开", "Hear Self: ON")
+                                s.t("关闭耳返", "Mute Voice Monitor")
                             } else {
-                                s.t("听自己：关", "Hear Self")
+                                s.t("开启耳返", "Enable Voice Monitor")
                             }),
                     )
                     .child(
@@ -121,13 +166,15 @@ impl EasyRvcApp {
                             .py(px(9.0))
                             .rounded(px(8.0))
                             .cursor_pointer()
-                            .bg(if on { p.success } else { p.accent })
+                            .bg(if on { p.bg_subtle } else { p.accent })
                             .text_size(px(13.0))
-                            .text_color(p.accent_fg)
+                            .text_color(if on { p.text_primary } else { p.accent_fg })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_master_switch(cx);
                             }))
-                            .child(if on {
+                            .child(if on && status.is_loading() {
+                                s.t("取消加载", "Cancel Loading")
+                            } else if on {
                                 s.t("关闭变声", "Stop")
                             } else {
                                 s.t("开启变声", "Start")
@@ -204,7 +251,7 @@ impl EasyRvcApp {
                         .rounded(px(8.0))
                         .cursor_pointer()
                         .bg(if is_selected { p.accent_soft } else { p.bg_card })
-                        .border_1()
+                        .border(px(0.5))
                         .border_color(if is_selected { p.accent } else { p.border })
                         .hover(|st| if is_selected { st } else { st.bg(p.bg_hover) })
                         .flex()
@@ -226,14 +273,14 @@ impl EasyRvcApp {
                                         .flex()
                                         .justify_center()
                                         .text_size(px(12.0))
-                                        .text_color(if is_selected { p.accent } else { p.text_muted })
+                                    .text_color(if is_selected { p.accent_text } else { p.text_muted })
                                         .child(if is_selected { "✓" } else { "○" }),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(13.0))
-                                        .text_color(if is_selected && !p.is_dark {
-                                            p.accent
+                                    .text_color(if is_selected {
+                                        p.accent_text
                                         } else {
                                             p.text_primary
                                         })
@@ -264,7 +311,7 @@ impl EasyRvcApp {
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
+            .border(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()
@@ -316,7 +363,7 @@ impl EasyRvcApp {
             )
             .child(model_list)
             // Hairline divider separating voice choice from pitch control (no nested card)
-            .child(div().h(px(1.0)).w_full().bg(p.border))
+            .child(div().h(px(0.5)).w_full().bg(p.border))
             // Pitch control
             .child(
                 div()
@@ -457,7 +504,7 @@ impl EasyRvcApp {
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
+            .border(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()
@@ -501,12 +548,12 @@ impl EasyRvcApp {
                             .cursor_pointer()
                             .text_size(px(12.0))
                             .bg(if self.config.vad_enabled {
-                                p.success
+                                p.success_soft
                             } else {
                                 p.bg_subtle
                             })
                             .text_color(if self.config.vad_enabled {
-                                p.accent_fg
+                                p.success_text
                             } else {
                                 p.text_secondary
                             })
@@ -528,7 +575,7 @@ impl EasyRvcApp {
                     .h(px(18.0))
                     .rounded(px(9.0))
                     .bg(p.bg_input)
-                    .border_1()
+                    .border(px(0.5))
                     .border_color(p.border)
                     .overflow_hidden()
                     .child(
@@ -579,12 +626,12 @@ impl EasyRvcApp {
                     .text_color(p.text_muted)
                     .child(if s.is_zh() {
                         format!(
-                            "当前音量 {:.0} dB · 红线门限 {:.0} dB",
+                            "当前音量 {:.0} dB / 门限 {:.0} dB",
                             self.telemetry.rms_db, self.config.threshold_db
                         )
                     } else {
                         format!(
-                            "Level {:.0} dB · Gate {:.0} dB",
+                            "Level {:.0} dB / Gate {:.0} dB",
                             self.telemetry.rms_db, self.config.threshold_db
                         )
                     })

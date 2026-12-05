@@ -1,9 +1,46 @@
 use crate::i18n::LanguageSetting;
 use crate::ui::theme::ThemeMode;
+use crate::win_audio::{self, MicRouteBackup};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    let sequence = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".easyrvc-{}-{sequence}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = write_result.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_can_replace_existing_preferences() {
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("easy-rvc-config-test-{}-{suffix}", std::process::id()));
+        let path = dir.join("config.json");
+        write_json(&path, &"first").unwrap();
+        write_json(&path, &"second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\"second\"");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,10 +114,7 @@ impl ModelSidecarConfig {
     }
 
     pub fn save_for(&self, pth_path: &Path) {
-        let path = Self::sidecar_path_for(pth_path);
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, text);
-        }
+        let _ = write_json(&Self::sidecar_path_for(pth_path), self);
     }
 }
 
@@ -102,7 +136,10 @@ pub struct AppConfig {
     pub sfx_monitor: bool,
     pub preferred_input_device: Option<String>,
     pub close_action: CloseAction,
-    pub saved_original_mic_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_original_mic_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_route_backup: Option<MicRouteBackup>,
     pub theme_mode: ThemeMode,
     pub language: LanguageSetting,
 }
@@ -126,6 +163,7 @@ impl Default for AppConfig {
             preferred_input_device: None,
             close_action: CloseAction::Ask,
             saved_original_mic_id: None,
+            mic_route_backup: None,
             theme_mode: ThemeMode::System,
             language: LanguageSetting::Auto,
         }
@@ -156,13 +194,30 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        let path = Self::config_file_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        let _ = self.save_checked();
+    }
+
+    pub fn save_checked(&self) -> io::Result<()> {
+        write_json(&Self::config_file_path(), self)
+    }
+
+    pub fn restore_recording_route(&mut self) -> Result<(), String> {
+        let backup = self.mic_route_backup.clone().or_else(|| {
+            let original = self.saved_original_mic_id.as_deref()?;
+            let cable = win_audio::inspect_audio_environment().vbcable_capture?;
+            Some(MicRouteBackup::from_legacy(cable.id, original))
+        });
+        let Some(backup) = backup else { return Ok(()) };
+        win_audio::restore_recording_route(&backup)?;
+
+        let route = self.mic_route_backup.take();
+        let legacy = self.saved_original_mic_id.take();
+        if let Err(error) = self.save_checked() {
+            self.mic_route_backup = route;
+            self.saved_original_mic_id = legacy;
+            return Err(format!("麦克风已恢复，但无法更新恢复记录：{error}"));
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, text);
-        }
+        Ok(())
     }
 
     /// Reads pitch from `<model_stem>.easyrvc.json` inside the model's folder first,

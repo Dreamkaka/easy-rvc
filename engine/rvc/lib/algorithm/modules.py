@@ -12,7 +12,6 @@ class WaveNet(torch.nn.Module):
         dilation_rate (int): Dilation rate of the convolution.
         n_layers (int): Number of convolutional layers.
         gin_channels (int, optional): Number of conditioning channels. Defaults to 0.
-        p_dropout (float, optional): Dropout probability. Defaults to 0.
     """
 
     def __init__(
@@ -22,7 +21,6 @@ class WaveNet(torch.nn.Module):
         dilation_rate,
         n_layers: int,
         gin_channels: int = 0,
-        p_dropout: int = 0,
     ):
         super().__init__()
         assert kernel_size % 2 == 1, "Kernel size must be odd for proper padding."
@@ -32,12 +30,9 @@ class WaveNet(torch.nn.Module):
         self.dilation_rate = dilation_rate
         self.n_layers = n_layers
         self.gin_channels = gin_channels
-        self.p_dropout = p_dropout
-        self.n_channels_tensor = torch.IntTensor([hidden_channels])  # Static tensor
 
         self.in_layers = torch.nn.ModuleList()
         self.res_skip_layers = torch.nn.ModuleList()
-        self.drop = torch.nn.Dropout(p_dropout)
 
         # Conditional layer for global conditioning
         if gin_channels:
@@ -76,7 +71,7 @@ class WaveNet(torch.nn.Module):
             )
 
     def forward(self, x, x_mask, g=None):
-        output = x.clone().zero_()
+        output = torch.zeros_like(x)
 
         # Apply conditional layer if global conditioning is provided
         g = self.cond_layer(g) if g is not None else None
@@ -90,12 +85,11 @@ class WaveNet(torch.nn.Module):
                     :,
                 ]
                 if g is not None
-                else 0
+                else None
             )
 
             # Activation with fused Tanh-Sigmoid
-            acts = fused_add_tanh_sigmoid_multiply(x_in, g_l, self.n_channels_tensor)
-            acts = self.drop(acts)
+            acts = fused_add_tanh_sigmoid_multiply(x_in, g_l, self.hidden_channels)
 
             # Residual and skip connections
             res_skip_acts = self.res_skip_layers[i](acts)

@@ -1,3 +1,4 @@
+use crate::app_audio::AudioApp;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -8,11 +9,30 @@ use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModelLoadState {
+    #[default]
+    Idle,
+    Preparing,
+    Loading,
+    WarmingUp,
+    Ready,
+    Failed,
+}
+
+impl ModelLoadState {
+    pub fn is_loading(self) -> bool {
+        matches!(self, Self::Preparing | Self::Loading | Self::WarmingUp)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineTelemetry {
     pub connected: bool,
     pub running: bool,
-    pub rvc_ready: bool,
+    pub model_load: ModelLoadState,
+    pub model_error: Option<String>,
+    pub monitor_device: Option<String>,
     pub torch_available: bool,
     pub gpu_name: Option<String>,
     pub rms_db: f32,
@@ -21,9 +41,14 @@ pub struct EngineTelemetry {
     pub model_vram_mb: f32,
     pub sfx_playing: bool,
     pub sfx_path: Option<String>,
+    pub sfx_playback_id: u64,
+    pub sfx_finished: bool,
     pub status_message: String,
     pub last_error: Option<String>,
     pub recent_logs: VecDeque<String>,
+    request_id: u64,
+    process_id: Option<u32>,
+    starting: bool,
 }
 
 impl Default for EngineTelemetry {
@@ -31,7 +56,9 @@ impl Default for EngineTelemetry {
         Self {
             connected: false,
             running: false,
-            rvc_ready: false,
+            model_load: ModelLoadState::Idle,
+            model_error: None,
+            monitor_device: None,
             torch_available: false,
             gpu_name: None,
             rms_db: -90.0,
@@ -40,10 +67,25 @@ impl Default for EngineTelemetry {
             model_vram_mb: 0.0,
             sfx_playing: false,
             sfx_path: None,
+            sfx_playback_id: 0,
+            sfx_finished: false,
             status_message: "待机中".into(),
             last_error: None,
             recent_logs: VecDeque::with_capacity(40),
+            request_id: 0,
+            process_id: None,
+            starting: false,
         }
+    }
+}
+
+impl EngineTelemetry {
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    pub fn process_id(&self) -> Option<u32> {
+        self.process_id
     }
 }
 
@@ -186,6 +228,12 @@ impl EngineBridge {
             .take()
             .ok_or_else(|| "无法打开引擎 stdout".to_string())?;
         let stderr = child.stderr.take();
+        let pid = child.id();
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.process_id = Some(pid);
+            t.connected = false;
+            t.recent_logs.clear();
+        }
 
         let telem_out = Arc::clone(&self.telemetry);
         std::thread::spawn(move || {
@@ -200,23 +248,33 @@ impl EngineBridge {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                                Self::apply_event(&telem_out, &v);
+                                Self::apply_event(&telem_out, pid, &v);
                             }
                         }
                     }
                 }
             }
             if let Ok(mut t) = telem_out.lock() {
+                if t.process_id != Some(pid) {
+                    return;
+                }
+                let was_in_use = t.running || t.starting;
                 t.connected = false;
                 t.running = false;
-                t.rvc_ready = false;
+                t.starting = false;
+                t.monitor_device = None;
+                if t.model_load.is_loading() || t.model_load == ModelLoadState::Ready {
+                    t.model_load = ModelLoadState::Failed;
+                    t.model_error = Some(
+                        t.recent_logs.back().cloned()
+                            .unwrap_or_else(|| "音频引擎意外退出".into()),
+                    );
+                }
                 t.rms_db = -90.0;
                 t.gated = true;
                 t.model_vram_mb = 0.0;
-                if t.last_error.is_none() {
-                    if let Some(last_err_line) = t.recent_logs.back().cloned() {
-                        t.last_error = Some(format!("音频引擎意外退出: {last_err_line}"));
-                    }
+                if was_in_use && t.last_error.is_none() && t.model_load != ModelLoadState::Failed {
+                    t.last_error = Some("音频引擎意外退出".into());
                 }
             }
         });
@@ -234,6 +292,9 @@ impl EngineBridge {
                             let line = String::from_utf8_lossy(&raw).trim().to_string();
                             if !line.is_empty() {
                                 if let Ok(mut t) = telem_err.lock() {
+                                    if t.process_id != Some(pid) {
+                                        return;
+                                    }
                                     if t.recent_logs.len() >= 40 {
                                         t.recent_logs.pop_front();
                                     }
@@ -250,11 +311,17 @@ impl EngineBridge {
         Ok(())
     }
 
-    fn apply_event(telemetry: &Arc<Mutex<EngineTelemetry>>, v: &Value) {
+    fn apply_event(telemetry: &Arc<Mutex<EngineTelemetry>>, pid: u32, v: &Value) {
         let Ok(mut t) = telemetry.lock() else {
             return;
         };
+        if t.process_id != Some(pid)
+            || v.get("request_id").and_then(Value::as_u64).is_some_and(|id| id != t.request_id)
+        {
+            return;
+        }
         let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let current_sound = v.get("sfx_playback_id").and_then(Value::as_u64) == Some(t.sfx_playback_id);
         match kind {
             "ready" => {
                 t.connected = true;
@@ -281,20 +348,18 @@ impl EngineBridge {
                 if let Some(mb) = v.get("model_vram_mb").and_then(|x| x.as_f64()) {
                     t.model_vram_mb = mb as f32;
                 }
-                if let Some(sfx) = v.get("sfx_playing").and_then(|x| x.as_bool()) {
-                    t.sfx_playing = sfx;
+                if current_sound {
+                    t.sfx_path = v.get("sfx_path").and_then(Value::as_str).map(str::to_owned);
+                    t.sfx_playing = t.sfx_path.is_some();
+                    t.sfx_finished = !t.sfx_playing;
                 }
-                t.sfx_path = v
-                    .get("sfx_path")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
             }
             "state" => {
                 t.running = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
-                t.rvc_ready = v
-                    .get("rvc_ready")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
+                t.starting = false;
+                if let Some(device) = v.get("monitor_device") {
+                    t.monitor_device = device.as_str().map(str::to_owned);
+                }
                 if let Some(mb) = v.get("model_vram_mb").and_then(|x| x.as_f64()) {
                     t.model_vram_mb = mb as f32;
                 }
@@ -302,18 +367,43 @@ impl EngineBridge {
                     t.status_message = msg.to_string();
                 }
                 if !t.running {
+                    t.monitor_device = None;
+                    t.sfx_playing = false;
+                    t.sfx_path = None;
                     t.rms_db = -90.0;
                     t.gated = true;
                     t.latency_ms = 0.0;
                     t.model_vram_mb = 0.0;
                 }
             }
-            "sfx_started" => {
+            "model_progress" => {
+                let state = match v.get("stage").and_then(Value::as_str) {
+                    Some("preparing") => ModelLoadState::Preparing,
+                    Some("loading") => ModelLoadState::Loading,
+                    Some("warming_up") => ModelLoadState::WarmingUp,
+                    Some("ready") => ModelLoadState::Ready,
+                    Some("failed") => ModelLoadState::Failed,
+                    _ => return,
+                };
+                t.model_error = if state == ModelLoadState::Failed {
+                    v.get("message").and_then(Value::as_str).map(str::to_owned)
+                } else {
+                    None
+                };
+                t.model_load = state;
+            }
+            "sfx_started" if current_sound && !t.sfx_finished => {
                 t.sfx_playing = true;
                 t.sfx_path = v
                     .get("path")
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string());
+            }
+            "sfx_failed" if current_sound => {
+                t.sfx_playing = false;
+                t.sfx_path = None;
+                t.sfx_finished = true;
+                t.last_error = v.get("message").and_then(Value::as_str).map(str::to_owned);
             }
             "sfx_stopped" => {
                 t.sfx_playing = false;
@@ -344,19 +434,40 @@ impl EngineBridge {
         let Some(h) = guard.as_mut() else {
             return Err("音频引擎未启动".into());
         };
-        let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        writeln!(h.stdin, "{line}").map_err(|e| format!("向引擎发送指令失败: {e}"))?;
-        h.stdin.flush().map_err(|e| e.to_string())?;
-        Ok(())
+        Self::write_command(h, payload)
     }
 
-    pub fn start_stream(&self, params: StartEngineParams) -> Result<(), String> {
-        if let Ok(mut t) = self.telemetry.lock() {
+    fn write_command(handle: &mut ChildHandle, payload: Value) -> Result<(), String> {
+        let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        writeln!(handle.stdin, "{line}").map_err(|e| format!("向引擎发送指令失败：{e}"))?;
+        handle.stdin.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn start_stream(&self, params: StartEngineParams) -> Result<u64, String> {
+        let has_model = !params.model_path.is_empty();
+        let request_id = {
+            let mut t = self.telemetry.lock().map_err(|_| "IPC 锁异常".to_string())?;
+            t.request_id += 1;
             t.last_error = None;
-            t.status_message = "正在启动音频流与加载模型...".into();
-        }
-        self.send(json!({
+            t.running = false;
+            t.starting = true;
+            t.monitor_device = None;
+            t.sfx_playing = false;
+            t.sfx_path = None;
+            t.sfx_finished = false;
+            t.model_error = None;
+            t.model_load = if has_model {
+                ModelLoadState::Preparing
+            } else {
+                ModelLoadState::Idle
+            };
+            t.model_vram_mb = 0.0;
+            t.latency_ms = 0.0;
+            t.request_id
+        };
+        let result = self.send(json!({
             "cmd": "start",
+            "request_id": request_id,
             "model_path": params.model_path,
             "index_path": params.index_path,
             "input_device": params.input_device,
@@ -372,7 +483,19 @@ impl EngineBridge {
             "voice_enabled": params.voice_enabled,
             "sfx_volume": params.sfx_volume,
             "sfx_monitor": params.sfx_monitor,
-        }))
+        }));
+        if let Err(error) = &result {
+            if let Ok(mut t) = self.telemetry.lock() {
+                if t.request_id == request_id {
+                    t.starting = false;
+                    if has_model {
+                        t.model_load = ModelLoadState::Failed;
+                        t.model_error = Some(error.clone());
+                    }
+                }
+            }
+        }
+        result.map(|()| request_id)
     }
 
     pub fn update_live(&self, patch: Value) {
@@ -385,7 +508,34 @@ impl EngineBridge {
     }
 
     pub fn play_sfx(&self, path: &str) -> Result<(), String> {
-        self.send(json!({ "cmd": "play_sfx", "path": path }))
+        self.play_soundpad(json!({"cmd": "play_sfx", "path": path}))
+    }
+
+    pub fn play_app_audio(&self, app: &AudioApp) -> Result<(), String> {
+        let helper = std::env::current_exe().map_err(|error| error.to_string())?;
+        self.play_soundpad(json!({
+            "cmd": "play_app_audio", "pid": app.pid, "name": app.name,
+            "helper": helper.to_string_lossy(),
+        }))
+    }
+
+    fn play_soundpad(&self, mut command: Value) -> Result<(), String> {
+        let playback_id = {
+            let mut t = self.telemetry.lock().map_err(|_| "IPC 锁异常".to_string())?;
+            t.sfx_playback_id += 1;
+            t.sfx_finished = false;
+            t.sfx_playback_id
+        };
+        command["sfx_playback_id"] = json!(playback_id);
+        let result = self.send(command);
+        if result.is_err() {
+            if let Ok(mut t) = self.telemetry.lock() {
+                if t.sfx_playback_id == playback_id {
+                    t.sfx_finished = true;
+                }
+            }
+        }
+        result
     }
 
     pub fn stop_sfx(&self) {
@@ -393,13 +543,40 @@ impl EngineBridge {
     }
 
     pub fn stop_stream(&self) {
-        let _ = self.send(json!({ "cmd": "stop" }));
+        self.stop_stream_inner(false);
+    }
+
+    pub fn stop_failed_stream(&self) {
+        self.stop_stream_inner(true);
+    }
+
+    fn stop_stream_inner(&self, preserve_model_status: bool) {
+        let request_id = {
+            let Ok(mut t) = self.telemetry.lock() else { return };
+            t.request_id += 1;
+            t.running = false;
+            t.starting = false;
+            t.monitor_device = None;
+            t.sfx_playing = false;
+            t.sfx_path = None;
+            t.sfx_finished = false;
+            if !preserve_model_status {
+                t.model_load = ModelLoadState::Idle;
+                t.model_error = None;
+            }
+            t.request_id
+        };
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(handle) = guard.as_mut() {
+                let _ = Self::write_command(handle, json!({ "cmd": "stop", "request_id": request_id }));
+            }
+        }
     }
 
     pub fn shutdown(&self) {
-        let _ = self.send(json!({ "cmd": "quit" }));
         if let Ok(mut guard) = self.handle.lock() {
             if let Some(mut h) = guard.take() {
+                let _ = Self::write_command(&mut h, json!({ "cmd": "quit" }));
                 let _ = h.child.kill();
                 let _ = h.child.wait();
             }
@@ -410,5 +587,98 @@ impl EngineBridge {
 impl Drop for EngineBridge {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soundpad_completion_only_uses_the_latest_clip() {
+        let t = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(42),
+            sfx_playback_id: 9,
+            ..EngineTelemetry::default()
+        }));
+        let metrics = |playback, path| {
+            EngineBridge::apply_event(&t, 42, &json!({
+                "type": "metrics", "sfx_playback_id": playback, "sfx_path": path,
+            }));
+        };
+        metrics(8, None::<&str>);
+        assert!(!t.lock().unwrap().sfx_finished);
+        metrics(9, Some("clip.wav"));
+        assert!(t.lock().unwrap().sfx_playing);
+        metrics(9, None);
+        EngineBridge::apply_event(&t, 42, &json!({
+            "type": "sfx_started", "sfx_playback_id": 9, "path": "clip.wav",
+        }));
+        assert!(t.lock().unwrap().sfx_finished);
+        assert!(!t.lock().unwrap().sfx_playing);
+    }
+
+    #[test]
+    fn monitor_name_follows_the_confirmed_stream() {
+        let t = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(42),
+            request_id: 7,
+            ..EngineTelemetry::default()
+        }));
+        for (request, state) in [
+            (7, json!({"running": true, "monitor_device": "Actual monitor"})),
+            (6, json!({"running": true, "monitor_device": "Stale monitor"})),
+            (7, json!({"running": true, "rvc_ready": true})),
+        ] {
+            let mut event = state;
+            event["type"] = json!("state");
+            event["request_id"] = json!(request);
+            EngineBridge::apply_event(&t, 42, &event);
+        }
+        assert_eq!(t.lock().unwrap().monitor_device.as_deref(), Some("Actual monitor"));
+        EngineBridge::apply_event(&t, 42, &json!({"type": "state", "request_id": 7, "running": false}));
+        assert!(t.lock().unwrap().monitor_device.is_none());
+    }
+
+    #[test]
+    fn model_progress_belongs_to_the_current_start_request() {
+        let telemetry = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(42),
+            request_id: 7,
+            model_load: ModelLoadState::Preparing,
+            ..EngineTelemetry::default()
+        }));
+        let current = || telemetry.lock().unwrap().model_load;
+        let progress = |pid, request_id, stage| {
+            EngineBridge::apply_event(
+                &telemetry,
+                pid,
+                &json!({"type": "model_progress", "request_id": request_id, "stage": stage}),
+            );
+        };
+        progress(42, 6, "ready");
+        progress(41, 7, "ready");
+        assert_eq!(current(), ModelLoadState::Preparing);
+        progress(42, 7, "loading");
+        assert_eq!(current(), ModelLoadState::Loading);
+        progress(42, 7, "warming_up");
+        assert_eq!(current(), ModelLoadState::WarmingUp);
+        progress(42, 7, "ready");
+        assert_eq!(current(), ModelLoadState::Ready);
+        EngineBridge::apply_event(
+            &telemetry,
+            42,
+            &json!({"type": "error", "message": "Soundpad error"}),
+        );
+        assert_eq!(current(), ModelLoadState::Ready);
+
+        EngineBridge::apply_event(
+            &telemetry,
+            42,
+            &json!({"type": "model_progress", "request_id": 7, "stage": "failed", "message": "Invalid weights"}),
+        );
+        let failed = telemetry.lock().unwrap();
+        assert_eq!(failed.model_load, ModelLoadState::Failed);
+        assert_eq!(failed.model_error.as_deref(), Some("Invalid weights"));
     }
 }

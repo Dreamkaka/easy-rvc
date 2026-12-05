@@ -5,16 +5,14 @@ Uses trimmed Applio RVC realtime worker + WASAPI audio I/O + Soundpad dual-track
 """
 
 import gc
-import hashlib
 import json
 import os
 import queue
-import shutil
 import sys
-import tempfile
 import threading
 import time
 import traceback
+from contextlib import suppress
 
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 if ENGINE_DIR not in sys.path:
@@ -47,8 +45,9 @@ try:
 except Exception:
     _soxr = None
 
+from app_audio import AppAudioStream
 from soundpad import SoundpadPlayer, TARGET_SR, soft_mix
-from vad_filter import NoiseGateVAD, compute_rms_db
+from vad_filter import NoiseGateVAD
 
 _IPC_LOCK = threading.Lock()
 
@@ -132,12 +131,10 @@ def _find_device_by_name(sd, name: str | None, kind: str) -> int | None:
     else:
         for idx, d in candidates:
             low = d["name"].lower()
-            if "16ch" not in low and ("cable input" in low or "easy-rvc" in low or "vb-audio" in low):
+            if "16ch" not in low and ("cable input" in low or "easy-rvc" in low):
                 return idx
 
-    default_pair = sd.default.device
-    default_idx = default_pair[0] if kind == "input" else default_pair[1]
-    return int(default_idx) if default_idx is not None and default_idx >= 0 else None
+    return None
 
 
 _ML_IMPORTS_DONE = False
@@ -151,103 +148,60 @@ def _ensure_ml_imports() -> None:
     if _ML_IMPORTS_DONE:
         return
     import rvc.lib.zluda  # noqa: F401
-    from rvc.realtime.core import VoiceChanger  # noqa: F401
-    from transformers import HubertModel  # noqa: F401
+    import rvc.realtime.core  # noqa: F401 - preload PyTorch and FAISS
+    from rvc.lib.utils import get_hubert_model_class
 
+    get_hubert_model_class()
     _ML_IMPORTS_DONE = True
 
 
 class AudioRingBuffer:
-    """Thread-safe float32 mono FIFO ring buffer bridging RVC blocks to arbitrary WASAPI callback sizes."""
+    """Thread-safe float32 FIFO bridging producers to WASAPI callback sizes."""
 
-    def __init__(self, max_samples: int = 96000):
+    def __init__(self, max_samples: int = 96000, preroll_samples: int = 0, channels: int = 1):
         self._lock = threading.Lock()
-        self._buf = np.zeros(0, dtype=np.float32)
-        self._max_samples = max(4800, int(max_samples))
+        self._buf = np.empty((max(4800, int(max_samples)), channels), dtype=np.float32)
+        self._preroll = preroll_samples
+        self._head = self._size = 0
 
     def clear(self) -> None:
         with self._lock:
-            self._buf = np.zeros(0, dtype=np.float32)
+            self._head = self._size = 0
+
+    def has_audio(self) -> bool:
+        with self._lock:
+            return self._size > 0
 
     def write(self, samples: np.ndarray) -> None:
         if samples is None or samples.size == 0:
             return
-        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1, self._buf.shape[1])
+        capacity = self._buf.shape[0]
+        arr = arr[-capacity:]
         with self._lock:
-            if self._buf.size == 0:
-                self._buf = arr.copy()
-            else:
-                self._buf = np.concatenate((self._buf, arr))
-            if self._buf.size > self._max_samples:
-                # Drop oldest buffered audio to keep realtime latency bounded
-                self._buf = self._buf[-self._max_samples :]
+            if not self._size and self._preroll:
+                self._head = 0
+                self._size = min(self._preroll, capacity - len(arr))
+                self._buf[: self._size].fill(0)
+            tail = (self._head + self._size) % capacity
+            first = min(len(arr), capacity - tail)
+            self._buf[tail : tail + first] = arr[:first]
+            self._buf[: len(arr) - first] = arr[first:]
+            self._size += len(arr)
+            if self._size > capacity:
+                self._head = (self._head + self._size - capacity) % capacity
+                self._size = capacity
 
-    def read(self, frames: int) -> np.ndarray:
-        out = np.zeros(frames, dtype=np.float32)
+    def read_into(self, out: np.ndarray) -> None:
+        capacity = self._buf.shape[0]
         with self._lock:
-            avail = self._buf.size
-            if avail == 0:
-                return out
-            if avail >= frames:
-                out[:] = self._buf[:frames]
-                self._buf = self._buf[frames:]
-            else:
-                out[:avail] = self._buf
-                self._buf = np.zeros(0, dtype=np.float32)
-        return out
-
-
-def _ensure_ascii_index_path(index_path: str) -> str:
-    """FAISS C++ FileIOReader on Windows fails on non-ASCII (e.g. Chinese) paths.
-    Mirror non-ASCII `.index` files to an ASCII cache path in %TEMP%."""
-    if not index_path or not os.path.isfile(index_path):
-        return ""
-    try:
-        index_path.encode("ascii")
-        return index_path
-    except UnicodeEncodeError:
-        stat = os.stat(index_path)
-        sig = hashlib.md5(
-            f"{os.path.abspath(index_path)}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
-        ).hexdigest()[:16]
-        cache_dir = os.path.join(tempfile.gettempdir(), "easy_rvc_idx")
-        os.makedirs(cache_dir, exist_ok=True)
-        dst = os.path.join(cache_dir, f"{sig}.index")
-        if not os.path.isfile(dst):
-            shutil.copy2(index_path, dst)
-        return dst
-
-
-def _ensure_rvc_prerequisites() -> None:
-    """Download required ContentVec + FCPE/RMVPE weights on first launch if missing."""
-    try:
-        from rvc.lib.tools.prerequisites_download import (
-            download_mapping_files,
-            embedders_list,
-            is_downloaded,
-            folder_mapping_list,
-        )
-
-        needed = [
-            ("predictors/", ["fcpe.pt", "rmvpe.pt"]),
-            *embedders_list,
-        ]
-        missing = False
-        for folder, files in needed:
-            local_dir = folder_mapping_list.get(folder, "")
-            for fname in files:
-                if not is_downloaded(os.path.join(local_dir, fname)):
-                    missing = True
-                    break
-        if missing:
-            log("首次运行：正在自动下载 RVC 基础推理组件 (ContentVec / FCPE / RMVPE)...")
-            from tqdm import tqdm
-
-            with tqdm(total=0, disable=True) as bar:
-                download_mapping_files(needed, bar)
-            log("基础推理组件下载完成。")
-    except Exception as err:
-        log(f"基础组件检查跳过或失败（若本地已有模型可忽略）: {err}")
+            count = min(out.shape[0], self._size)
+            first = min(count, capacity - self._head)
+            out[:first] = self._buf[self._head : self._head + first]
+            out[first:count] = self._buf[: count - first]
+            self._head = (self._head + count) % capacity
+            self._size -= count
+        out[count:].fill(0)
 
 
 def _read_model_vram_mb() -> float:
@@ -263,157 +217,183 @@ def _read_model_vram_mb() -> float:
     return 0.0
 
 
-class ThreadedRvcWorker:
-    """In-process GPU inference worker thread (avoids Windows mp.spawn deadlocks inside piped daemons;
-    PyTorch ROCm/CUDA kernels release the GIL so PortAudio callbacks never block)."""
+_MODEL_LOCK = threading.Lock()
 
-    def __init__(self, vc_kwargs: dict):
-        self._vc_kwargs = vc_kwargs
-        self._input_q: queue.Queue = queue.Queue(maxsize=2)
-        self._output_q: queue.Queue = queue.Queue(maxsize=2)
-        self._config_q: queue.Queue = queue.Queue()
-        self._stop = threading.Event()
-        self._ready = threading.Event()
-        self.error: str | None = None
-        self.vram_mb: float = 0.0
-        self._thread: threading.Thread | None = None
 
-    @property
-    def ready(self) -> bool:
-        return self._ready.is_set()
+class VoiceWorker:
+    """Process captured blocks and publish them in order to the playback FIFOs."""
 
-    def is_alive(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+    def __init__(self, engine, model_options, import_error=None):
+        self.engine = engine
+        self.model_options = model_options
+        self.import_error = import_error
+        self.stopped = threading.Event()
+        self.inputs = queue.Queue(maxsize=2)
+        self.sequence = 0
+        self.block_size = engine._block_frame
+        self.input_rate = engine._input_sr
+        self.output_rate = engine._output_sr
+        self.monitor_rate = engine._mon_sr
+        self.output = engine._out_buf
+        self.monitor = engine._mon_buf
+        self.gate = engine._gate
+        self.last_metrics = 0.0
+        self.vram_mb = 0.0
+        self.thread = threading.Thread(target=self.run, daemon=True, name="easy-rvc-voice")
 
-    def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
-
-    def submit(self, audio_in: np.ndarray, params: dict) -> None:
-        # Keep only the freshest audio block to minimize latency
+    def submit(self, data, overflow):
+        self.sequence += 1
+        item = (self.sequence, data.copy(), overflow)
         try:
-            self._input_q.put_nowait((audio_in, params))
+            self.inputs.put_nowait(item)
         except queue.Full:
-            try:
-                self._input_q.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._input_q.put_nowait((audio_in, params))
-            except queue.Full:
-                pass
+            # Keep the most recent pending blocks under sustained overload.
+            with suppress(queue.Empty):
+                self.inputs.get_nowait()
+            self.inputs.put_nowait(item)
 
-    def retrieve(self):
-        result = None
-        while True:
-            try:
-                result = self._output_q.get_nowait()
-            except queue.Empty:
-                break
-        return result
+    def stop(self):
+        self.stopped.set()
+        if self.thread.ident is not None:
+            self.thread.join(timeout=0.25)
 
-    def wait_result(self, timeout: float = 0.16):
-        """Wait briefly for the freshest GPU-converted block so short words are never dropped."""
-        try:
-            result = self._output_q.get(timeout=timeout)
-        except queue.Empty:
-            return None
-        # Drain if a newer result arrived right after
-        while True:
-            try:
-                result = self._output_q.get_nowait()
-            except queue.Empty:
-                break
-        return result
+    def run(self):
+        if self.model_options is not None and self.import_error is None:
+            # A stopped session may still be unwinding a GPU kernel or load.
+            with _MODEL_LOCK:
+                if self.stopped.is_set():
+                    return
+                try:
+                    self.run_model()
+                except Exception as error:
+                    self.model_failed(error)
+                finally:
+                    gc.collect()
+                    torch_mod = sys.modules.get("torch")
+                    if torch_mod is not None:
+                        with suppress(Exception):
+                            torch_mod.cuda.empty_cache()
+                    self.vram_mb = 0.0
+        elif self.import_error is not None:
+            self.model_failed(self.import_error)
 
-    def send_config(self, cfg: dict) -> None:
-        try:
-            self._config_q.put_nowait(cfg)
-        except queue.Full:
-            pass
+        self.process_inputs(None)
 
-    def _run(self) -> None:
-        vc = None
-        try:
-            import rvc.lib.zluda  # noqa: F401 - AMD ROCm/ZLUDA optimizations
-            from rvc.realtime.core import VoiceChanger
+    def run_model(self):
+        from rvc.realtime.core import VoiceChanger
 
-            vc = VoiceChanger(**self._vc_kwargs)
-            # Run 2 real non-zero warmup passes so Realtime.inference does NOT short-circuit
-            # on silence and actually compiles all ROCm/CUDA GPU kernels before ready!
-            t = np.arange(vc.block_frame, dtype=np.float32) / float(TARGET_SR)
-            dummy = (0.08 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
-            idx_rate = float(self._vc_kwargs.get("index_rate", 0.0))
-            for _ in range(2):
-                vc.process_audio(dummy, index_rate=idx_rate)
-            # Zero buffers cleanly after warmup so no tone leaks into real voice
-            for buf in (
-                vc.vc_model.audio_buffer,
-                vc.vc_model.convert_buffer,
-                vc.vc_model.pitch_buffer,
-                vc.vc_model.pitchf_buffer,
-                vc.sola_buffer,
-            ):
-                buf.zero_()
-            vc._tail_remaining = 0
-            self.vram_mb = _read_model_vram_mb()
-            self._ready.set()
-        except Exception as err:
-            self.error = f"{err}"
-            log(f"RVC 模型初始化异常: {err}")
+        self.engine.worker_event(self, {"type": "model_progress", "stage": "loading"})
+        vc = VoiceChanger(**self.model_options)
+        if self.stopped.is_set():
             return
-
-        try:
-            while not self._stop.is_set():
-                while True:
-                    try:
-                        cfg = self._config_q.get_nowait()
-                        if "index_rate" in cfg and vc.vc_model and vc.vc_model.pipeline:
-                            vc.vc_model.pipeline.prepare_index(float(cfg["index_rate"]))
-                    except queue.Empty:
-                        break
-                    except Exception:
-                        break
-
-                try:
-                    audio_in, params = self._input_q.get(timeout=0.05)
-                except queue.Empty:
-                    continue
-
-                try:
-                    t0 = time.perf_counter()
-                    out_audio, vol = vc.process_audio(audio_in, **params)
-                    perf_ms = (time.perf_counter() - t0) * 1000.0
-                    self.vram_mb = _read_model_vram_mb()
-                    while True:
-                        try:
-                            self._output_q.get_nowait()
-                        except queue.Empty:
-                            break
-                    self._output_q.put_nowait((out_audio, vol, perf_ms, 0))
-                except Exception as err:
-                    log(f"RVC 推理帧异常: {err}")
-        finally:
+        self.engine.worker_event(self, {"type": "model_progress", "stage": "warming_up"})
+        vc.warmup(index_rate=self.engine.effective_index_rate, protect=0.33)
+        # Drop mic samples captured during model loading.
+        while not self.stopped.is_set():
             try:
-                del vc
-                gc.collect()
-                torch_mod = sys.modules.get("torch")
-                if torch_mod is not None and torch_mod.cuda.is_available():
-                    torch_mod.cuda.empty_cache()
-            except Exception:
-                pass
-            self.vram_mb = 0.0
+                self.inputs.get_nowait()
+            except queue.Empty:
+                break
+        self.vram_mb = _read_model_vram_mb()
+        self.engine.worker_event(self, {
+            "type": "state", "running": True, "rvc_ready": True,
+            "model_vram_mb": self.vram_mb, "message": "变声模型已就绪",
+        })
+        self.engine.worker_event(self, {"type": "model_progress", "stage": "ready"})
+        self.process_inputs(vc)
+
+    def model_failed(self, error):
+        self.output.clear()
+        self.monitor.clear()
+        self.engine.worker_event(self, {
+            "type": "state", "running": True, "rvc_ready": False,
+            "model_vram_mb": 0.0, "message": "变声模型出错",
+        })
+        self.engine.worker_event(self, {
+            "type": "model_progress", "stage": "failed", "message": str(error),
+        })
+
+    def process_inputs(self, vc):
+        engine = self.engine
+        last_sequence = None
+        last_rate = None
+        rms_db, gated, perf_ms = -90.0, True, 0.0
+        converter_active = False
+        while not self.stopped.is_set():
+            rate = engine.effective_index_rate
+            if vc is not None and rate != last_rate:
+                vc.prepare_index(rate)
+                last_rate = rate
+            try:
+                sequence, data, overflow = self.inputs.get(timeout=0.05)
+            except queue.Empty:
+                self.emit_metrics(rms_db, gated, perf_ms)
+                continue
+            if self.stopped.is_set():
+                break
+
+            mono = data[:, 0] if data.shape[1] == 1 else data.mean(axis=1)
+            audio = engine._resample(mono, self.input_rate, TARGET_SR)
+            audio = audio[: self.block_size]
+            if audio.size < self.block_size:
+                audio = np.pad(audio, (0, self.block_size - audio.size))
+            audio_16k = engine._resample(audio, TARGET_SR, 16000)
+            allowed, rms_db = self.gate.check(audio_16k)
+            gated = not allowed
+            voice = None
+            if engine.voice_enabled and vc is not None:
+                if overflow or (last_sequence is not None and sequence != last_sequence + 1):
+                    vc.reset()
+                start = time.perf_counter()
+                if allowed:
+                    voice, _ = vc.process_audio(
+                        audio, f0_up_key=engine.pitch, index_rate=rate, protect=0.33
+                    )
+                    perf_ms = (time.perf_counter() - start) * 1000
+                    if not np.isfinite(voice).all():
+                        raise RuntimeError("变声输出包含无效采样")
+                else:
+                    voice = vc.process_silence(self.block_size)
+                converter_active = True
+                self.vram_mb = _read_model_vram_mb()
+            else:
+                perf_ms = 0.0
+                if converter_active:
+                    vc.reset()
+                    converter_active = False
+                if engine.voice_enabled and self.model_options is None and allowed:
+                    voice = audio
+            last_sequence = sequence
+
+            # Avoid playing a late result after several newer blocks arrived.
+            if self.sequence - sequence > self.inputs.maxsize:
+                if converter_active:
+                    vc.reset()
+                continue
+            if not self.stopped.is_set() and engine.voice_enabled and voice is not None:
+                self.output.write(engine._resample(voice, TARGET_SR, self.output_rate))
+                if engine.monitor_enabled and engine._mon_stream is not None:
+                    self.monitor.write(engine._resample(voice, TARGET_SR, self.monitor_rate))
+            self.emit_metrics(rms_db, gated, perf_ms)
+
+    def emit_metrics(self, rms_db, gated, perf_ms):
+        now = time.monotonic()
+        if now - self.last_metrics < 0.05:
+            return
+        self.last_metrics = now
+        playback_id, path = self.engine.soundpad.playback_state()
+        self.engine.worker_event(self, {
+            "type": "metrics", "rms_db": round(rms_db, 1), "gated": gated,
+            "latency_ms": round(perf_ms, 1), "model_vram_mb": self.vram_mb,
+            "sfx_playing": path is not None, "sfx_path": path, "sfx_playback_id": playback_id,
+        })
 
 
 class RealtimeAudioEngine:
     def __init__(self):
-        self.soundpad = SoundpadPlayer(TARGET_SR)
+        self.soundpad = SoundpadPlayer()
+        self._state_lock = threading.Lock()
+        self._request_id = None
         self.running = False
         self.voice_enabled = True
         self.monitor_enabled = False
@@ -426,23 +406,30 @@ class RealtimeAudioEngine:
         self.model_path = ""
         self.index_path = ""
 
-        self._lock = threading.Lock()
         self._in_stream = None
         self._out_stream = None
         self._mon_stream = None
-        self._vc_worker = None
+        self._voice_worker = None
         self._out_buf = AudioRingBuffer(max_samples=int(TARGET_SR * 0.75))
         self._mon_buf = AudioRingBuffer(max_samples=int(TARGET_SR * 0.75))
         self._gate = NoiseGateVAD(sample_rate=16000, threshold_db=-45.0, vad_enabled=True)
-        self._last_metric_ts = 0.0
         self._input_sr = TARGET_SR
         self._output_sr = TARGET_SR
+        self._output_channels = 1
         self._mon_sr = TARGET_SR
         self._block_frame = int(TARGET_SR * 0.28)
-        self._block_sec = 0.28
-        self._rvc_ready = False
-        self._load_gen = 0
-        self._last_perf_ms = 0.0
+
+    @property
+    def effective_index_rate(self):
+        return self.index_rate if self.index_path else 0.0
+
+    def worker_event(self, worker, event):
+        with self._state_lock:
+            if self.running and self._voice_worker is worker:
+                self.stream_event(event)
+
+    def stream_event(self, event):
+        emit({**event, "request_id": self._request_id})
 
     def _resample(self, data: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
         if src_sr == dst_sr or data.size == 0:
@@ -459,82 +446,11 @@ class RealtimeAudioEngine:
         x_new = np.linspace(0.0, 1.0, n, endpoint=False)
         return np.interp(x_new, x_old, data).astype(np.float32)
 
-    def _queue_latest(self, q: queue.Queue, item: np.ndarray) -> None:
-        try:
-            q.put_nowait(item)
-        except queue.Full:
-            try:
-                q.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                q.put_nowait(item)
-            except queue.Full:
-                pass
-
-    def _spawn_rvc_worker(
-        self,
-        model_path: str,
-        index_path: str,
-        latency_mode: str,
-        f0_method: str = "fcpe",
-        index_rate: float = 0.5,
-    ):
-        """Spawn the GPU RVC worker on the main thread (non-blocking; returns immediately)."""
-        self._stop_rvc_worker()
-        self._rvc_ready = False
-        if not model_path or not os.path.isfile(model_path):
-            log("未选择有效模型文件，当前以原声直通 + Soundpad 模式运行。")
-            return None
-
-        eff_f0 = f0_method if f0_method in ("fcpe", "rmvpe") else "fcpe"
-        log(f"正在加载 RVC 模型: {os.path.basename(model_path)} (算法={eff_f0}, 档位={latency_mode})...")
-        _ensure_rvc_prerequisites()
-
-        block_sec, crossfade_sec, extra_sec = LATENCY_PRESETS.get(
-            latency_mode, LATENCY_PRESETS["balanced"]
-        )
-        block_frame = max(4800, (int(TARGET_SR * block_sec) // 480) * 480)
-        self._block_frame = block_frame
-
-        safe_index = _ensure_ascii_index_path(index_path)
-        eff_idx_rate = float(index_rate) if safe_index else 0.0
-
-        vc_kwargs = dict(
-            block_frame=block_frame,
-            cross_fade_overlap_size=crossfade_sec,
-            extra_convert_size=extra_sec,
-            model_path=model_path,
-            index_path=safe_index,
-            f0_method=eff_f0,
-            embedder_model="contentvec",
-            embedder_model_custom=None,
-            silent_threshold=-90,
-            vad_enabled=False,
-            vad_sensitivity=2,
-            vad_frame_ms=30,
-            sid=0,
-            formant_shifting=False,
-            audio_sample_rate=TARGET_SR,
-            index_rate=eff_idx_rate,
-        )
-        worker = ThreadedRvcWorker(vc_kwargs)
-        worker.start()
-        self._vc_worker = worker
-        self._last_voice_out = None
-        return worker
-
-    def _stop_rvc_worker(self) -> None:
-        if self._vc_worker is not None:
-            try:
-                self._vc_worker.stop()
-            except Exception:
-                pass
-            self._vc_worker = None
-        self._rvc_ready = False
-
     def start(self, cfg: dict) -> None:
         self.stop()
+        self._request_id = cfg.get("request_id")
+        if cfg.get("model_path"):
+            self.stream_event({"type": "model_progress", "stage": "preparing"})
         import sounddevice as sd
 
         # Re-initialize PortAudio so newly unhidden WASAPI endpoints (VB-CABLE internal channel) are visible
@@ -563,261 +479,173 @@ class RealtimeAudioEngine:
             vad_enabled=self.vad_enabled,
         )
 
-        block_sec, _, _ = LATENCY_PRESETS.get(
+        block_sec, crossfade_sec, extra_sec = LATENCY_PRESETS.get(
             self.latency_mode, LATENCY_PRESETS["balanced"]
         )
-        self._block_sec = block_sec
         self._block_frame = max(4800, (int(TARGET_SR * block_sec) // 480) * 480)
 
-        input_idx = _find_device_by_name(sd, cfg.get("input_device"), "input")
+        input_idx = (
+            _find_device_by_name(sd, cfg.get("input_device"), "input")
+            if self.voice_enabled else None
+        )
         output_idx = _find_device_by_name(sd, cfg.get("output_device") or "CABLE Input", "output")
         monitor_idx = _find_device_by_name(sd, cfg.get("monitor_device"), "monitor")
 
-        if input_idx is None:
+        if input_idx is None and self.voice_enabled:
             raise RuntimeError("未找到可用的物理麦克风输入设备。")
         if output_idx is None:
             raise RuntimeError("未找到虚拟声卡输出端点（请先安装 VB-CABLE）。")
 
-        in_info = sd.query_devices(input_idx)
+        in_info = sd.query_devices(input_idx) if input_idx is not None else None
         out_info = sd.query_devices(output_idx)
         mon_info = sd.query_devices(monitor_idx) if (monitor_idx is not None and monitor_idx != output_idx) else None
-        self._input_sr = int(in_info.get("default_samplerate") or TARGET_SR)
+        self._input_sr = int(in_info.get("default_samplerate") or TARGET_SR) if in_info else TARGET_SR
         self._output_sr = int(out_info.get("default_samplerate") or TARGET_SR)
+        self._output_channels = min(2, int(out_info["max_output_channels"]))
         self._mon_sr = int(mon_info.get("default_samplerate") or TARGET_SR) if mon_info is not None else TARGET_SR
 
-        # Resize ring buffers to ~2.5x block duration (keeps latency tight & prevents drift)
-        self._out_buf = AudioRingBuffer(max_samples=max(9600, int(self._output_sr * block_sec * 2.5)))
-        self._mon_buf = AudioRingBuffer(max_samples=max(9600, int(self._mon_sr * block_sec * 2.5)))
-
-        # Pre-import ML/FAISS/Hubert modules ONCE on the main thread BEFORE PortAudio streams start
-        # (fixes Windows DLL loader-lock deadlock when loading faiss._swigfaiss in a worker thread).
-        if self.model_path and os.path.isfile(self.model_path) and not _ML_IMPORTS_DONE:
-            emit(
-                {
-                    "type": "state",
-                    "running": True,
-                    "rvc_ready": False,
-                    "voice_enabled": self.voice_enabled,
-                    "input_device": in_info["name"],
-                    "output_device": out_info["name"],
-                    "monitor_device": mon_info["name"] if mon_info else None,
-                    "message": "首次启动正在初始化 GPU 推理环境（约 10-15 秒）...",
-                }
-            )
-            _ensure_ml_imports()
-
-        # Spawn RVC worker on the main thread BEFORE starting PortAudio streams
-        self._load_gen += 1
-        gen = self._load_gen
-        worker = None
-        if self.model_path and os.path.isfile(self.model_path):
-            try:
-                worker = self._spawn_rvc_worker(
-                    self.model_path,
-                    self.index_path,
-                    self.latency_mode,
-                    self.f0_method,
-                    self.index_rate,
-                )
-            except Exception as err:
-                log(f"RVC 模型启动失败，已降级为原声直通: {err}")
-                worker = None
-
-        self.running = True
-        in_block = max(256, int(round(self._block_frame * self._input_sr / float(TARGET_SR))))
-
-        self._in_stream = sd.InputStream(
-            device=input_idx,
-            channels=min(2, int(in_info.get("max_input_channels", 1))),
-            samplerate=self._input_sr,
-            blocksize=in_block,
-            dtype="float32",
-            latency="low",
-            callback=self._on_input,
+        # Leave 20 ms of playout headroom for variation in block completion.
+        self._out_buf = AudioRingBuffer(
+            max_samples=int(self._output_sr * block_sec * 2.5),
+            preroll_samples=self._output_sr // 50,
         )
-        # Use native WASAPI buffer size (blocksize=0) + AudioRingBuffer on output streams
-        # so playback is glitch-free regardless of WASAPI 10ms scheduling period.
+        self._mon_buf = AudioRingBuffer(
+            max_samples=int(self._mon_sr * block_sec * 2.5),
+            preroll_samples=self._mon_sr // 50,
+        )
+
+        model_options = None
+        import_error = None
+        if self.model_path:
+            model_options = dict(
+                block_frame=self._block_frame,
+                cross_fade_overlap_size=crossfade_sec,
+                extra_convert_size=extra_sec,
+                model_path=self.model_path,
+                index_path=self.index_path,
+                f0_method=self.f0_method if self.f0_method in ("fcpe", "rmvpe") else "fcpe",
+                embedder_model="contentvec",
+                silent_threshold=-90,
+            )
+            try:
+                if not os.path.isfile(self.model_path):
+                    raise FileNotFoundError(f"找不到变声模型：{self.model_path}")
+                # Load ML native libraries before opening WASAPI on Windows.
+                _ensure_ml_imports()
+            except Exception as error:
+                import_error = error
+
+        if in_info is not None:
+            in_block = max(256, round(self._block_frame * self._input_sr / TARGET_SR))
+            self._in_stream = sd.InputStream(
+                device=input_idx,
+                channels=min(2, int(in_info["max_input_channels"])),
+                samplerate=self._input_sr,
+                blocksize=in_block,
+                dtype="float32",
+                latency="low",
+                callback=self._on_input,
+            )
         self._out_stream = sd.OutputStream(
             device=output_idx,
-            channels=min(2, int(out_info.get("max_output_channels", 1))),
+            channels=self._output_channels,
             samplerate=self._output_sr,
             blocksize=0,
             dtype="float32",
             latency="low",
             callback=self._on_output,
         )
-        self._in_stream.start()
+        worker = VoiceWorker(self, model_options, import_error)
+        with self._state_lock:
+            self._voice_worker = worker
+            self.running = True
         self._out_stream.start()
+        if self._in_stream is not None:
+            self._in_stream.start()
 
-        if mon_info is not None and monitor_idx is not None:
-            self._mon_stream = sd.OutputStream(
-                device=monitor_idx,
-                channels=min(2, int(mon_info.get("max_output_channels", 1))),
-                samplerate=self._mon_sr,
-                blocksize=0,
-                dtype="float32",
-                latency="low",
-                callback=self._on_monitor,
-            )
-            self._mon_stream.start()
+        if mon_info is not None:
+            try:
+                self._mon_stream = sd.OutputStream(
+                    device=monitor_idx,
+                    channels=min(2, int(mon_info["max_output_channels"])),
+                    samplerate=self._mon_sr,
+                    blocksize=0,
+                    dtype="float32",
+                    latency="low",
+                    callback=self._on_monitor,
+                )
+                self._mon_stream.start()
+            except Exception as error:
+                if self._mon_stream is not None:
+                    with suppress(Exception):
+                        self._mon_stream.close()
+                self._mon_stream = None
+                mon_info = None
+                log(f"自听设备打开失败：{error}")
 
-        emit(
+        self.stream_event(
             {
                 "type": "state",
                 "running": True,
                 "rvc_ready": False,
                 "voice_enabled": self.voice_enabled,
-                "input_device": in_info["name"],
+                "input_device": in_info["name"] if in_info else None,
                 "output_device": out_info["name"],
                 "monitor_device": mon_info["name"] if mon_info else None,
-                "message": "正在加载变声模型..." if worker is not None else "音频引擎已启动",
+                "message": "正在加载变声模型..." if model_options else "音频引擎已启动",
             }
         )
+        worker.thread.start()
 
-        if worker is not None:
-            def _watch_ready():
-                deadline = time.monotonic() + 75.0
-                while self.running and self._load_gen == gen:
-                    if worker.ready:
-                        self._rvc_ready = True
-                        emit(
-                            {
-                                "type": "state",
-                                "running": True,
-                                "rvc_ready": True,
-                                "voice_enabled": self.voice_enabled,
-                                "model_vram_mb": worker.vram_mb,
-                                "message": "变声模型已就绪",
-                            }
-                        )
-                        return
-                    if not worker.is_alive():
-                        emit(
-                            {
-                                "type": "error",
-                                "message": f"RVC 模型加载失败: {worker.error or '未知错误'}",
-                            }
-                        )
-                        return
-                    if time.monotonic() > deadline:
-                        emit({"type": "error", "message": "RVC 模型预热超时（>75s）"})
-                        return
-                    time.sleep(0.1)
+    def _on_input(self, indata, frames, time_info, status):
+        worker = self._voice_worker
+        if self.running and worker is not None:
+            worker.submit(indata, getattr(status, "input_overflow", False))
 
-            threading.Thread(target=_watch_ready, daemon=True).start()
-
-    def _on_input(self, indata: np.ndarray, frames: int, time_info, status) -> None:
-        if not self.running:
-            return
-        try:
-            if indata.ndim > 1 and indata.shape[1] > 1:
-                mono = indata.mean(axis=1).astype(np.float32, copy=False)
-            else:
-                mono = indata[:, 0].astype(np.float32, copy=True)
-
-            audio_48k = self._resample(mono, self._input_sr, TARGET_SR)
-            if audio_48k.size != self._block_frame:
-                fixed = np.zeros(self._block_frame, dtype=np.float32)
-                n = min(audio_48k.size, self._block_frame)
-                fixed[:n] = audio_48k[:n]
-                audio_48k = fixed
-
-            audio_16k = self._resample(audio_48k, TARGET_SR, 16000)
-            allow, rms_db = self._gate.check(audio_16k)
-            perf_ms = self._last_perf_ms
-
-            if not allow:
-                voice_out = np.zeros(self._block_frame, dtype=np.float32)
-                # Flush one trailing converted block if worker just finished a word
-                if self._vc_worker is not None:
-                    trailing = self._vc_worker.retrieve()
-                    if trailing is not None:
-                        out_arr, _vol, perf_ms, _warmup = trailing
-                        arr = np.asarray(out_arr, dtype=np.float32)
-                        m = min(arr.size, self._block_frame)
-                        voice_out[:m] = arr[:m]
-                        self._last_perf_ms = float(perf_ms)
-            elif self.voice_enabled and self._rvc_ready and self._vc_worker is not None:
-                params = dict(
-                    f0_up_key=self.pitch,
-                    index_rate=self.index_rate if self.index_path else 0.0,
-                    protect=0.33,
-                    volume_envelope=1.0,
-                    f0_autotune=False,
-                    f0_autotune_strength=1.0,
-                    proposed_pitch=False,
-                    proposed_pitch_threshold=155.0,
-                )
-                self._vc_worker.submit(audio_48k, params)
-                wait_budget = max(0.08, min(0.20, self._block_sec * 0.65))
-                res = self._vc_worker.wait_result(timeout=wait_budget)
-                if res is not None:
-                    out_arr, _vol, perf_ms, _warmup = res
-                    voice_out = np.asarray(out_arr, dtype=np.float32)
-                    if voice_out.size != self._block_frame:
-                        fixed_out = np.zeros(self._block_frame, dtype=np.float32)
-                        m = min(voice_out.size, self._block_frame)
-                        fixed_out[:m] = voice_out[:m]
-                        voice_out = fixed_out
-                    self._last_perf_ms = float(perf_ms)
-                else:
-                    voice_out = np.zeros(self._block_frame, dtype=np.float32)
-            else:
-                voice_out = audio_48k
-
-            # Soundpad track ALWAYS bypasses RVC voice conversion
-            sfx_out = self.soundpad.pull_frames(self._block_frame)
-            virtual_mic_mix = soft_mix(voice_out, sfx_out)
-            out_chunk = self._resample(virtual_mic_mix, TARGET_SR, self._output_sr)
-            self._out_buf.write(out_chunk)
-
-            # Monitor track: independent toggles for voice monitor vs Soundpad self-preview
-            mon_voice = voice_out if self.monitor_enabled else np.zeros(self._block_frame, dtype=np.float32)
-            mon_sfx = sfx_out if self.soundpad.monitor_enabled else None
-            if self.monitor_enabled or mon_sfx is not None:
-                mon_mix = soft_mix(mon_voice, mon_sfx)
-                mon_chunk = self._resample(mon_mix, TARGET_SR, self._mon_sr)
-                self._mon_buf.write(mon_chunk)
-
-            now = time.monotonic()
-            if now - self._last_metric_ts >= 0.05:
-                self._last_metric_ts = now
-                model_vram = self._vc_worker.vram_mb if self._vc_worker is not None else 0.0
-                emit(
-                    {
-                        "type": "metrics",
-                        "rms_db": round(rms_db, 1),
-                        "gated": not allow,
-                        "latency_ms": round(float(perf_ms), 1),
-                        "model_vram_mb": round(float(model_vram), 1),
-                        "sfx_playing": self.soundpad.is_playing,
-                        "sfx_path": self.soundpad.current_path,
-                    }
-                )
-        except Exception as err:
-            log(f"音频回调异常: {err}")
-
-    def _on_output(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
+    def _render(self, outdata, monitor):
         if not self.running:
             outdata.fill(0)
             return
-        buf = self._out_buf.read(frames)
-        outdata[:] = buf[:, None]
-
-    def _on_monitor(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
-        if not self.running:
+        if self.voice_enabled and (not monitor or self.monitor_enabled):
+            (self._mon_buf if monitor else self._out_buf).read_into(outdata)
+        else:
             outdata.fill(0)
-            return
-        buf = self._mon_buf.read(frames)
-        outdata[:] = buf[:, None]
+        sfx = self.soundpad.pull_frames(outdata.shape[0], monitor=monitor)
+        if sfx is not None:
+            outdata[:] = soft_mix(outdata, sfx[:, None] if sfx.ndim == 1 else sfx)
+        else:
+            np.clip(outdata, -1.0, 1.0, out=outdata)
+
+    def _on_output(self, outdata, frames, time_info, status):
+        self._render(outdata, monitor=False)
+
+    def _on_monitor(self, outdata, frames, time_info, status):
+        self._render(outdata, monitor=True)
+
+    def play_sfx(self, path, playback_id=None):
+        if not self.running:
+            raise RuntimeError("音频输出未启动，无法播放音效。")
+        self.soundpad.stop()
+        monitor_rate = self._mon_sr if self._mon_stream is not None else None
+        return self.soundpad.play(path, self._output_sr, monitor_rate, playback_id)
+
+    def play_app_audio(self, helper, pid, name, playback_id):
+        if not self.running:
+            raise RuntimeError("音频输出未启动，无法接入应用。")
+        self.soundpad.stop()
+        buffer = AudioRingBuffer(
+            max_samples=self._output_sr // 5,
+            preroll_samples=self._output_sr // 50,
+            channels=self._output_channels,
+        )
+        source = AppAudioStream(helper, pid, self._output_sr, self._output_channels, buffer)
+        self.soundpad.use_app_audio(source, name, playback_id)
 
     def update(self, cfg: dict) -> None:
         if "pitch" in cfg:
             self.pitch = int(cfg["pitch"])
         if "index_rate" in cfg:
             self.index_rate = float(cfg["index_rate"])
-            if self._vc_worker is not None:
-                self._vc_worker.send_config({"index_rate": self.index_rate})
         if "threshold_db" in cfg:
             self.threshold_db = float(cfg["threshold_db"])
             self._gate.threshold_db = self.threshold_db
@@ -826,30 +654,41 @@ class RealtimeAudioEngine:
             self._gate.vad_enabled = self.vad_enabled
         if "monitor_enabled" in cfg:
             self.monitor_enabled = bool(cfg["monitor_enabled"])
+            if not self.monitor_enabled:
+                self._mon_buf.clear()
         if "voice_enabled" in cfg:
-            self.voice_enabled = bool(cfg["voice_enabled"])
+            enabled = bool(cfg["voice_enabled"])
+            if enabled and self.running and self._in_stream is None:
+                raise RuntimeError("没有可用的麦克风输入")
+            self.voice_enabled = enabled
+            if not enabled:
+                self._out_buf.clear()
+                self._mon_buf.clear()
         if "sfx_volume" in cfg:
             self.soundpad.volume = float(cfg["sfx_volume"])
         if "sfx_monitor" in cfg:
             self.soundpad.monitor_enabled = bool(cfg["sfx_monitor"])
 
-    def stop(self) -> None:
-        self._load_gen += 1
-        self.running = False
+    def stop(self, request_id=None) -> None:
+        with self._state_lock:
+            if request_id is not None:
+                self._request_id = request_id
+            self.running = False
+            worker, self._voice_worker = self._voice_worker, None
         for stream_attr in ("_in_stream", "_out_stream", "_mon_stream"):
             stream = getattr(self, stream_attr, None)
             if stream is not None:
-                try:
+                with suppress(Exception):
                     stream.stop()
+                with suppress(Exception):
                     stream.close()
-                except Exception:
-                    pass
                 setattr(self, stream_attr, None)
-        self._stop_rvc_worker()
+        if worker is not None:
+            worker.stop()
         self.soundpad.stop()
         self._out_buf.clear()
         self._mon_buf.clear()
-        emit(
+        self.stream_event(
             {
                 "type": "state",
                 "running": False,
@@ -861,8 +700,7 @@ class RealtimeAudioEngine:
 
 
 def detect_hardware() -> dict:
-    # Keep parent audio daemon light: Rust DXGI handles GPU/VRAM display,
-    # and the spawned VoiceChangerWorker owns the single PyTorch/ROCm context.
+    # Actual adapter information is provided by the Rust DXGI monitor.
     return {"torch_available": True, "device": "auto", "gpu_name": None}
 
 
@@ -881,19 +719,42 @@ def main() -> None:
             if cmd == "ping":
                 emit({"type": "pong"})
             elif cmd == "start":
-                engine.start(msg)
+                try:
+                    engine.start(msg)
+                except Exception as err:
+                    engine.stop()
+                    if msg.get("model_path"):
+                        engine.stream_event({
+                            "type": "model_progress", "stage": "failed", "message": str(err),
+                        })
+                    else:
+                        engine.stream_event({"type": "error", "message": str(err)})
             elif cmd == "update":
                 engine.update(msg)
             elif cmd == "stop":
-                engine.stop()
-            elif cmd == "play_sfx":
-                name = engine.soundpad.play(msg["path"])
-                emit({"type": "sfx_started", "name": name, "path": msg["path"]})
+                engine.stop(msg.get("request_id"))
+            elif cmd in ("play_sfx", "play_app_audio"):
+                playback_id = msg.get("sfx_playback_id")
+                try:
+                    if cmd == "play_app_audio":
+                        name = msg["name"]
+                        engine.play_app_audio(msg["helper"], int(msg["pid"]), name, playback_id)
+                        path = name
+                    else:
+                        path = msg["path"]
+                        name = engine.play_sfx(path, playback_id)
+                    engine.stream_event({
+                        "type": "sfx_started", "name": name, "path": path,
+                        "sfx_playback_id": playback_id,
+                    })
+                except Exception as err:
+                    engine.stream_event({
+                        "type": "sfx_failed", "message": str(err), "sfx_playback_id": playback_id,
+                    })
             elif cmd == "stop_sfx":
                 engine.soundpad.stop()
                 emit({"type": "sfx_stopped"})
             elif cmd == "quit":
-                engine.stop()
                 break
             else:
                 emit({"type": "error", "message": f"Unknown command: {cmd}"})
@@ -905,6 +766,7 @@ def main() -> None:
                     "traceback": traceback.format_exc(),
                 }
             )
+    engine.stop()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import os
-import sys
 import re
 import unicodedata
+from pathlib import Path
 
 import logging
 import warnings
@@ -13,9 +13,6 @@ logging.getLogger("fairseq").setLevel(logging.ERROR)
 logging.getLogger("faiss.loader").setLevel(logging.ERROR)
 logging.getLogger("transformers").setLevel(logging.ERROR)
 logging.getLogger("torch").setLevel(logging.ERROR)
-
-now_dir = os.getcwd()
-sys.path.append(now_dir)
 
 _HubertModelWithFinalProj = None
 
@@ -205,53 +202,30 @@ def format_title(title):
 def load_embedding(embedder_model, custom_embedder=None):
     from rvc.lib.tools.http_download import download_http
 
-    embedder_root = os.path.join(now_dir, "rvc", "models", "embedders")
-    embedding_list = {
-        "contentvec": os.path.join(embedder_root, "contentvec"),
-        "spin": os.path.join(embedder_root, "spin"),
-        "spin-v2": os.path.join(embedder_root, "spin-v2"),
-        "chinese-hubert-base": os.path.join(embedder_root, "chinese_hubert_base"),
-        "japanese-hubert-base": os.path.join(embedder_root, "japanese_hubert_base"),
-        "korean-hubert-base": os.path.join(embedder_root, "korean_hubert_base"),
-    }
-
-    online_embedders = {
-        "contentvec": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/contentvec/pytorch_model.bin",
-        "spin": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/spin/pytorch_model.bin",
-        "spin-v2": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/spin-v2/pytorch_model.bin",
-        "chinese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/chinese_hubert_base/pytorch_model.bin",
-        "japanese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/japanese_hubert_base/pytorch_model.bin",
-        "korean-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/korean_hubert_base/pytorch_model.bin",
-    }
-
-    config_files = {
-        "contentvec": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/contentvec/config.json",
-        "spin": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/spin/config.json",
-        "spin-v2": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/spin-v2/config.json",
-        "chinese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/chinese_hubert_base/config.json",
-        "japanese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/japanese_hubert_base/config.json",
-        "korean-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/korean_hubert_base/config.json",
-    }
-
     if embedder_model == "custom":
-        if os.path.exists(custom_embedder):
-            model_path = custom_embedder
-        else:
-            print(f"Custom embedder not found: {custom_embedder}, using contentvec")
-            model_path = embedding_list["contentvec"]
-    else:
-        model_path = embedding_list[embedder_model]
-        bin_file = os.path.join(model_path, "pytorch_model.bin")
-        json_file = os.path.join(model_path, "config.json")
-        os.makedirs(model_path, exist_ok=True)
-        if not os.path.exists(bin_file):
-            url = online_embedders[embedder_model]
-            print(f"Downloading {url} to {model_path}...")
-            download_http(url, bin_file)
-        if not os.path.exists(json_file):
-            url = config_files[embedder_model]
-            print(f"Downloading {url} to {model_path}...")
-            download_http(url, json_file)
+        if custom_embedder and Path(custom_embedder).is_dir():
+            return HubertModelWithFinalProj.from_pretrained(custom_embedder)
+        print(f"Custom embedder not found: {custom_embedder}, using ContentVec")
+        embedder_model = "contentvec"
 
-    models = HubertModelWithFinalProj.from_pretrained(model_path)
-    return models
+    folders = {
+        "contentvec": "contentvec",
+        "spin": "spin",
+        "spin-v2": "spin-v2",
+        "chinese-hubert-base": "chinese_hubert_base",
+        "japanese-hubert-base": "japanese_hubert_base",
+        "korean-hubert-base": "korean_hubert_base",
+    }
+    if embedder_model not in folders:
+        raise ValueError(f"Unknown voice embedder: {embedder_model}")
+    folder = Path(__file__).resolve().parents[1] / "models" / "embedders" / folders[embedder_model]
+    remote = (
+        "https://huggingface.co/IAHispano/Applio/resolve/main/"
+        f"Resources/embedders/{embedder_model}"
+    )
+    for name in ("config.json", "pytorch_model.bin"):
+        path = folder / name
+        if not path.is_file() or path.stat().st_size == 0:
+            print(f"Downloading {embedder_model}/{name}...", flush=True)
+            download_http(f"{remote}/{name}", path)
+    return HubertModelWithFinalProj.from_pretrained(folder)

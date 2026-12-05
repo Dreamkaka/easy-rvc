@@ -1,5 +1,7 @@
-import os
+from pathlib import Path
+
 import faiss
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -152,148 +154,67 @@ class AudioProcessorTorch:
 
 
 class IndexWrapper:
-    """
-    A lightweight wrapper for loading, converting, and searching FAISS indexes
-    using PyTorch tensors.
+    """Keep FAISS on the CPU and transfer only the blended feature frames."""
 
-    Supports:
-    - Reading a FAISS index
-    - Converting vectors to tensors
-    - Performing brute-force L2 distance search with PyTorch
-    """
+    def __init__(self, index_path, dimensions):
+        self.path = Path(index_path) if index_path else None
+        self.dimensions = (dimensions,) if isinstance(dimensions, int) else dimensions
+        self.unload()
 
-    def __init__(
-        self,
-        index_path: str,
-        nprobe: int = 12,
-        device: str = "cuda",
-        dtype: torch.dtype = torch.float32,
-        clamp: float = 1e-8,
-    ):
-        """
-        Initialize the index wrapper.
-
-        Args:
-            index_path (str): Path to the FAISS index file.
-            nprobe (int, optional): Number of IVF clusters to probe during search. Higher values improve accuracy but increase search time.
-            device (str, optional): Target device for computation. Defaults to "cpu".
-            dtype (torch.dtype, optional): Tensor data type. Defaults to torch.float32.
-            clamp (float, optional): Minimum distance value used to avoid negative.
-        """
-
-        self.index_path = index_path
-        self.nprobe = nprobe
-        self.device = device
-        self.dtype = dtype
-        self.clamp = clamp
-        self.faiss_cpu = False
-        self.index = None
-        self.big_npy = None
-        self.b_norms = None
-        self.big_tensor = None
-        self.load_attempted = False
+    @property
+    def loaded(self):
+        return self.index is not None
 
     def unload(self):
-        """Release retrieval data while keeping the selected path for reuse."""
         self.index = None
-        self.big_npy = None
-        self.big_tensor = None
-        self.b_norms = None
-        self.faiss_cpu = False
         self.load_attempted = False
 
-    def read_index(self):
-        """
-        Load a FAISS index and reconstruct all stored vectors.
-        """
-
-        if self.index_path != "" and os.path.exists(self.index_path):
-            try:
-                index = faiss.read_index(self.index_path)
-                big_npy = index.reconstruct_n(0, index.ntotal)
-            except Exception as error:
-                print(f"An error occurred reading the FAISS index: {error}")
-                index = big_npy = None
-        else:
-            index = big_npy = None
-
-        if index is not None and hasattr(index, "nprobe"):
-            index.nprobe = self.nprobe
-        self.index = index
-        self.big_npy = big_npy
-
-        return index, big_npy
-
-    def read_index_tensor(self):
-        """
-        Load the FAISS index and convert reconstructed vectors into contiguous PyTorch tensors. Also precomputes squared norms for efficient L2 distance search.
-        """
-
-        self.unload()
+    def load(self):
         self.load_attempted = True
-        self.read_index()
-
-        if self.index is None or self.big_npy is None:
-            self.big_tensor = None
-            self.b_norms = None
-        else:
-            self.big_tensor = (
-                torch.from_numpy(self.big_npy)
-                .to(device=self.device, dtype=self.dtype)
-                .contiguous()
-            )
-            # Precompute ||b||² for distance calculation
-            self.b_norms = (self.big_tensor**2).sum(dim=-1, keepdim=True).T.contiguous()
-            # Accelerator tensors own their storage; the reconstructed CPU
-            # array is redundant. On CPU, the tensor retains its shared storage.
-            # FAISS fallback uses self.index and retrieves vectors from big_tensor.
-            self.big_npy = None
-
-        return self.big_tensor, self.b_norms
-
-    def search(self, query, k=8):
-        """
-        Perform brute-force L2 nearest neighbor search using PyTorch.
-
-        Args:
-            query (torch.Tensor): Query tensor with shape [N, D].
-            k (int, optional): Number of nearest neighbors to return.
-        """
-
-        with torch.inference_mode():
-            if not self.faiss_cpu:
-                try:
-                    # Compute ||a||^2 for query vectors
-                    q_norm = (query**2).sum(dim=-1, keepdim=True)
-                    # Compute squared L2 distances
-                    distances = (
-                        torch.addmm(
-                            self.b_norms, query, self.big_tensor.T, alpha=-2.0, beta=1.0
-                        )
-                        + q_norm
-                    )
-                    # Prevent negative values caused by floating-point precision
-                    distances = distances.clamp(min=self.clamp)
-
-                    # Retrieve smallest distances
-                    scores, indices = torch.topk(-distances, k=k, dim=-1)
-
-                    return -scores, indices
-                except (torch.OutOfMemoryError, RuntimeError):
-                    print(
-                        "[Warning]: An error occurred when using Faiss with the GPU. Fallback to the CPU."
-                    )
-
-                    self.faiss_cpu = True
-                    self.b_norms = None
-
-                    torch.cuda.empty_cache()
-                    return self.search(query, k)
-            else:
-                npy = query.cpu().numpy()
-                score, ix = self.index.search(npy, k)
-
-                return (
-                    torch.from_numpy(score).to(dtype=self.dtype).to(self.device),
-                    torch.from_numpy(ix).to(self.device).long(),
+        if self.path is None:
+            return
+        try:
+            # Python opens Unicode paths directly, including on Windows.
+            with self.path.open("rb") as file:
+                index = faiss.read_index(faiss.PyCallbackIOReader(file.read))
+            if index.d not in self.dimensions or index.metric_type != faiss.METRIC_L2:
+                raise ValueError(
+                    f"expected an L2 index with feature dimensions {self.dimensions}; got {index.d}"
                 )
+            if not index.is_trained or not index.ntotal:
+                raise ValueError("index has no searchable vectors")
+            ivf = faiss.try_extract_index_ivf(index)
+            if ivf is not None:
+                ivf.nprobe = min(48, ivf.nlist)
+            # OpenMP settings apply to this worker thread.
+            faiss.omp_set_num_threads(2)
+            self.index = index
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"Voice index unavailable ({self.path}): {error}")
+
+    def retrieve(self, query):
+        if not query.numel():
+            return None
+        features = query.cpu().contiguous().numpy()
+        try:
+            scores, ids, vectors = self.index.search_and_reconstruct(
+                features, min(8, self.index.ntotal)
+            )
+        except (RuntimeError, ValueError) as error:
+            print(f"Voice index search failed ({self.path}): {error}")
+            self.index = None
+            return None
+
+        valid = (ids >= 0) & np.isfinite(scores) & np.isfinite(vectors).all(axis=2)
+        if not valid.any():
+            return None
+        vectors[~valid] = 0
+        weights = np.where(valid, np.maximum(scores, 1e-8), np.inf)
+        # Use the normalized inverse-square weighting of the L2 distances.
+        weights = np.reciprocal(weights) ** 2
+        totals = weights.sum(axis=1)
+        blended = np.einsum("qk,qkd->qd", weights, vectors)
+        matched = totals > 0
+        blended[matched] /= totals[matched, None]
+        blended[~matched] = features[~matched]
+        return torch.from_numpy(blended).to(device=query.device, dtype=query.dtype)

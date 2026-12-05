@@ -5,7 +5,6 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils.parametrizations import weight_norm
 from torch.nn.utils import remove_weight_norm
-from torch.utils.checkpoint import checkpoint
 
 from rvc.lib.algorithm.commons import init_weights, get_padding
 
@@ -281,7 +280,6 @@ class RefineGANGenerator(nn.Module):
         num_mels (int, optional): Number of mel-frequency bins in the input mel-spectrogram. Defaults to 128.
         start_channels (int, optional): Number of channels in the initial convolutional layer. Defaults to 16.
         gin_channels (int, optional): Number of channels for the global conditioning input. Defaults to 256.
-        checkpointing (bool, optional): Whether to use checkpointing for memory efficiency. Defaults to False.
     """
 
     def __init__(
@@ -294,13 +292,11 @@ class RefineGANGenerator(nn.Module):
         num_mels: int = 128,
         start_channels: int = 16,  # unused
         gin_channels: int = 256,
-        checkpointing: bool = False,
         upsample_initial_channel=512,
     ):
         super().__init__()
         self.upsample_rates = upsample_rates
         self.leaky_relu_slope = leaky_relu_slope
-        self.checkpointing = checkpointing
 
         self.upp = np.prod(upsample_rates)
         self.m_source = SineGenerator(sample_rate)
@@ -424,14 +420,7 @@ class RefineGANGenerator(nn.Module):
         ):
             x = F.leaky_relu(x, self.leaky_relu_slope)
 
-            if self.training and self.checkpointing:
-                x = checkpoint(ups, x, use_reentrant=False)
-                x = torch.cat([x, down], dim=1)
-                x = checkpoint(res, x, use_reentrant=False)
-            else:
-                x = ups(x)
-                x = torch.cat([x, down], dim=1)
-                x = res(x)
+            x = res(torch.cat([ups(x), down], dim=1))
 
         x = F.leaky_relu(x, self.leaky_relu_slope)
         x = self.conv_post(x)

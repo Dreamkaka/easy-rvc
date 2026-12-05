@@ -20,7 +20,7 @@ impl EasyRvcApp {
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(p.bg_card)
-            .border_1()
+            .border(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()
@@ -48,8 +48,8 @@ impl EasyRvcApp {
                                     .text_size(px(12.0))
                                     .text_color(p.text_secondary)
                                     .child(s.t(
-                                        "点击音效直接原声发给对方（不走变声），游戏内可按 Ctrl+Alt+1~9 触发",
-                                        "Plays original audio directly to virtual mic (bypassing RVC). Hotkeys: Ctrl+Alt+1..9",
+                                        "音效快捷键 Ctrl+Alt+1–9",
+                                        "Clip shortcuts Ctrl+Alt+1–9",
                                     )),
                             ),
                     )
@@ -61,14 +61,14 @@ impl EasyRvcApp {
                             .py(px(7.0))
                             .rounded(px(8.0))
                             .cursor_pointer()
-                            .bg(if self.telemetry.sfx_playing {
-                                p.danger
+                            .bg(if self.telemetry.sfx_playing || self.soundpad_app.is_some() {
+                                p.danger_soft
                             } else {
                                 p.bg_subtle
                             })
                             .text_size(px(13.0))
-                            .text_color(if self.telemetry.sfx_playing {
-                                p.accent_fg
+                            .text_color(if self.telemetry.sfx_playing || self.soundpad_app.is_some() {
+                                p.danger_text
                             } else {
                                 p.text_secondary
                             })
@@ -78,7 +78,7 @@ impl EasyRvcApp {
                             .child(s.t("停止播放", "Stop")),
                     ),
             )
-            .child(div().h(px(1.0)).w_full().bg(p.border))
+            .child(div().h(px(0.5)).w_full().bg(p.border))
             .child(
                 div()
                     .flex()
@@ -152,7 +152,7 @@ impl EasyRvcApp {
                                         p.bg_subtle
                                     })
                                     .text_color(if self.config.sfx_monitor {
-                                        p.success
+                                    p.success_text
                                     } else {
                                         p.text_secondary
                                     })
@@ -160,9 +160,9 @@ impl EasyRvcApp {
                                         this.toggle_sfx_monitor(cx);
                                     }))
                                     .child(if self.config.sfx_monitor {
-                                        s.t("自己也能听见：开", "Self Preview: ON")
+                                        s.t("关闭音效自听", "Mute Clip Preview")
                                     } else {
-                                        s.t("自己也能听见：关", "Self Preview: OFF")
+                                        s.t("开启音效自听", "Enable Clip Preview")
                                     }),
                             )
                             .child(
@@ -188,14 +188,16 @@ impl EasyRvcApp {
                                     .child(s.t("刷新", "Refresh")),
                             ),
                     ),
-            );
+            )
+            .child(div().h(px(0.5)).w_full().bg(p.border))
+            .child(self.render_soundpad_app_source(p, s, cx));
 
         let list = if self.sounds.is_empty() {
             div()
                 .p(px(28.0))
                 .rounded(px(12.0))
                 .bg(p.bg_card)
-                .border_1()
+                .border(px(0.5))
                 .border_color(p.border)
                 .flex()
                 .flex_col()
@@ -244,7 +246,7 @@ impl EasyRvcApp {
                         .rounded(px(10.0))
                         .cursor_pointer()
                         .bg(if playing { p.success_soft } else { p.bg_card })
-                        .border_1()
+                        .border(px(0.5))
                         .border_color(if playing { p.success } else { p.border })
                         .hover(|st| if playing { st } else { st.bg(p.bg_hover) })
                         .flex()
@@ -256,7 +258,7 @@ impl EasyRvcApp {
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .text_color(if playing { p.success } else { p.text_primary })
+                                .text_color(if playing { p.success_text } else { p.text_primary })
                                 .child(if playing {
                                     format!("▶ {}", clip.display_name)
                                 } else {
@@ -276,7 +278,7 @@ impl EasyRvcApp {
                                     clip.group.clone()
                                 })
                                 .child(if idx < 9 {
-                                    format!("Alt+{}", idx + 1)
+                                    format!("Ctrl+Alt+{}", idx + 1)
                                 } else {
                                     String::new()
                                 }),
@@ -306,5 +308,109 @@ impl EasyRvcApp {
                         .child(s.t("去设置更改音效目录 →", "Change folder in Settings →")),
                 ),
             )
+    }
+
+    fn render_soundpad_app_source(
+        &self,
+        p: Palette,
+        s: Strings,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(p.text_primary)
+                                    .child(s.t("应用音源", "Application Audio")),
+                            )
+                            .children(self.soundpad_app.as_ref().map(|app| {
+                                let connected = self.telemetry.sfx_playing
+                                    && self.telemetry.sfx_path.as_deref() == Some(app.name.as_str());
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.0))
+                                    .child(div().text_color(p.text_secondary).child(app.name.clone()))
+                                    .child(
+                                        div()
+                                            .text_color(if connected { p.success_text } else { p.accent_text })
+                                            .child(if connected {
+                                                s.t("已接入", "Connected")
+                                            } else {
+                                                s.t("正在接入", "Connecting")
+                                            }),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("soundpad-apps-refresh")
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(p.bg_subtle)
+                            .hover(|st| st.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(p.text_primary)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_soundpad_apps(cx)))
+                            .child(if self.soundpad_apps.is_some() {
+                                s.t("刷新应用", "Refresh Apps")
+                            } else {
+                                s.t("选择应用", "Choose App")
+                            }),
+                    ),
+            )
+            .children(self.soundpad_apps.as_ref().map(|apps| {
+                if apps.is_empty() {
+                    return div()
+                        .text_size(px(12.0))
+                        .text_color(p.text_secondary)
+                        .child(s.t("让播放器开始播放，再刷新应用列表。", "Start playback in the app, then refresh the list."))
+                        .into_any_element();
+                }
+                div()
+                    .id("soundpad-app-list")
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(apps.iter().cloned().map(|app| {
+                        let name = app.name.clone();
+                        div()
+                            .id(("soundpad-app", app.pid as usize))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(p.bg_subtle)
+                            .hover(|st| st.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(p.text_primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.play_soundpad_app(app.clone(), cx);
+                            }))
+                            .child(name)
+                    }))
+                    .into_any_element()
+            }))
     }
 }

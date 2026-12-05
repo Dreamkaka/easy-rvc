@@ -3,14 +3,10 @@ import sys
 
 if sys.platform == "darwin":
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-import time
 import torch
 import torch.nn.functional as F
 import torchaudio.transforms as tat
 import numpy as np
-
-now_dir = os.getcwd()
-sys.path.append(now_dir)
 
 from rvc.realtime.utils.torch import circular_write
 from rvc.lib.user_config import resolve_logs_path
@@ -22,73 +18,31 @@ AUDIO_SAMPLE_RATE = 48000
 
 
 def phase_vocoder(a, b, fade_out, fade_in):
-    """
-    Performs a phase vocoder crossfade between two audio segments.
-
-    This function blends segment `a` and segment `b` by aligning their phases
-    in the frequency domain to prevent phase cancellation during the transition,
-    while applying the provided fade-out and fade-in windows.
-
-    Args:
-        a (torch.Tensor): The first audio segment.
-        b (torch.Tensor): The second audio segment.
-        fade_out (torch.Tensor): The fade-out window applied to segment `a`.
-        fade_in (torch.Tensor): The fade-in window applied to segment `b`.
-
-    Returns:
-        torch.Tensor: The crossfaded audio segment.
-    """
+    """Crossfade overlap samples using phase-aligned sinusoidal synthesis."""
     if a.device.type == "mps":
         return phase_vocoder(a.cpu(), b.cpu(), fade_out.cpu(), fade_in.cpu()).to(
             a.device
         )
 
-    # Compute the analysis window as the geometric mean of fade curves
     window = (fade_out * fade_in).sqrt()
-    # Transform both windowed segments to the frequency domain (Real FFT)
     fa = torch.fft.rfft(a * window)
     fb = torch.fft.rfft(b * window)
-    # Calculate the combined magnitude spectrum
-    absab = fa.abs() + fb.abs()
     n = a.shape[0]
-
-    # Compensate for the energy of negative frequencies (except DC and Nyquist components)
-    if n % 2 == 0:
-        absab[1:-1] *= 2
-    else:
-        absab[1:] *= 2
-
-    # Extract initial phase and calculate the raw phase difference
     phia = fa.angle()
-    deltaphase = fb.angle() - phia
+    delta = fb.angle() - phia
+    delta -= 2 * torch.pi * (delta / 2 / torch.pi + 0.5).floor()
 
-    # Reconstruct the signal using a combination of time-domain crossfade
-    # and phase-aligned sinusoidal synthesis (Phase Vocoder)
-    return (
-        a * (fade_out**2)
-        + b * (fade_in**2)
-        + (
-            absab
-            * (
-                (
-                    # Base frequency grid for each bin
-                    2
-                    * torch.pi
-                    * torch.arange(n // 2 + 1, device=a.device, dtype=a.dtype)
-                    +
-                    # Phase unwrapping (wrapping delta phase to the [-pi, pi] range)
-                    (
-                        deltaphase
-                        - 2 * torch.pi * (deltaphase / 2 / torch.pi + 0.5).floor()
-                    )
-                )
-                * (torch.arange(n, device=a.device, dtype=a.dtype).unsqueeze(-1) / n)
-                + phia  # Continuous phase evolution over time
-            ).cos()
-        ).sum(-1)
-        * window
-        / n  # Sum the sinusoidal components (IFFT equivalent) and normalize
-    )
+    # Center the phase interpolation at the midpoint. The residual rotation
+    # is at most pi/2, so 13 Taylor terms give an error below 6e-8 before
+    # roundoff. Each term is a regular inverse FFT over the original bins.
+    spectrum = torch.polar(fa.abs() + fb.abs(), phia + delta * 0.5)
+    rotation = torch.complex(torch.zeros_like(delta), delta)
+    orders = torch.arange(13, device=a.device)[:, None]
+    factors = torch.cat((spectrum[None, :], rotation / orders[1:]), dim=0)
+    terms = torch.fft.irfft(factors.cumprod(dim=0), n=n)
+    time = torch.arange(n, device=a.device, dtype=a.dtype) / n - 0.5
+    overlap = (terms * time.pow(orders)).sum(0)
+    return a * fade_out.square() + b * fade_in.square() + overlap * window
 
 
 class Realtime:
@@ -116,11 +70,9 @@ class Realtime:
         self.pitchf_buffer = None
         self.return_length = 0
         self.skip_head = 0
-        self.silence_front = 0
         # Convert dB to RMS
         self.input_sensitivity = 10 ** (silent_threshold / 20)
         self.window_size = self.sample_rate // 100
-        self.kwargs = None
         model_path = resolve_logs_path(model_path)
         index_path = resolve_logs_path(index_path)
         self.model_path = model_path
@@ -142,7 +94,6 @@ class Realtime:
         self.formant_qfrency = float(formant_qfrency)
         self.formant_timbre = float(formant_timbre)
         self._formant_shifter = None
-        self.kwargs = None
         # Create conversion pipelines
         self.pipeline = create_pipeline(
             model_path,
@@ -156,9 +107,6 @@ class Realtime:
         )
         self.device = self.pipeline.device
         self.dtype = self.pipeline.dtype
-        # Clean-audio noise reduction was removed (Voice Focus covers input
-        # denoising, and TorchGate is too demanding for realtime).
-        self.reduced_noise = None
         # Resampling of inputs and outputs.
         self.resample_in = tat.Resample(
             orig_freq=AUDIO_SAMPLE_RATE, new_freq=self.sample_rate, dtype=torch.float32
@@ -178,9 +126,7 @@ class Realtime:
     ):
         # Calculate frame sizes based on DEVICE sample rate (f.e., 48000Hz) and convert to 16000Hz
         block_frame_16k = int(block_frame / AUDIO_SAMPLE_RATE * self.sample_rate)
-        crossfade_frame_16k = int(
-            crossfade_frame / AUDIO_SAMPLE_RATE * self.sample_rate
-        )
+        crossfade_frame_16k = int(crossfade_frame / AUDIO_SAMPLE_RATE * self.sample_rate)
         sola_search_frame_16k = int(
             sola_search_frame / AUDIO_SAMPLE_RATE * self.sample_rate
         )
@@ -202,17 +148,6 @@ class Realtime:
         self.block_frame_16k = block_frame_16k
         self.skip_head = extra_frame_16k // self.window_size
         self.return_length = self.convert_feature_size_16k - self.skip_head
-        self.silence_front = (
-            extra_frame_16k - (self.window_size * 5) if self.silence_front else 0
-        )
-        # Extra context is zero-padded history, not an output delay. Converting
-        # the current block immediately avoids seconds of forced startup silence.
-        self.warmup_blocks = 0
-        # Audio buffer to measure volume between chunks
-        audio_buffer_size = block_frame_16k + crossfade_frame_16k
-        self.audio_buffer = torch.zeros(
-            audio_buffer_size, dtype=self.dtype, device=self.device
-        )
         # Audio buffer for conversion without silence
         self.convert_buffer = torch.zeros(
             convert_size_16k, dtype=self.dtype, device=self.device
@@ -279,18 +214,10 @@ class Realtime:
             torch.as_tensor(audio_input, dtype=torch.float32, device=self.device)
         ).to(self.dtype)
         audio_input_16k = self._apply_formant_shift(audio_input_16k)
-        circular_write(audio_input_16k, self.audio_buffer)
 
         vol_t = torch.sqrt(torch.square(audio_input_16k).mean())
         vol = max(vol_t.item(), 0)
 
-        # Post-processing (pedalboard) and clean-audio noise reduction were
-        # removed; Voice Focus handles input denoising.
-        board = None
-        reduced_noise = None
-
-        # Advance context even while gated; stale speech must not be replayed.
-        circular_write(audio_input_16k, self.convert_buffer)
         is_silence = (
             (
                 not self.vad.is_speech(audio_input_16k.cpu().numpy().copy())
@@ -301,43 +228,32 @@ class Realtime:
         )
 
         if is_silence:
-            # The caller emits a silent block. Avoid running the embedder,
-            # predictor and decoder for an output which would be discarded.
-            self.convert_buffer.zero_()
-            self.pitch_buffer.zero_()
-            self.pitchf_buffer.zero_()
-            return audio_input_16k.new_zeros(audio_input.shape[0]), vol, True
+            return None, vol
+
+        circular_write(audio_input_16k, self.convert_buffer)
 
         audio_model = self.pipeline.voice_conversion(
             self.convert_buffer,
             self.pitch_buffer,
             self.pitchf_buffer,
-            f0_up_key,
-            index_rate,
-            self.convert_feature_size_16k,
-            self.silence_front,
-            self.skip_head,
-            self.return_length,
-            protect,
-            volume_envelope,
-            f0_autotune,
-            f0_autotune_strength,
-            proposed_pitch,
-            proposed_pitch_threshold,
-            reduced_noise,
+            f0_up_key=f0_up_key,
+            index_rate=index_rate,
+            p_len=self.convert_feature_size_16k,
+            skip_head=self.skip_head,
+            return_length=self.return_length,
+            protect=protect,
+            volume_envelope=volume_envelope,
+            f0_autotune=f0_autotune,
+            f0_autotune_strength=f0_autotune_strength,
+            proposed_pitch=proposed_pitch,
+            proposed_pitch_threshold=proposed_pitch_threshold,
             block_size_16k=self.block_frame_16k,
         )
 
         # RMS matching is already controlled by volume_envelope in the pipeline.
         # Multiplying by input RMS again causes pumping and double attenuation.
         audio_out: torch.Tensor = self.resample_out(audio_model)
-        if is_silence:
-            audio_out.zero_()
-        return audio_out, vol, is_silence
-
-    def __del__(self):
-        if hasattr(self, "pipeline"):
-            del self.pipeline
+        return audio_out, vol
 
 
 class VoiceChanger:
@@ -392,7 +308,7 @@ class VoiceChanger:
             # device
         )
         self.device = self.vc_model.device
-        print(f"Realtime computation device: {self.device} (FP32).", flush=True)
+        print(f"Realtime computation device: {self.device}.", flush=True)
         self.vc_model.realloc(
             self.block_frame,
             self.extra_frame,
@@ -503,6 +419,7 @@ class VoiceChanger:
             else None
         )
 
+    @torch.no_grad()
     def process_audio(
         self,
         audio_input: np.ndarray,
@@ -518,7 +435,7 @@ class VoiceChanger:
     ):
         block_size = audio_input.shape[0]
 
-        audio, vol, is_silence = self.vc_model.inference(
+        audio, vol = self.vc_model.inference(
             audio_input,
             f0_up_key,
             index_rate,
@@ -530,39 +447,22 @@ class VoiceChanger:
             proposed_pitch_threshold,
         )
 
-        if is_silence:
-            silence_output = np.zeros(block_size, dtype=np.float32)
-            # Finish already generated audio instead of cutting it at the
-            # microphone gate. A finite fade drains the overlap exactly once.
-            remaining = getattr(self, "_tail_remaining", 0)
-            if remaining:
-                count = min(block_size, remaining)
-                start = self.crossfade_frame - remaining
-                tail = (
-                    self.sola_buffer[start : start + count]
-                    * self.fade_out_window[start : start + count]
-                )
-                silence_output[:count] = tail.detach().cpu().numpy()
-                self._tail_remaining = remaining - count
-            if not getattr(self, "_tail_remaining", 0):
-                self.sola_buffer.zero_()
-            if self.record_audio and self.soundfile is not None:
-                self.soundfile.write(silence_output)
-            return silence_output, vol
+        if audio is None:
+            return self.process_silence(block_size), vol
 
         # A new utterance must not replay overlap already drained by the gate.
-        remaining = getattr(self, "_tail_remaining", 0)
+        remaining = self._tail_remaining
         if 0 < remaining < self.crossfade_frame:
             self.sola_buffer.zero_()
 
-        if (
-            use_phase_vocoder
-            and getattr(self.vc_model.pipeline, "_graph_cache", None) is not None
-        ):
+        if use_phase_vocoder:
+            if self.vc_model.pipeline._graph_cache is None:
+                self._sola_graph_cache = None
+                aligned = self._phase_aligned_output(audio, block_size)
+            else:
+                aligned = self._graph_phase_output(audio, block_size)
             self._tail_remaining = self.crossfade_frame
-            audio_output = (
-                self._graph_phase_output(audio, block_size).detach().cpu().numpy()
-            )
+            audio_output = aligned.cpu().numpy()
             if self.record_audio and self.soundfile is not None:
                 self.soundfile.write(audio_output)
             return audio_output, vol
@@ -578,55 +478,34 @@ class VoiceChanger:
 
         audio = audio[sola_offset:]
 
-        if use_phase_vocoder:
-            audio[: self.crossfade_frame] = phase_vocoder(
-                self.sola_buffer,
-                audio[: self.crossfade_frame],
-                self.fade_out_window,
-                self.fade_in_window,
-            )
+        # Only the time-domain crossfade needs this host-side decision.
+        is_onset = not self.sola_buffer.any()
+        if is_onset:
+            # Find voice onset position and apply sin² fade-in, zeroing audio before onset.
+            hop = 160  # ~3.3 ms at 48 kHz
+            n_hops = block_size // hop
+            onset_sample = 0
+            if n_hops >= 1:
+                hop_energy = (
+                    audio[: n_hops * hop].reshape(n_hops, hop).abs().max(dim=1).values
+                )
+                peak = hop_energy.max().item()
+                if peak > 1e-4:
+                    above = (hop_energy > 0.1 * peak).nonzero(as_tuple=False)
+                    if len(above) > 0:
+                        onset_sample = int(above[0].item()) * hop
+            audio[:onset_sample] = 0.0
+            fade_len = min(block_size - onset_sample, self.crossfade_frame)
+            if fade_len > 0:
+                audio[onset_sample : onset_sample + fade_len] *= self.fade_in_window[:fade_len]
         else:
-            # Only the time-domain crossfade needs this host-side decision.
-            is_onset = not self.sola_buffer.any()
-            if is_onset:
-                # Find voice onset position and apply sin² fade-in, zeroing audio before onset.
-                hop = 160  # ~3.3 ms at 48 kHz
-                n_hops = block_size // hop
-                if n_hops >= 1:
-                    hop_energy = (
-                        audio[: n_hops * hop]
-                        .reshape(n_hops, hop)
-                        .abs()
-                        .max(dim=1)
-                        .values
-                    )
-                    peak = hop_energy.max().item()
-                    onset_sample = 0
-                    if peak > 1e-4:
-                        above = (hop_energy > 0.1 * peak).nonzero(as_tuple=False)
-                        if len(above) > 0:
-                            onset_sample = int(above[0].item()) * hop
-                else:
-                    onset_sample = 0
-                audio[:onset_sample] = 0.0
-                # Apply sin² fade-in over crossfade_frame duration from onset.
-                fade_len = min(block_size - onset_sample, self.crossfade_frame)
-                if fade_len > 0:
-                    audio[
-                        onset_sample : onset_sample + fade_len
-                    ] *= self.fade_in_window[:fade_len]
-            else:
-                audio[: self.crossfade_frame] *= self.fade_in_window
-                audio[: self.crossfade_frame] += self.sola_buffer * self.fade_out_window
+            audio[: self.crossfade_frame] *= self.fade_in_window
+            audio[: self.crossfade_frame] += self.sola_buffer * self.fade_out_window
 
-        # Pad if audio is shorter than block_size + crossfade_frame.
-        _need = block_size + self.crossfade_frame
-        if audio.shape[0] < _need:
-            pad = torch.zeros(
-                _need - audio.shape[0], device=audio.device, dtype=audio.dtype
-            )
-            audio = torch.cat([audio, pad])
-        self.sola_buffer[:] = audio[block_size : block_size + self.crossfade_frame]
+        needed = block_size + self.crossfade_frame
+        if audio.shape[0] < needed:
+            audio = F.pad(audio, (0, needed - audio.shape[0]))
+        self.sola_buffer.copy_(audio[block_size:needed])
         self._tail_remaining = self.crossfade_frame
         audio_output = audio[:block_size].detach().cpu().numpy()
 
@@ -635,67 +514,54 @@ class VoiceChanger:
 
         return audio_output, vol
 
+    @torch.no_grad()
+    def process_silence(self, block_size):
+        """Advance the mic gate without resampling or running the networks."""
+        output = np.zeros(block_size, dtype=np.float32)
+        remaining = self._tail_remaining
+        if remaining:
+            count = min(block_size, remaining)
+            start = self.crossfade_frame - remaining
+            end = start + count
+            tail = self.sola_buffer[start:end] * self.fade_out_window[start:end]
+            output[:count] = tail.cpu().numpy()
+            self._tail_remaining -= count
+            self._clear_model_context()
+            if not self._tail_remaining:
+                self.sola_buffer.zero_()
+        if self.soundfile is not None:
+            self.soundfile.write(output)
+        return output
+
+    def _clear_model_context(self):
+        model = self.vc_model
+        model._formant_shifter = None
+        model.convert_buffer.zero_()
+        model.pitch_buffer.zero_()
+        model.pitchf_buffer.zero_()
+
+    def reset(self):
+        self._clear_model_context()
+        self.sola_buffer.zero_()
+        self._tail_remaining = 0
+
+    def prepare_index(self, rate):
+        self.vc_model.pipeline.prepare_index(rate)
+
     def warmup(self, **kwargs):
-        # Silence gating normally bypasses output resampling and SOLA. Warm
-        # those kernels too, so the first spoken block has no cold-start stall.
+        """Warm the full inference path before accepting microphone blocks."""
         model = self.vc_model
         vad, threshold = model.vad, model.input_sensitivity
         model.vad, model.input_sensitivity = None, -1
-        completed = False
+        phase = np.arange(self.block_frame, dtype=np.float32) * (
+            2 * np.pi * 220 / AUDIO_SAMPLE_RATE
+        )
+        tone = 0.08 * np.sin(phase)
         try:
-            timings = []
-            for _ in range(5):
-                _, _, perf = self.on_request(
-                    np.zeros(self.block_frame, dtype=np.float32), **kwargs
-                )
-                timings.append(perf[1])
-            completed = True
-            return max(timings[-3:])
+            for _ in range(2):
+                output, _ = self.process_audio(tone, **kwargs)
+                if not np.isfinite(output).all():
+                    raise RuntimeError("Model warmup produced non-finite audio")
         finally:
             model.vad, model.input_sensitivity = vad, threshold
-            if completed:
-                model._formant_shifter = None
-                for buffer in (
-                    model.audio_buffer,
-                    model.convert_buffer,
-                    model.pitch_buffer,
-                    model.pitchf_buffer,
-                    self.sola_buffer,
-                ):
-                    buffer.zero_()
-
-    @torch.no_grad()
-    def on_request(
-        self,
-        audio_input: np.ndarray,
-        f0_up_key: int = 0,
-        index_rate: float = 0.5,
-        protect: float = 0.5,
-        volume_envelope: float = 1,
-        f0_autotune: bool = False,
-        f0_autotune_strength: float = 1,
-        proposed_pitch: bool = False,
-        proposed_pitch_threshold: float = 155.0,
-        use_phase_vocoder: bool = True,
-    ):
-        if self.vc_model is None:
-            raise RuntimeError("Voice Changer is not selected.")
-
-        start = (
-            time.perf_counter()
-        )  # Using perf_counter to measure real-time voice conversion latency.
-        result, vol = self.process_audio(
-            audio_input,
-            f0_up_key,
-            index_rate,
-            protect,
-            volume_envelope,
-            f0_autotune,
-            f0_autotune_strength,
-            proposed_pitch,
-            proposed_pitch_threshold,
-            use_phase_vocoder,
-        )
-        end = time.perf_counter()
-
-        return result, vol, [0, (end - start) * 1000, 0]
+        self.reset()

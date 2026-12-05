@@ -4,9 +4,8 @@ from rvc.lib.algorithm.generators.hifigan_mrf import HiFiGANMRFGenerator
 from rvc.lib.algorithm.generators.hifigan_nsf import HiFiGANNSFGenerator
 from rvc.lib.algorithm.generators.hifigan import HiFiGANGenerator
 from rvc.lib.algorithm.generators.refinegan import RefineGANGenerator
-from rvc.lib.algorithm.commons import slice_segments, rand_slice_segments
 from rvc.lib.algorithm.residuals import ResidualCouplingBlock
-from rvc.lib.algorithm.encoders import TextEncoder, PosteriorEncoder
+from rvc.lib.algorithm.encoders import TextEncoder
 
 
 class Synthesizer(torch.nn.Module):
@@ -22,7 +21,6 @@ class Synthesizer(torch.nn.Module):
         n_heads (int): Number of attention heads.
         n_layers (int): Number of layers in the encoder.
         kernel_size (int): Size of the convolution kernel.
-        p_dropout (float): Dropout probability.
         resblock (str): Type of residual block.
         resblock_kernel_sizes (list): Kernel sizes for the residual blocks.
         resblock_dilation_sizes (list): Dilation sizes for the residual blocks.
@@ -39,16 +37,16 @@ class Synthesizer(torch.nn.Module):
 
     def __init__(
         self,
-        spec_channels: int,
-        segment_size: int,
+        _spec_channels: int,
+        _segment_size: int,
         inter_channels: int,
         hidden_channels: int,
         filter_channels: int,
         n_heads: int,
         n_layers: int,
         kernel_size: int,
-        p_dropout: float,
-        resblock: str,
+        _p_dropout: float,
+        _resblock: str,
         resblock_kernel_sizes: list,
         resblock_dilation_sizes: list,
         upsample_rates: list,
@@ -60,14 +58,9 @@ class Synthesizer(torch.nn.Module):
         use_f0: bool,
         text_enc_hidden_dim: int = 768,
         vocoder: str = "HiFi-GAN",
-        randomized: bool = True,
-        checkpointing: bool = False,
-        **kwargs,
     ):
         super().__init__()
-        self.segment_size = segment_size
         self.use_f0 = use_f0
-        self.randomized = randomized
 
         self.enc_p = TextEncoder(
             inter_channels,
@@ -76,7 +69,6 @@ class Synthesizer(torch.nn.Module):
             n_heads,
             n_layers,
             kernel_size,
-            p_dropout,
             text_enc_hidden_dim,
             f0=use_f0,
         )
@@ -93,7 +85,6 @@ class Synthesizer(torch.nn.Module):
                     gin_channels=gin_channels,
                     sample_rate=sr,
                     harmonic_num=8,
-                    checkpointing=checkpointing,
                 )
             elif vocoder == "RefineGAN":
                 self.dec = RefineGANGenerator(
@@ -102,7 +93,6 @@ class Synthesizer(torch.nn.Module):
                     upsample_rates=upsample_rates,
                     start_channels=16,
                     num_mels=inter_channels,
-                    checkpointing=checkpointing,
                 )
             else:
                 self.dec = HiFiGANNSFGenerator(
@@ -114,34 +104,19 @@ class Synthesizer(torch.nn.Module):
                     upsample_kernel_sizes,
                     gin_channels=gin_channels,
                     sr=sr,
-                    checkpointing=checkpointing,
                 )
         else:
-            if vocoder == "MRF HiFi-GAN":
-                print("MRF HiFi-GAN does not support training without pitch guidance.")
-                self.dec = None
-            elif vocoder == "RefineGAN":
-                print("RefineGAN does not support training without pitch guidance.")
-                self.dec = None
-            else:
-                self.dec = HiFiGANGenerator(
-                    inter_channels,
-                    resblock_kernel_sizes,
-                    resblock_dilation_sizes,
-                    upsample_rates,
-                    upsample_initial_channel,
-                    upsample_kernel_sizes,
-                    gin_channels=gin_channels,
-                )
-        self.enc_q = PosteriorEncoder(
-            spec_channels,
-            inter_channels,
-            hidden_channels,
-            5,
-            1,
-            16,
-            gin_channels=gin_channels,
-        )
+            if vocoder in ("MRF HiFi-GAN", "RefineGAN"):
+                raise ValueError(f"{vocoder} requires pitch guidance")
+            self.dec = HiFiGANGenerator(
+                inter_channels,
+                resblock_kernel_sizes,
+                resblock_dilation_sizes,
+                upsample_rates,
+                upsample_initial_channel,
+                upsample_kernel_sizes,
+                gin_channels=gin_channels,
+            )
         self.flow = ResidualCouplingBlock(
             inter_channels,
             hidden_channels,
@@ -151,56 +126,6 @@ class Synthesizer(torch.nn.Module):
             gin_channels=gin_channels,
         )
         self.emb_g = torch.nn.Embedding(spk_embed_dim, gin_channels)
-
-    def _remove_weight_norm_from(self, module):
-        for hook in module._forward_pre_hooks.values():
-            if getattr(hook, "__class__", None).__name__ == "WeightNorm":
-                torch.nn.utils.remove_weight_norm(module)
-
-    def remove_weight_norm(self):
-        for module in [self.dec, self.flow, self.enc_q]:
-            self._remove_weight_norm_from(module)
-
-    def __prepare_scriptable__(self):
-        self.remove_weight_norm()
-        return self
-
-    def forward(
-        self,
-        phone: torch.Tensor,
-        phone_lengths: torch.Tensor,
-        pitch: Optional[torch.Tensor] = None,
-        pitchf: Optional[torch.Tensor] = None,
-        y: Optional[torch.Tensor] = None,
-        y_lengths: Optional[torch.Tensor] = None,
-        ds: Optional[torch.Tensor] = None,
-    ):
-        g = self.emb_g(ds).unsqueeze(-1)
-        m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
-
-        if y is not None:
-            z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
-            z_p = self.flow(z, y_mask, g=g)
-            # regular old training method using random slices
-            if self.randomized:
-                z_slice, ids_slice = rand_slice_segments(
-                    z, y_lengths, self.segment_size
-                )
-                if self.use_f0:
-                    pitchf = slice_segments(pitchf, ids_slice, self.segment_size, 2)
-                    o = self.dec(z_slice, pitchf, g=g)
-                else:
-                    o = self.dec(z_slice, g=g)
-                return o, ids_slice, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
-            # future use for finetuning using the entire dataset each pass
-            else:
-                if self.use_f0:
-                    o = self.dec(z, pitchf, g=g)
-                else:
-                    o = self.dec(z, g=g)
-                return o, None, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
-        else:
-            return None, None, x_mask, None, (None, None, m_p, logs_p, None, None)
 
     @torch.jit.export
     def infer(
@@ -247,7 +172,7 @@ class Synthesizer(torch.nn.Module):
         skip_head: Optional[int] = None,
     ):
         """Prepare decoder inputs separately for hybrid Torch/ONNX inference."""
-        g = self.emb_g(sid).unsqueeze(-1)
+        g = self.emb_g(sid).unsqueeze(-1) if self.emb_g.embedding_dim else None
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
 
@@ -262,5 +187,5 @@ class Synthesizer(torch.nn.Module):
             if self.use_f0 and nsff0 is not None:
                 nsff0 = nsff0[:, head:]
 
-        z = self.flow(z_p, x_mask, g=g, reverse=True)
+        z = self.flow(z_p, x_mask, g=g)
         return z * x_mask, nsff0, g, x_mask, z, z_p, m_p, logs_p

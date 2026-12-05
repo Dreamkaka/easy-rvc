@@ -427,15 +427,14 @@ class RMVPE0Predictor:
         device (str, optional): Device to use for computation. Defaults to None, which uses CUDA if available.
     """
 
-    def __init__(self, model_path, device=None):
+    def __init__(self, model_path, device=None, model_dtype=torch.float32):
         self.resample_kernel = {}
         model = E2E(4, 1, (2, 2))
         ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
         model.load_state_dict(ckpt)
         model.eval()
-        self.model = model
-        self.resample_kernel = {}
         self.device = device
+        self.model_dtype = model_dtype
         if (
             torch.cuda.is_available()
             and self.device is not None
@@ -457,7 +456,7 @@ class RMVPE0Predictor:
             from rvc.lib.tools.device import CPUSpectralTransform
 
             self.mel_extractor = CPUSpectralTransform(self.mel_extractor)
-        self.model = self.model.to(device)
+        self.model = model.to(device=device, dtype=model_dtype)
         cents_mapping = 20 * np.arange(N_CLASS) + 1997.3794084376191
         self.cents_mapping = np.pad(cents_mapping, (4, 4))
 
@@ -490,7 +489,7 @@ class RMVPE0Predictor:
                     continue
 
                 try:
-                    out_chunk = self.model(mel_chunk)
+                    out_chunk = self.model(mel_chunk.to(dtype=self.model_dtype))
                     output_chunks.append(out_chunk)
                 except Exception as e:
                     if str(self.device).startswith("cuda") and any(
@@ -503,7 +502,8 @@ class RMVPE0Predictor:
                         )
                         fallback_cpu = True
                         self.device = "cpu"
-                        self.model = self.model.to("cpu")
+                        self.model_dtype = torch.float32
+                        self.model = self.model.to(device="cpu", dtype=self.model_dtype)
                         self.mel_extractor = self.mel_extractor.to("cpu")
                         output_chunks = [c.cpu() for c in output_chunks]
                         out_chunk = self.model(mel_chunk.cpu())

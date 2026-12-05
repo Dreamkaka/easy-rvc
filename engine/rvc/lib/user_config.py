@@ -32,7 +32,7 @@ def config_path():
 
 
 def get_logs_dir():
-    """Resolve model and training storage, with an optional caller override."""
+    """Resolve legacy model storage, with an optional caller override."""
     override = os.environ.get("APPLIO_LOGS_DIR")
     if override:
         return str(Path(override).resolve())

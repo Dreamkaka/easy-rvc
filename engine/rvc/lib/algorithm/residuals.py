@@ -85,19 +85,8 @@ class ResBlock(torch.nn.Module):
 
 
 class Flip(torch.nn.Module):
-    """
-    Flip module for flow-based models.
-
-    This module flips the input along the time dimension.
-    """
-
-    def forward(self, x, *args, reverse=False, **kwargs):
-        x = torch.flip(x, [1])
-        if not reverse:
-            logdet = torch.zeros(x.size(0), dtype=x.dtype, device=x.device)
-            return x, logdet
-        else:
-            return x
+    def forward(self, x, x_mask, g=None):
+        return torch.flip(x, [1])
 
 
 class ResidualCouplingBlock(torch.nn.Module):
@@ -143,7 +132,6 @@ class ResidualCouplingBlock(torch.nn.Module):
                     dilation_rate,
                     n_layers,
                     gin_channels=gin_channels,
-                    mean_only=True,
                 )
             )
             self.flows.append(Flip())
@@ -153,14 +141,9 @@ class ResidualCouplingBlock(torch.nn.Module):
         x: torch.Tensor,
         x_mask: torch.Tensor,
         g: Optional[torch.Tensor] = None,
-        reverse: bool = False,
     ):
-        if not reverse:
-            for flow in self.flows:
-                x, _ = flow(x, x_mask, g=g, reverse=reverse)
-        else:
-            for flow in reversed(self.flows):
-                x = flow.forward(x, x_mask, g=g, reverse=reverse)
+        for flow in reversed(self.flows):
+            x = flow(x, x_mask, g=g)
         return x
 
     def remove_weight_norm(self):
@@ -189,9 +172,7 @@ class ResidualCouplingLayer(torch.nn.Module):
         kernel_size (int): Size of the convolutional kernel.
         dilation_rate (int): Dilation rate of the convolution.
         n_layers (int): Number of convolutional layers.
-        p_dropout (float, optional): Dropout probability. Defaults to 0.
         gin_channels (int, optional): Number of conditioning channels. Defaults to 0.
-        mean_only (bool, optional): Whether to use mean-only coupling. Defaults to False.
     """
 
     def __init__(
@@ -201,9 +182,7 @@ class ResidualCouplingLayer(torch.nn.Module):
         kernel_size: int,
         dilation_rate: int,
         n_layers: int,
-        p_dropout: float = 0,
         gin_channels: int = 0,
-        mean_only: bool = False,
     ):
         assert channels % 2 == 0, "channels should be divisible by 2"
         super().__init__()
@@ -213,7 +192,6 @@ class ResidualCouplingLayer(torch.nn.Module):
         self.dilation_rate = dilation_rate
         self.n_layers = n_layers
         self.half_channels = channels // 2
-        self.mean_only = mean_only
 
         self.pre = torch.nn.Conv1d(self.half_channels, hidden_channels, 1)
         self.enc = WaveNet(
@@ -221,41 +199,21 @@ class ResidualCouplingLayer(torch.nn.Module):
             kernel_size,
             dilation_rate,
             n_layers,
-            p_dropout=p_dropout,
             gin_channels=gin_channels,
         )
-        self.post = torch.nn.Conv1d(
-            hidden_channels, self.half_channels * (2 - mean_only), 1
-        )
-        self.post.weight.data.zero_()
-        self.post.bias.data.zero_()
+        self.post = torch.nn.Conv1d(hidden_channels, self.half_channels, 1)
 
     def forward(
         self,
         x: torch.Tensor,
         x_mask: torch.Tensor,
         g: Optional[torch.Tensor] = None,
-        reverse: bool = False,
     ):
         x0, x1 = torch.split(x, [self.half_channels] * 2, 1)
         h = self.pre(x0) * x_mask
         h = self.enc(h, x_mask, g=g)
-        stats = self.post(h) * x_mask
-        if not self.mean_only:
-            m, logs = torch.split(stats, [self.half_channels] * 2, 1)
-        else:
-            m = stats
-            logs = torch.zeros_like(m)
-
-        if not reverse:
-            x1 = m + x1 * torch.exp(logs) * x_mask
-            x = torch.cat([x0, x1], 1)
-            logdet = torch.sum(logs, [1, 2])
-            return x, logdet
-        else:
-            x1 = (x1 - m) * torch.exp(-logs) * x_mask
-            x = torch.cat([x0, x1], 1)
-            return x
+        mean = self.post(h) * x_mask
+        return torch.cat([x0, (x1 - mean) * x_mask], 1)
 
     def remove_weight_norm(self):
         self.enc.remove_weight_norm()

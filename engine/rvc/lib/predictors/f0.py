@@ -3,6 +3,7 @@ import json
 import torch
 
 from rvc.lib.predictors.chunking import extract_pitch
+from rvc.lib.predictors.weights import predictor_path
 import numpy as np
 import librosa
 from rvc.lib.user_config import load_config
@@ -33,6 +34,7 @@ class RMVPE:
         sample_rate=16000,
         hop_size=160,
         high_register=None,
+        model_dtype=torch.float32,
     ):
         self.device = device
         self.sample_rate = sample_rate
@@ -60,8 +62,9 @@ class RMVPE:
         from rvc.lib.predictors.RMVPE import RMVPE0Predictor
 
         self.model = RMVPE0Predictor(
-            os.path.join("rvc", "models", "predictors", model_name),
+            predictor_path(model_name),
             device=self.device,
+            model_dtype=model_dtype,
         )
 
     def get_f0(self, x, filter_radius=0.03):
@@ -193,7 +196,7 @@ class FCPE:
         self.sample_rate = sample_rate
         self.hop_size = hop_size
         self.model = spawn_infer_model_from_pt(
-            os.path.join("rvc", "models", "predictors", "fcpe.pt"),
+            predictor_path("fcpe.pt"),
             self.device,
             bundled_model=True,
         )

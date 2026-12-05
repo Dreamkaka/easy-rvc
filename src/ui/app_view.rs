@@ -1,5 +1,6 @@
+use crate::app_audio::{self, AudioApp};
 use crate::config::{AppConfig, CloseAction, F0Method, LatencyMode};
-use crate::engine_bridge::{EngineBridge, EngineTelemetry, StartEngineParams};
+use crate::engine_bridge::{EngineBridge, EngineTelemetry, ModelLoadState, StartEngineParams};
 use crate::gpu_monitor::{GpuMonitor, GpuStats};
 use crate::i18n::{LanguageSetting, Strings};
 use crate::scanner::{scan_models, scan_sounds, SoundClip, VoiceModel};
@@ -7,9 +8,9 @@ use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
 use crate::ui::theme::{Palette, ThemeMode};
 use crate::ui::tray::{TrayAction, TrayController};
 use crate::win_audio::{
-    AudioEnvironment, hide_window, inspect_audio_environment, launch_vbcable_installer,
-    launch_vbcable_organizer, open_folder, open_url, set_default_audio_endpoint,
-    set_vbcable_render_visible, show_window,
+    AudioEnvironment, apply_recording_route, capture_recording_route, hide_window,
+    inspect_audio_environment, launch_vbcable_installer, launch_vbcable_organizer,
+    open_folder, open_url, set_vbcable_render_visible, show_window,
 };
 use gpui::{
     div, px, Context, InteractiveElement, IntoElement, ParentElement, Render,
@@ -28,11 +29,72 @@ pub enum ActiveTab {
     Settings,
 }
 
+pub(super) fn model_load_label(state: ModelLoadState, s: Strings) -> &'static str {
+    match state {
+        ModelLoadState::Idle => s.t("变声待机", "Voice Changer Idle"),
+        ModelLoadState::Preparing => s.t("正在启动推理引擎", "Starting the Inference Engine"),
+        ModelLoadState::Loading => s.t("正在加载模型", "Loading the Model"),
+        ModelLoadState::WarmingUp => s.t("正在预热模型", "Warming Up the Model"),
+        ModelLoadState::Ready => s.t("变声已就绪", "Voice Changer Ready"),
+        ModelLoadState::Failed => s.t("模型加载失败", "Model Failed"),
+    }
+}
+
+enum SoundpadSource {
+    File(String),
+    App(AudioApp),
+}
+
+struct PendingAudioStart {
+    request_id: u64,
+    cable_capture_id: String,
+    wait_for_model: bool,
+    soundpad_source: Option<SoundpadSource>,
+}
+
+impl PendingAudioStart {
+    fn can_route(&self, telemetry: &EngineTelemetry) -> bool {
+        telemetry.request_id() == self.request_id
+            && telemetry.running
+            && (!self.wait_for_model || telemetry.model_load == ModelLoadState::Ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_waits_for_the_current_model_or_soundpad_stream() {
+        let mut telemetry = EngineTelemetry::default();
+        let mut pending = PendingAudioStart {
+            request_id: telemetry.request_id(),
+            cable_capture_id: "virtual".into(),
+            wait_for_model: true,
+            soundpad_source: None,
+        };
+        assert!(!pending.can_route(&telemetry));
+        telemetry.running = true;
+        telemetry.model_load = ModelLoadState::WarmingUp;
+        assert!(!pending.can_route(&telemetry));
+        telemetry.model_load = ModelLoadState::Ready;
+        assert!(pending.can_route(&telemetry));
+        pending.request_id += 1;
+        assert!(!pending.can_route(&telemetry));
+        pending.request_id = telemetry.request_id();
+        pending.wait_for_model = false;
+        telemetry.model_load = ModelLoadState::Idle;
+        assert!(pending.can_route(&telemetry));
+    }
+}
+
 pub struct EasyRvcApp {
     pub config: AppConfig,
     pub active_tab: ActiveTab,
     pub models: Vec<VoiceModel>,
     pub sounds: Vec<SoundClip>,
+    pub soundpad_apps: Option<Vec<AudioApp>>,
+    pub soundpad_app: Option<AudioApp>,
     pub audio_env: AudioEnvironment,
     pub engine: Arc<EngineBridge>,
     pub telemetry: EngineTelemetry,
@@ -42,7 +104,7 @@ pub struct EasyRvcApp {
     pub hotkeys: GlobalHotkeyListener,
 
     pub enabled: bool,
-    pub hijacked_original_mic_id: Option<String>,
+    pending_audio_start: Option<PendingAudioStart>,
     pub hwnd_raw: isize,
     pub minimized_to_tray: bool,
     pub show_close_dialog: bool,
@@ -54,6 +116,7 @@ pub struct EasyRvcApp {
 impl EasyRvcApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut config = AppConfig::load();
+        let recovery_error = config.restore_recording_route().err();
         let models = scan_models(Path::new(&config.models_dir));
         let sounds = scan_sounds(Path::new(&config.soundpad_dir));
 
@@ -107,6 +170,8 @@ impl EasyRvcApp {
             active_tab: ActiveTab::Home,
             models,
             sounds,
+            soundpad_apps: None,
+            soundpad_app: None,
             audio_env,
             engine,
             telemetry: EngineTelemetry::default(),
@@ -115,13 +180,13 @@ impl EasyRvcApp {
             tray,
             hotkeys,
             enabled: false,
-            hijacked_original_mic_id: None,
+            pending_audio_start: None,
             hwnd_raw,
             minimized_to_tray: false,
             show_close_dialog: false,
             close_dialog_remember: true,
             allow_real_close: false,
-            banner_notice: None,
+            banner_notice: recovery_error.map(|error| (error, true)),
         }
     }
 
@@ -173,14 +238,34 @@ impl EasyRvcApp {
             }
         }
 
+        let snap = self.engine.snapshot();
+        let model_changed = snap.model_load != self.telemetry.model_load
+            || snap.model_error != self.telemetry.model_error;
+        if model_changed {
+            let s = self.strings();
+            let label = model_load_label(snap.model_load, s);
+            self.tray.set_model_status(label);
+            if snap.model_load == ModelLoadState::Failed {
+                self.banner_notice = Some((snap.model_error.clone().unwrap_or_else(|| label.into()), true));
+            } else if snap.model_load == ModelLoadState::Ready && self.active_tab != ActiveTab::Home {
+                self.banner_notice = Some((label.into(), false));
+            }
+        }
+        if let Some(error) = &snap.last_error {
+            if snap.last_error != self.telemetry.last_error {
+                self.banner_notice = Some((error.clone(), true));
+            }
+        }
+        let audio_route_changed = self.update_audio_route(&snap);
         if !self.minimized_to_tray {
-            let snap = self.engine.snapshot();
             let g_snap = self.gpu_monitor.snapshot();
 
             let engine_changed = (snap.rms_db - self.telemetry.rms_db).abs() > 0.3
                 || snap.gated != self.telemetry.gated
                 || snap.running != self.telemetry.running
-                || snap.rvc_ready != self.telemetry.rvc_ready
+                || snap.monitor_device != self.telemetry.monitor_device
+                || model_changed
+                || audio_route_changed
                 || snap.sfx_playing != self.telemetry.sfx_playing
                 || snap.status_message != self.telemetry.status_message
                 || snap.last_error != self.telemetry.last_error
@@ -191,35 +276,81 @@ impl EasyRvcApp {
                 || (g_snap.vram_pct - self.gpu_stats.vram_pct).abs() > 0.1
                 || g_snap.gpu_name != self.gpu_stats.gpu_name;
 
-            // Surface engine runtime errors & model-ready transition into the top banner
-            if snap.last_error.is_some() && snap.last_error != self.telemetry.last_error {
-                if let Some(err) = snap.last_error.clone() {
-                    self.banner_notice = Some((err, true));
-                }
-            } else if snap.rvc_ready && !self.telemetry.rvc_ready && self.enabled {
-                let s = self.strings();
-                self.banner_notice = Some((
-                    s.t(
-                        "变声模型已加载就绪，现在说话即可生效！",
-                        "Voice model ready! Start speaking now.",
-                    )
-                    .into(),
-                    false,
-                ));
-            }
-
-            self.telemetry = snap;
             self.gpu_stats = g_snap;
 
             if engine_changed || gpu_changed {
                 cx.notify();
             }
         }
+        self.telemetry = snap;
+    }
+
+    fn update_audio_route(&mut self, telemetry: &EngineTelemetry) -> bool {
+        let start_failed = self.pending_audio_start.as_ref().is_some_and(|start| {
+            start.request_id == telemetry.request_id()
+                && !telemetry.running
+                && telemetry.last_error.is_some()
+        });
+        let model_failed = self.enabled && telemetry.model_load == ModelLoadState::Failed;
+        let disconnected = self.telemetry.running && !telemetry.connected && !telemetry.running;
+        if start_failed || model_failed || disconnected {
+            self.enabled = false;
+            self.pending_audio_start = None;
+            self.soundpad_app = None;
+            if !disconnected {
+                self.engine.stop_failed_stream();
+            }
+            if let Err(error) = self.config.restore_recording_route() {
+                self.banner_notice = Some((error, true));
+            }
+            let _ = set_vbcable_render_visible(false);
+            return true;
+        }
+
+        let sound_finished = telemetry.sfx_finished
+            && (!self.telemetry.sfx_finished
+                || telemetry.sfx_playback_id != self.telemetry.sfx_playback_id);
+        if sound_finished && self.pending_audio_start.is_none() {
+            self.soundpad_app = None;
+            if !self.enabled {
+                if let Err(error) = self.cleanup_audio_and_restore_mic() {
+                    self.banner_notice = Some((error, true));
+                }
+            }
+            return true;
+        }
+
+        if self.pending_audio_start.as_ref().is_some_and(|start| start.can_route(telemetry)) {
+            let start = self.pending_audio_start.take().expect("pending audio start");
+            if let Err(error) = self.route_microphone(start.cable_capture_id) {
+                self.banner_notice = Some((error, true));
+            }
+            if let Some(source) = start.soundpad_source {
+                self.send_soundpad_source(source);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn route_microphone(&mut self, cable_capture_id: String) -> Result<(), String> {
+        let backup = capture_recording_route(cable_capture_id)?;
+        self.config.mic_route_backup = Some(backup.clone());
+        if let Err(error) = self.config.save_checked() {
+            self.config.mic_route_backup = None;
+            return Err(format!("无法保存麦克风恢复记录，默认设备未切换：{error}"));
+        }
+        if let Err(error) = apply_recording_route(&backup) {
+            return match self.config.restore_recording_route() {
+                Ok(()) => Err(error),
+                Err(restore_error) => Err(format!("{error}。{restore_error}")),
+            };
+        }
+        Ok(())
     }
 
     fn handle_window_close_request(&mut self, cx: &mut Context<Self>) -> bool {
         if self.allow_real_close {
-            self.cleanup_audio_and_restore_mic();
             return true;
         }
 
@@ -252,7 +383,7 @@ impl EasyRvcApp {
         self.allow_real_close = true;
         self.config.flush_selected_model_sidecar();
         self.config.save();
-        self.cleanup_audio_and_restore_mic();
+        let _ = self.cleanup_audio_and_restore_mic();
         cx.quit();
     }
 
@@ -323,6 +454,9 @@ impl EasyRvcApp {
     }
 
     pub fn select_model(&mut self, pth_path: String, cx: &mut Context<Self>) {
+        if self.config.selected_model_path.as_deref() == Some(&pth_path) {
+            return;
+        }
         self.config.flush_selected_model_sidecar();
         self.config.selected_model_path = Some(pth_path);
         self.config.save();
@@ -375,8 +509,8 @@ impl EasyRvcApp {
         }
         self.banner_notice = Some((
             s.t(
-                "已恢复推荐默认配置（FCPE · 均衡延迟 · 50% 相似度）。",
-                "Restored recommended defaults (FCPE · Balanced · 50% similarity).",
+                "已恢复默认配置。",
+                "Restored default settings.",
             )
             .into(),
             false,
@@ -548,16 +682,18 @@ impl EasyRvcApp {
         let s = self.strings();
         if self.enabled {
             self.config.flush_selected_model_sidecar();
-            self.cleanup_audio_and_restore_mic();
+            if self.soundpad_app.is_some() {
+                self.start_voice_pipeline(false, cx);
+                return;
+            }
+            let restore = self.cleanup_audio_and_restore_mic();
             self.enabled = false;
-            self.banner_notice = Some((
-                s.t(
-                    "已关闭变声，麦克风已恢复原状。",
-                    "Stopped. Your original microphone is restored.",
-                )
-                .into(),
-                false,
-            ));
+            self.telemetry = self.engine.snapshot();
+            self.tray.set_model_status(model_load_label(self.telemetry.model_load, s));
+            self.banner_notice = Some(match restore {
+                Ok(()) => (s.t("已关闭变声。", "Voice changer stopped.").into(), false),
+                Err(error) => (error, true),
+            });
             cx.notify();
         } else {
             self.start_voice_pipeline(true, cx);
@@ -581,9 +717,6 @@ impl EasyRvcApp {
             cx.notify();
             return;
         };
-        // Wake up the hidden internal VB-CABLE output channel right before opening the WASAPI stream.
-        let _ = set_vbcable_render_visible(true);
-        self.audio_env = inspect_audio_environment();
         let Some(vb_capture) = self.audio_env.vbcable_capture.clone() else {
             self.banner_notice = Some((
                 s.t(
@@ -610,25 +743,27 @@ impl EasyRvcApp {
             .or_else(|| self.audio_env.default_physical_mic())
             .cloned();
 
-        let Some(physical_mic) = chosen_mic else {
+        if enable_rvc && chosen_mic.is_none() {
             self.banner_notice = Some((
                 s.t("未找到可用的麦克风，请检查设备连接。", "No microphone found.").into(),
                 true,
             ));
             cx.notify();
             return;
-        };
-
-        let monitor_dev = self
-            .audio_env
-            .default_physical_speaker()
-            .map(|d| d.name.clone());
-
-        if self.hijacked_original_mic_id.is_none() {
-            self.hijacked_original_mic_id = Some(physical_mic.id.clone());
-            self.config.saved_original_mic_id = Some(physical_mic.id.clone());
-            self.config.save();
         }
+        if let Err(error) = self.config.restore_recording_route() {
+            self.banner_notice = Some((error, true));
+            cx.notify();
+            return;
+        }
+        if !self.audio_env.render_devices.iter().any(|endpoint| endpoint.id == vb_render.id) {
+            if let Err(error) = set_vbcable_render_visible(true) {
+                self.banner_notice = Some((error, true));
+                cx.notify();
+                return;
+            }
+        }
+        let monitor_dev = self.audio_env.default_physical_speaker().map(|d| d.name.clone());
 
         let (model_path, index_path) = if enable_rvc {
             if let Some(m) = self.selected_model() {
@@ -646,10 +781,11 @@ impl EasyRvcApp {
             (String::new(), String::new())
         };
 
+        let wait_for_model = !model_path.is_empty();
         let params = StartEngineParams {
             model_path,
             index_path,
-            input_device: Some(physical_mic.name.clone()),
+            input_device: chosen_mic.filter(|_| enable_rvc).map(|mic| mic.name),
             output_device: Some(vb_render.name.clone()),
             monitor_device: monitor_dev,
             pitch: self.current_pitch(),
@@ -664,87 +800,122 @@ impl EasyRvcApp {
             sfx_monitor: self.config.sfx_monitor,
         };
 
-        if let Err(err) = self.engine.start_stream(params) {
-            self.banner_notice = Some((err, true));
-            self.restore_default_mic();
+        let started = self.engine.start_stream(params);
+        self.telemetry = self.engine.snapshot();
+        self.tray.set_model_status(model_load_label(self.telemetry.model_load, s));
+        let Ok(request_id) = started else {
+            self.pending_audio_start = None;
+            self.enabled = false;
+            self.banner_notice = started.err().map(|error| (error, true));
+            let _ = set_vbcable_render_visible(false);
             cx.notify();
             return;
-        }
+        };
 
-        if let Err(err) = set_default_audio_endpoint(&vb_capture.id) {
-            self.banner_notice = Some((
-                if s.is_zh() {
-                    format!("变声已开启，但自动切默认麦失败: {err}")
-                } else {
-                    format!("Audio started, but switching default mic failed: {err}")
-                },
-                true,
-            ));
-        } else {
-            self.banner_notice = Some((
-                if enable_rvc && self.selected_model().is_some() {
-                    if s.is_zh() {
-                        format!(
-                            "已接管麦克风（{}），正在加载 GPU 变声模型（首次约 15 秒，请稍候）...",
-                            physical_mic.name
-                        )
-                    } else {
-                        format!(
-                            "Mic captured ({}). Loading GPU voice model (~15s first time)...",
-                            physical_mic.name
-                        )
-                    }
-                } else if s.is_zh() {
-                    format!("音频通道已就绪：{} → 虚拟麦", physical_mic.name)
-                } else {
-                    format!("Audio live: {} → Virtual Mic", physical_mic.name)
-                },
-                false,
-            ));
-        }
-
+        self.banner_notice = self.telemetry.model_error.clone().map(|error| (error, true));
+        self.pending_audio_start = Some(PendingAudioStart {
+            request_id,
+            cable_capture_id: vb_capture.id,
+            wait_for_model,
+            soundpad_source: self.soundpad_app.clone().map(SoundpadSource::App),
+        });
         self.enabled = enable_rvc;
         cx.notify();
     }
 
     pub fn play_soundpad_clip(&mut self, path: &str, cx: &mut Context<Self>) {
-        let s = self.strings();
-        if !self.telemetry.running && !self.enabled {
+        self.play_soundpad_source(SoundpadSource::File(path.to_owned()), cx);
+    }
+
+    pub fn refresh_soundpad_apps(&mut self, cx: &mut Context<Self>) {
+        match app_audio::audio_apps(self.engine.snapshot().process_id()) {
+            Ok(apps) => self.soundpad_apps = Some(apps),
+            Err(error) => self.banner_notice = Some((error, true)),
+        }
+        cx.notify();
+    }
+
+    pub fn play_soundpad_app(&mut self, app: AudioApp, cx: &mut Context<Self>) {
+        self.soundpad_apps = None;
+        self.play_soundpad_source(SoundpadSource::App(app), cx);
+    }
+
+    fn play_soundpad_source(&mut self, source: SoundpadSource, cx: &mut Context<Self>) {
+        if self.pending_audio_start.is_none() && !self.engine.snapshot().running && !self.enabled {
             self.start_voice_pipeline(false, cx);
         }
-        if let Err(err) = self.engine.play_sfx(path) {
+        if let Some(start) = &mut self.pending_audio_start {
+            self.soundpad_app = match &source {
+                SoundpadSource::App(app) => Some(app.clone()),
+                SoundpadSource::File(_) => None,
+            };
+            start.soundpad_source = Some(source);
+            cx.notify();
+            return;
+        }
+        if !self.engine.snapshot().running {
+            return;
+        }
+        if !self.enabled && self.config.mic_route_backup.is_none() {
+            if let Some(cable) = self.audio_env.vbcable_capture.as_ref() {
+                if let Err(error) = self.route_microphone(cable.id.clone()) {
+                    self.banner_notice = Some((error, true));
+                }
+            }
+        }
+        self.send_soundpad_source(source);
+        cx.notify();
+    }
+
+    fn send_soundpad_source(&mut self, source: SoundpadSource) {
+        let result = match source {
+            SoundpadSource::File(path) => {
+                self.soundpad_app = None;
+                self.engine.play_sfx(&path)
+            }
+            SoundpadSource::App(app) => {
+                let result = self.engine.play_app_audio(&app);
+                self.soundpad_app = Some(app);
+                result
+            }
+        };
+        if let Err(err) = result {
+            self.soundpad_app = None;
             self.banner_notice = Some((
-                if s.is_zh() {
-                    format!("播放失败: {err}")
+                if self.strings().is_zh() {
+                    format!("播放失败：{err}")
                 } else {
                     format!("Playback error: {err}")
                 },
                 true,
             ));
         }
-        cx.notify();
     }
 
     pub fn stop_soundpad(&mut self, cx: &mut Context<Self>) {
-        self.engine.stop_sfx();
+        self.soundpad_app = None;
+        if self.enabled {
+            if let Some(start) = &mut self.pending_audio_start {
+                start.soundpad_source = None;
+            }
+            if self.engine.snapshot().running {
+                self.engine.stop_sfx();
+            }
+        } else if self.pending_audio_start.is_some() || self.engine.snapshot().running {
+            if let Err(error) = self.cleanup_audio_and_restore_mic() {
+                self.banner_notice = Some((error, true));
+            }
+        }
         cx.notify();
     }
 
-    fn restore_default_mic(&mut self) {
-        if let Some(orig_id) = self.hijacked_original_mic_id.take() {
-            let _ = set_default_audio_endpoint(&orig_id);
-        }
-        if self.config.saved_original_mic_id.is_some() {
-            self.config.saved_original_mic_id = None;
-            self.config.save();
-        }
-    }
-
-    pub fn cleanup_audio_and_restore_mic(&mut self) {
+    pub fn cleanup_audio_and_restore_mic(&mut self) -> Result<(), String> {
+        self.pending_audio_start = None;
+        self.soundpad_app = None;
         self.engine.stop_stream();
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        self.restore_default_mic();
+        let restore = self.config.restore_recording_route();
         let _ = set_vbcable_render_visible(false);
+        restore
     }
 
     fn render_sidebar(&self, p: Palette, s: Strings, cx: &mut Context<Self>) -> impl IntoElement {
@@ -760,7 +931,7 @@ impl EasyRvcApp {
             .flex_shrink_0()
             .h_full()
             .bg(p.bg_sidebar)
-            .border_r_1()
+            .border_r(px(0.5))
             .border_color(p.border)
             .flex()
             .flex_col()
@@ -771,7 +942,7 @@ impl EasyRvcApp {
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
-                    // Strong wordmark masthead
+                            // Wordmark
                     .child(
                         div()
                             .px(px(6.0))
@@ -784,7 +955,7 @@ impl EasyRvcApp {
                                     .w(px(28.0))
                                     .h(px(28.0))
                                     .rounded(px(8.0))
-                                    .bg(if self.enabled { p.success } else { p.accent })
+                                    .bg(p.accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -794,28 +965,9 @@ impl EasyRvcApp {
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(16.0))
-                                            .text_color(p.text_primary)
-                                            .child("Easy-RVC"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(if self.enabled {
-                                                p.success
-                                            } else {
-                                                p.text_muted
-                                            })
-                                            .child(if self.enabled {
-                                                s.t("变声中", "Active")
-                                            } else {
-                                                s.t("未开启", "Standby")
-                                            }),
-                                    ),
+                                    .text_size(px(16.0))
+                                    .text_color(p.text_primary)
+                                    .child("Easy-RVC"),
                             ),
                     )
                     // Clean vertical nav
@@ -836,7 +988,7 @@ impl EasyRvcApp {
                                     .items_center()
                                     .gap(px(10.0))
                                     .bg(if active { p.accent } else { p.bg_sidebar })
-                                    .border_1()
+                                    .border(px(0.5))
                                     .border_color(if active { p.accent } else { p.bg_sidebar })
                                     .text_color(if active {
                                         p.accent_fg
@@ -856,8 +1008,10 @@ impl EasyRvcApp {
                                             .text_size(px(12.0))
                                             .text_color(if active {
                                                 p.accent_fg
-                                            } else if tab == ActiveTab::Home && self.enabled {
-                                                p.success
+                                            } else if tab == ActiveTab::Home
+                                                && self.telemetry.model_load == ModelLoadState::Ready
+                                            {
+                                                p.success_text
                                             } else {
                                                 p.text_muted
                                             })
@@ -874,7 +1028,7 @@ impl EasyRvcApp {
                     .flex_col()
                     .gap(px(10.0))
                     .pt(px(12.0))
-                    .border_t_1()
+                    .border_t(px(0.5))
                     .border_color(p.border)
                     .child(
                         div()
@@ -883,7 +1037,7 @@ impl EasyRvcApp {
                             .py(px(7.0))
                             .rounded(px(8.0))
                             .bg(p.bg_card)
-                            .border_1()
+                            .border(px(0.5))
                             .border_color(p.border)
                             .cursor_pointer()
                             .hover(|st| st.bg(p.bg_hover))
@@ -931,8 +1085,6 @@ impl EasyRvcApp {
             )
     }
 
-    /// Reference-inspired bottom hardware telemetry bar:
-    /// `✦ Model / GPU  ·  FCPE · 280ms        (◎ 显存 14.2% · 2.3/16G)   ⏱ 16.0 ms   ⚡ GPU 22%`
     fn render_telemetry_bar(&self, p: Palette, s: Strings) -> impl IntoElement {
         let model_or_gpu = self
             .selected_model()
@@ -945,9 +1097,9 @@ impl EasyRvcApp {
             LatencyMode::Balanced => "280ms",
             LatencyMode::Quality => "440ms",
         };
-        let engine_spec = format!("{} · {}", self.config.f0_method.short_label(), latency_tag);
+        let engine_spec = format!("{} / {}", self.config.f0_method.short_label(), latency_tag);
 
-        let model_vram_text = if self.enabled && !self.telemetry.rvc_ready {
+        let model_vram_text = if self.telemetry.model_load.is_loading() {
             s.t("模型显存 加载中", "Model VRAM ...").into()
         } else if self.telemetry.model_vram_mb >= 1024.0 {
             let gb = self.telemetry.model_vram_mb / 1024.0;
@@ -969,14 +1121,14 @@ impl EasyRvcApp {
         let total_vram_text = if self.gpu_stats.vram_total_gb > 0.1 {
             if s.is_zh() {
                 format!(
-                    "总显存 {:.0}% · {:.1}/{:.0}G",
+                    "总显存 {:.0}% ({:.1}/{:.0}G)",
                     self.gpu_stats.vram_pct,
                     self.gpu_stats.vram_used_gb,
                     self.gpu_stats.vram_total_gb
                 )
             } else {
                 format!(
-                    "Total {:.0}% · {:.1}/{:.0}G",
+                    "Total {:.0}% ({:.1}/{:.0}G)",
                     self.gpu_stats.vram_pct,
                     self.gpu_stats.vram_used_gb,
                     self.gpu_stats.vram_total_gb
@@ -986,14 +1138,16 @@ impl EasyRvcApp {
             s.t("总显存 --", "Total --").into()
         };
 
-        let infer_text = if self.enabled && !self.telemetry.rvc_ready {
-            s.t("加载模型中...", "Loading...").into()
-        } else if self.telemetry.running && self.telemetry.latency_ms > 0.0 {
-            format!("{:.1} ms", self.telemetry.latency_ms)
-        } else if self.enabled && self.telemetry.rvc_ready {
-            s.t("就绪", "Ready").into()
-        } else {
-            s.t("待机", "Idle").into()
+        let infer_text = match self.telemetry.model_load {
+            ModelLoadState::Ready if self.telemetry.latency_ms > 0.0 => {
+                format!("{:.1} ms", self.telemetry.latency_ms)
+            }
+            ModelLoadState::Preparing => s.t("启动中", "Starting").into(),
+            ModelLoadState::Loading => s.t("加载中", "Loading").into(),
+            ModelLoadState::WarmingUp => s.t("预热中", "Warming up").into(),
+            ModelLoadState::Ready => s.t("就绪", "Ready").into(),
+            ModelLoadState::Failed => s.t("加载失败", "Failed").into(),
+            ModelLoadState::Idle => s.t("待机", "Idle").into(),
         };
 
         let gpu_text = format!("GPU {:.0}%", self.gpu_stats.gpu_util_pct);
@@ -1003,14 +1157,14 @@ impl EasyRvcApp {
             .px(px(16.0))
             .py(px(9.0))
             .bg(p.bg_card)
-            .border_t_1()
+            .border_t(px(0.5))
             .border_color(p.border)
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .overflow_hidden()
-            // Left: star glyph + active model + engine summary
+            // Model and engine settings
             .child(
                 div()
                     .flex_1()
@@ -1019,12 +1173,6 @@ impl EasyRvcApp {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(if self.enabled { p.success } else { p.accent })
-                            .child("✦"),
-                    )
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -1052,14 +1200,14 @@ impl EasyRvcApp {
                             .py(px(3.0))
                             .rounded_full()
                             .bg(if model_vram_active { p.accent_soft } else { p.bg_pill })
-                            .border_1()
+                            .border(px(0.5))
                             .border_color(if model_vram_active { p.accent } else { p.border })
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .text_size(px(12.0))
                             .text_color(if model_vram_active {
-                                if p.is_dark { p.text_primary } else { p.accent }
+                                p.accent_text
                             } else {
                                 p.text_secondary
                             })
@@ -1088,7 +1236,11 @@ impl EasyRvcApp {
                             .items_center()
                             .gap(px(4.0))
                             .text_size(px(12.0))
-                            .text_color(p.amber)
+                            .text_color(if self.telemetry.model_load == ModelLoadState::Failed {
+                                p.danger_text
+                            } else {
+                                p.amber
+                            })
                             .child("◷")
                             .child(infer_text),
                     )
@@ -1099,7 +1251,7 @@ impl EasyRvcApp {
                             .items_center()
                             .gap(px(4.0))
                             .text_size(px(12.0))
-                            .text_color(p.success)
+                            .text_color(p.success_text)
                             .child("⚡")
                             .child(gpu_text),
                     ),
@@ -1128,7 +1280,7 @@ impl EasyRvcApp {
                     .p(px(22.0))
                     .rounded(px(14.0))
                     .bg(p.bg_card)
-                    .border_1()
+                    .border(px(0.5))
                     .border_color(p.border_strong)
                     .flex()
                     .flex_col()
@@ -1164,7 +1316,7 @@ impl EasyRvcApp {
                                     .w(px(16.0))
                                     .h(px(16.0))
                                     .rounded(px(4.0))
-                                    .border_1()
+                                    .border(px(0.5))
                                     .border_color(if remember { p.accent } else { p.border_strong })
                                     .bg(if remember { p.accent } else { p.bg_input })
                                     .flex()
@@ -1216,7 +1368,7 @@ impl EasyRvcApp {
                                     .rounded(px(8.0))
                                     .bg(p.danger_soft)
                                     .text_size(px(13.0))
-                                    .text_color(p.danger)
+                                    .text_color(p.danger_text)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_close_exit(cx);
@@ -1269,18 +1421,16 @@ impl Render for EasyRvcApp {
                     .px(px(20.0))
                     .py(px(9.0))
                     .bg(if *is_warn { p.danger_soft } else { p.success_soft })
-                    .border_b_1()
+                    .border_b(px(0.5))
                     .border_color(if *is_warn { p.danger } else { p.success })
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_size(px(12.0))
-                    .text_color(if p.is_dark {
-                        p.text_primary
-                    } else if *is_warn {
-                        p.danger
+                    .text_color(if *is_warn {
+                        p.danger_text
                     } else {
-                        p.success
+                        p.success_text
                     })
                     .child(msg.clone())
                     .child(

@@ -20,7 +20,7 @@ class ONNXRVC:
         log_severity_level=3,
         device="cpu",
         is_zluda=False,
-        capture=True,
+        capture=False,
         precision="float32",
     ):
         """
@@ -36,10 +36,6 @@ class ONNXRVC:
         # Configure the Session options to limit log pollution
         sess_options = ort.SessionOptions()
         sess_options.log_severity_level = log_severity_level
-        if providers[0][0].startswith("Tensorrt"):
-            sess_options.graph_optimization_level = (
-                ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            )
         # Initialize the actual core ONNX computational runtime session
         self.net_g = ort.InferenceSession(
             model_path, sess_options=sess_options, providers=providers
@@ -59,16 +55,15 @@ class ONNXRVC:
         self.rate = np.ones(1, dtype=np.float32)
 
         # Identify execution pipeline (Optimize utilizing direct pointers if backed by CUDA or CPU)
-        self._device = (
-            "cuda"
-            if providers[0][0].startswith(("Tensorrt", "CUDA")) and not is_zluda
-            else "cpu"
+        provider = self.net_g.get_providers()[0]
+        self._device = "cuda" if provider == "CUDAExecutionProvider" else "cpu"
+        same_device = torch.device(device).type == self._device
+        use_binding = (
+            same_device
+            and not is_zluda
+            and provider in ("CPUExecutionProvider", "CUDAExecutionProvider")
         )
-        self.infer = (
-            self.infer_io
-            if providers[0][0].startswith(("Tensorrt", "CUDA", "CPU")) and not is_zluda
-            else self.infer_non_io
-        )
+        self.infer = self.infer_io if use_binding else self.infer_non_io
 
     def get_provider(self, device):
         providers = ["CPUExecutionProvider"]
@@ -178,23 +173,14 @@ class ONNXRVC:
             torch.Tensor: The resulting synthesized raw audio waveform tensor.
         """
 
-        # Execute model using classic key-value Python dictionaries
+        if rate is None and skip_head is not None:
+            rate = 1.0 - skip_head / feats.shape[1]
         output = self.net_g.run(
-            ["audio"],
-            (
-                self.get_argument(
-                    feats,
-                    p_len,
-                    sid,
-                    pitch,
-                    pitchf,
-                    (1.0 - skip_head / feats.shape[1]) if rate is None else rate,
-                )
-            ),
+            ["audio"], self.get_argument(feats, p_len, sid, pitch, pitchf, rate)
         )
 
         # Wrap array response back into PyTorch and push to the assigned destination device
-        return torch.from_numpy(output[0]).to(self.device)
+        return [torch.from_numpy(output[0]).to(self.device)]
 
     def infer_io(
         self,
@@ -216,15 +202,9 @@ class ONNXRVC:
         """
 
         # Construct and format parameters directly inside native tensor layers
-        rate = (
-            torch.FloatTensor([1.0]).to(self.device)
-            if skip_head is None
-            else (
-                torch.FloatTensor([1.0 - skip_head / feats.shape[1]]).to(self.device)
-                if rate is None
-                else rate.float()
-            )
-        )
+        if rate is None:
+            rate = 1.0 if skip_head is None else 1.0 - skip_head / feats.shape[1]
+        rate = torch.as_tensor(rate, device=feats.device, dtype=torch.float32).reshape(1)
         feats, p_len = feats.float().contiguous(), p_len.contiguous()
         device_idx = feats.device.index or 0
 
@@ -291,8 +271,9 @@ class ONNXRVC:
             name="audio", device_type=self._device, device_id=device_idx
         )
         # Direct zero-copy inference execution step
+        if self._device == "cuda":
+            self.cuda_stream.wait_stream(torch.cuda.current_stream(self.cuda_device))
         self.net_g.run_with_iobinding(io_binding)
+        io_binding.synchronize_outputs()
 
-        return [
-            torch.from_numpy(io_binding.get_outputs()[0].numpy()).to(device=self.device)
-        ]
+        return [torch.from_numpy(io_binding.copy_outputs_to_cpu()[0]).to(self.device)]
