@@ -5,6 +5,7 @@ mod config;
 mod engine_bridge;
 mod gpu_monitor;
 mod i18n;
+mod runtime_setup;
 mod scanner;
 mod ui;
 mod win_audio;
@@ -23,6 +24,8 @@ icon_assets!(
         AppWindow,
         AudioWaveform,
         Check,
+        CircleAlert,
+        CircleCheck,
         Clock,
         Cpu,
         Download,
@@ -30,10 +33,13 @@ icon_assets!(
         FolderOpen,
         Gauge,
         Headphones,
+        LayoutGrid,
+        List,
         Mic,
         MicOff,
         Moon,
         Music,
+        PanelLeft,
         Play,
         Power,
         RefreshCw,
@@ -45,6 +51,7 @@ icon_assets!(
         Sun,
         Volume2,
         VolumeX,
+        X,
         Zap
     ]
 );
@@ -100,7 +107,7 @@ fn main() {
             gpui_kit::init(cx);
             ui::theme::init_app_theme(cx);
 
-            let bounds = Bounds::centered(None, size(px(960.0), px(710.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1140.0), px(760.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -108,7 +115,7 @@ fn main() {
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
-                window_min_size: Some(size(px(840.0), px(600.0))),
+                window_min_size: Some(size(px(800.0), px(560.0))),
                 ..Default::default()
             };
 

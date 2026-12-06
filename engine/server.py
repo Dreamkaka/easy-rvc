@@ -90,6 +90,11 @@ def _find_device_by_name(sd, name: str | None, kind: str) -> int | None:
     candidates = [
         (idx, d) for idx, d in enumerate(devices) if d.get(key, 0) > 0
     ]
+    if kind == "monitor":
+        candidates = [
+            (idx, d) for idx, d in candidates
+            if not any(tag in d["name"].lower() for tag in ("vb-audio", "cable ", "easy-rvc"))
+        ]
     candidates.sort(key=lambda pair: api_rank(pair[1]))
 
     if name:
@@ -140,15 +145,19 @@ def _find_device_by_name(sd, name: str | None, kind: str) -> int | None:
 _ML_IMPORTS_DONE = False
 
 
-def _ensure_ml_imports() -> None:
+def _ensure_ml_imports(progress_cb=None) -> None:
     """Pre-import PyTorch/ROCm, FAISS, and HuggingFace HubertModel on the main thread
     BEFORE starting PortAudio WASAPI streams and blocking on piped stdin.
     Prevents a Windows DLL loader-lock deadlock inside faiss._swigfaiss."""
     global _ML_IMPORTS_DONE
     if _ML_IMPORTS_DONE:
         return
+    if progress_cb is not None:
+        progress_cb("正在初始化 PyTorch / GPU 运行时...")
     import rvc.lib.zluda  # noqa: F401
     import rvc.realtime.core  # noqa: F401 - preload PyTorch and FAISS
+    if progress_cb is not None:
+        progress_cb("正在加载 HuBERT 语音编码组件...")
     from rvc.lib.utils import get_hubert_model_class
 
     get_hubert_model_class()
@@ -260,13 +269,32 @@ class VoiceWorker:
     def run(self):
         if self.model_options is not None and self.import_error is None:
             # A stopped session may still be unwinding a GPU kernel or load.
-            with _MODEL_LOCK:
+            acquired = _MODEL_LOCK.acquire(blocking=False)
+            if not acquired:
+                self.engine.worker_event(
+                    self,
+                    {
+                        "type": "model_progress",
+                        "stage": "loading",
+                        "detail": "正在等待上一轮模型卸载完成...",
+                    },
+                )
+                while not self.stopped.is_set():
+                    if _MODEL_LOCK.acquire(timeout=0.2):
+                        acquired = True
+                        break
+            if not acquired:
+                return
+            try:
                 if self.stopped.is_set():
                     return
                 try:
                     self.run_model()
+                except InterruptedError:
+                    return
                 except Exception as error:
-                    self.model_failed(error)
+                    if not self.stopped.is_set():
+                        self.model_failed(error)
                 finally:
                     gc.collect()
                     torch_mod = sys.modules.get("torch")
@@ -274,6 +302,8 @@ class VoiceWorker:
                         with suppress(Exception):
                             torch_mod.cuda.empty_cache()
                     self.vram_mb = 0.0
+            finally:
+                _MODEL_LOCK.release()
         elif self.import_error is not None:
             self.model_failed(self.import_error)
 
@@ -282,18 +312,36 @@ class VoiceWorker:
     def run_model(self):
         from rvc.realtime.core import VoiceChanger
 
-        self.engine.worker_event(self, {"type": "model_progress", "stage": "loading"})
-        vc = VoiceChanger(**self.model_options)
+        def _report(stage: str, detail: str):
+            if not self.stopped.is_set():
+                self.engine.worker_event(
+                    self,
+                    {"type": "model_progress", "stage": stage, "detail": detail},
+                )
+
+        _report("loading", "正在初始化模型加载流水线...")
+        vc = VoiceChanger(
+            **self.model_options,
+            progress_cb=lambda detail: _report("loading", detail),
+            cancel_event=self.stopped,
+        )
         if self.stopped.is_set():
             return
-        self.engine.worker_event(self, {"type": "model_progress", "stage": "warming_up"})
-        vc.warmup(index_rate=self.engine.effective_index_rate, protect=0.33)
+        _report("warming_up", "正在预热 GPU 推理图 (1/2)...")
+        vc.warmup(
+            index_rate=self.engine.effective_index_rate,
+            protect=0.33,
+            progress_cb=lambda detail: _report("warming_up", detail),
+            cancel_event=self.stopped,
+        )
         # Drop mic samples captured during model loading.
         while not self.stopped.is_set():
             try:
                 self.inputs.get_nowait()
             except queue.Empty:
                 break
+        if self.stopped.is_set():
+            return
         self.vram_mb = _read_model_vram_mb()
         self.engine.worker_event(self, {
             "type": "state", "running": True, "rvc_ready": True,
@@ -305,12 +353,15 @@ class VoiceWorker:
     def model_failed(self, error):
         self.output.clear()
         self.monitor.clear()
+        detail = str(error).strip()
+        if isinstance(error, EOFError):
+            detail = ""
         self.engine.worker_event(self, {
             "type": "state", "running": True, "rvc_ready": False,
             "model_vram_mb": 0.0, "message": "变声模型出错",
         })
         self.engine.worker_event(self, {
-            "type": "model_progress", "stage": "failed", "message": str(error),
+            "type": "model_progress", "stage": "failed", "message": detail,
         })
 
     def process_inputs(self, vc):
@@ -488,20 +539,24 @@ class RealtimeAudioEngine:
             _find_device_by_name(sd, cfg.get("input_device"), "input")
             if self.voice_enabled else None
         )
-        output_idx = _find_device_by_name(sd, cfg.get("output_device") or "CABLE Input", "output")
+        virtual_output = bool(cfg.get("virtual_output", True))
+        output_idx = (
+            _find_device_by_name(sd, cfg.get("output_device") or "CABLE Input", "output")
+            if virtual_output else None
+        )
         monitor_idx = _find_device_by_name(sd, cfg.get("monitor_device"), "monitor")
 
         if input_idx is None and self.voice_enabled:
             raise RuntimeError("未找到可用的物理麦克风输入设备。")
-        if output_idx is None:
+        if virtual_output and output_idx is None:
             raise RuntimeError("未找到虚拟声卡输出端点（请先安装 VB-CABLE）。")
 
         in_info = sd.query_devices(input_idx) if input_idx is not None else None
-        out_info = sd.query_devices(output_idx)
+        out_info = sd.query_devices(output_idx) if output_idx is not None else None
         mon_info = sd.query_devices(monitor_idx) if (monitor_idx is not None and monitor_idx != output_idx) else None
         self._input_sr = int(in_info.get("default_samplerate") or TARGET_SR) if in_info else TARGET_SR
-        self._output_sr = int(out_info.get("default_samplerate") or TARGET_SR)
-        self._output_channels = min(2, int(out_info["max_output_channels"]))
+        self._output_sr = int(out_info.get("default_samplerate") or TARGET_SR) if out_info else TARGET_SR
+        self._output_channels = min(2, int(out_info["max_output_channels"])) if out_info else 2
         self._mon_sr = int(mon_info.get("default_samplerate") or TARGET_SR) if mon_info is not None else TARGET_SR
 
         # Leave 20 ms of playout headroom for variation in block completion.
@@ -531,7 +586,11 @@ class RealtimeAudioEngine:
                 if not os.path.isfile(self.model_path):
                     raise FileNotFoundError(f"找不到变声模型：{self.model_path}")
                 # Load ML native libraries before opening WASAPI on Windows.
-                _ensure_ml_imports()
+                _ensure_ml_imports(
+                    progress_cb=lambda detail: self.stream_event(
+                        {"type": "model_progress", "stage": "preparing", "detail": detail}
+                    )
+                )
             except Exception as error:
                 import_error = error
 
@@ -546,20 +605,18 @@ class RealtimeAudioEngine:
                 latency="low",
                 callback=self._on_input,
             )
-        self._out_stream = sd.OutputStream(
-            device=output_idx,
-            channels=self._output_channels,
-            samplerate=self._output_sr,
-            blocksize=0,
-            dtype="float32",
-            latency="low",
-            callback=self._on_output,
-        )
-        worker = VoiceWorker(self, model_options, import_error)
-        with self._state_lock:
-            self._voice_worker = worker
-            self.running = True
-        self._out_stream.start()
+        if out_info is not None:
+            self._out_stream = sd.OutputStream(
+                device=output_idx,
+                channels=self._output_channels,
+                samplerate=self._output_sr,
+                blocksize=0,
+                dtype="float32",
+                latency="low",
+                callback=self._on_output,
+            )
+        if self._out_stream is not None:
+            self._out_stream.start()
         if self._in_stream is not None:
             self._in_stream.start()
 
@@ -583,6 +640,14 @@ class RealtimeAudioEngine:
                 mon_info = None
                 log(f"自听设备打开失败：{error}")
 
+        if self._out_stream is None and self._mon_stream is None:
+            self.stop()
+            raise RuntimeError("未找到可用的本地播放设备，请检查耳机或扬声器。")
+
+        worker = VoiceWorker(self, model_options, import_error)
+        with self._state_lock:
+            self._voice_worker = worker
+            self.running = True
         self.stream_event(
             {
                 "type": "state",
@@ -590,7 +655,7 @@ class RealtimeAudioEngine:
                 "rvc_ready": False,
                 "voice_enabled": self.voice_enabled,
                 "input_device": in_info["name"] if in_info else None,
-                "output_device": out_info["name"],
+                "output_device": out_info["name"] if out_info else None,
                 "monitor_device": mon_info["name"] if mon_info else None,
                 "message": "正在加载变声模型..." if model_options else "音频引擎已启动",
             }
@@ -622,15 +687,19 @@ class RealtimeAudioEngine:
     def _on_monitor(self, outdata, frames, time_info, status):
         self._render(outdata, monitor=True)
 
-    def play_sfx(self, path, playback_id=None):
+    def play_sfx(self, path, playback_id=None, *, local_only=False):
         if not self.running:
             raise RuntimeError("音频输出未启动，无法播放音效。")
         self.soundpad.stop()
         monitor_rate = self._mon_sr if self._mon_stream is not None else None
-        return self.soundpad.play(path, self._output_sr, monitor_rate, playback_id)
+        if local_only and monitor_rate is None:
+            raise RuntimeError("本地试听设备不可用，请检查耳机或扬声器。")
+        if not local_only and self._out_stream is None:
+            raise RuntimeError("虚拟麦克风输出未启动。")
+        return self.soundpad.play(path, self._output_sr, monitor_rate, playback_id, local_only=local_only)
 
     def play_app_audio(self, helper, pid, name, playback_id):
-        if not self.running:
+        if not self.running or self._out_stream is None:
             raise RuntimeError("音频输出未启动，无法接入应用。")
         self.soundpad.stop()
         buffer = AudioRingBuffer(
@@ -742,7 +811,7 @@ def main() -> None:
                         path = name
                     else:
                         path = msg["path"]
-                        name = engine.play_sfx(path, playback_id)
+                        name = engine.play_sfx(path, playback_id, local_only=bool(msg.get("local_only", False)))
                     engine.stream_event({
                         "type": "sfx_started", "name": name, "path": path,
                         "sfx_playback_id": playback_id,

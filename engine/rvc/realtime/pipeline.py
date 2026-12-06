@@ -647,18 +647,33 @@ def create_pipeline(
     embedder_model_custom: str = None,
     sid: int = 0,
     device: str = None,
+    progress_cb=None,
+    cancel_event=None,
 ):
     """
     Initialize real-time voice conversion pipeline.
     """
+    def _step(msg: str):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("已取消模型加载")
+        if progress_cb is not None:
+            progress_cb(msg)
 
+    _step("正在读取模型权重与构建合成网络...")
     vc = RealtimeVoiceConverter(model_path, device=device)
     embedder_model = embedder_model or "contentvec"
-    hubert_model = load_embedding(embedder_model, embedder_model_custom)
+    _step(f"正在加载语音编码器 ({embedder_model})...")
+    hubert_model = load_embedding(
+        embedder_model,
+        embedder_model_custom,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
     dimensions = (vc.text_enc_hidden_dim,)
     if vc.version == "v1" and hubert_model.config.hidden_size != vc.text_enc_hidden_dim:
         dimensions += (hubert_model.config.hidden_size,)
     index = IndexWrapper(index_path, dimensions)
+    _step("正在将语音编码器移至计算设备...")
     strip_parametrizations(hubert_model)
     experimental_half = os.environ.get("APPLIO_EXPERIMENTAL_HUBERT_FP16") == "1"
     dtype = realtime_model_dtype(
@@ -669,6 +684,7 @@ def create_pipeline(
     hubert_model.to(device=vc.config.device, dtype=dtype).eval()
     print(f"HuBERT weights: {dtype}.", flush=True)
 
+    _step(f"正在加载音高提取模型 ({str(f0_method).upper()})...")
     pipeline = Realtime_Pipeline(
         vc,
         hubert_model,

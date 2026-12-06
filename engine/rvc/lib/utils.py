@@ -199,12 +199,16 @@ def format_title(title):
     return formatted_title
 
 
-def load_embedding(embedder_model, custom_embedder=None):
+def load_embedding(
+    embedder_model, custom_embedder=None, progress_cb=None, cancel_event=None
+):
     from rvc.lib.tools.http_download import download_http
 
     if embedder_model == "custom":
         if custom_embedder and Path(custom_embedder).is_dir():
-            return HubertModelWithFinalProj.from_pretrained(custom_embedder)
+            return HubertModelWithFinalProj.from_pretrained(
+                custom_embedder, local_files_only=True
+            )
         print(f"Custom embedder not found: {custom_embedder}, using ContentVec")
         embedder_model = "contentvec"
 
@@ -218,7 +222,16 @@ def load_embedding(embedder_model, custom_embedder=None):
     }
     if embedder_model not in folders:
         raise ValueError(f"Unknown voice embedder: {embedder_model}")
-    folder = Path(__file__).resolve().parents[1] / "models" / "embedders" / folders[embedder_model]
+    bundled_folder = Path(__file__).resolve().parents[1] / "models" / "embedders" / folders[embedder_model]
+    bundled_ready = all(
+        (bundled_folder / name).is_file() and (bundled_folder / name).stat().st_size > 0
+        for name in ("config.json", "pytorch_model.bin")
+    )
+    cache_root = os.environ.get("EASY_RVC_CACHE_DIR", "").strip()
+    if bundled_ready or not cache_root:
+        folder = bundled_folder
+    else:
+        folder = Path(cache_root) / "embedders" / folders[embedder_model]
     remote = (
         "https://huggingface.co/IAHispano/Applio/resolve/main/"
         f"Resources/embedders/{embedder_model}"
@@ -227,5 +240,23 @@ def load_embedding(embedder_model, custom_embedder=None):
         path = folder / name
         if not path.is_file() or path.stat().st_size == 0:
             print(f"Downloading {embedder_model}/{name}...", flush=True)
-            download_http(f"{remote}/{name}", path)
-    return HubertModelWithFinalProj.from_pretrained(folder)
+
+            def _on_progress(received, total, _name=name):
+                if progress_cb is None:
+                    return
+                if total and total > 0:
+                    pct = min(100, int(received * 100 / total))
+                    progress_cb(f"正在下载 {embedder_model}/{_name} ({pct}%)...")
+                else:
+                    mb = received / (1024 * 1024)
+                    progress_cb(f"正在下载 {embedder_model}/{_name} ({mb:.1f} MB)...")
+
+            download_http(
+                f"{remote}/{name}",
+                path,
+                progress=_on_progress,
+                cancel_event=cancel_event,
+            )
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("已取消模型加载")
+    return HubertModelWithFinalProj.from_pretrained(folder, local_files_only=True)

@@ -9,6 +9,29 @@ pub struct VoiceModel {
     pub index_path: Option<PathBuf>,
 }
 
+impl VoiceModel {
+    /// Top-level folder category when nested inside a subfolder (e.g. `原神`), or `None` at root.
+    pub fn category(&self) -> Option<&str> {
+        let (first, _rest) = self.display_name.split_once(" / ")?;
+        Some(first)
+    }
+
+    /// Leaf model name without parent directory segments.
+    pub fn short_name(&self) -> &str {
+        self.display_name
+            .rsplit_once(" / ")
+            .map(|(_, leaf)| leaf)
+            .unwrap_or(self.display_name.as_str())
+    }
+
+    /// Parent subfolder breadcrumb if nested, or `None` if stored directly in models root.
+    pub fn folder_path(&self) -> Option<&str> {
+        self.display_name
+            .rsplit_once(" / ")
+            .map(|(folder, _)| folder)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoundClip {
     pub display_name: String,
@@ -39,9 +62,47 @@ fn list_index_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn pick_best_index(indexes: &[PathBuf], stem_lower: &str, require_name_match: bool) -> Option<PathBuf> {
-    let mut scored: Vec<(u8, &PathBuf)> = indexes
+fn is_token_boundary(ch: char) -> bool {
+    !ch.is_alphanumeric()
+}
+
+/// Checks whether `model_stem_lower` appears in `idx_stem_lower` on token boundaries
+/// (e.g. `added_ivf256_flat_nprobe_1_hutao_v2` matches `hutao`, while `ab` does NOT match `a`).
+fn stem_matches_on_boundary(idx_stem_lower: &str, model_stem_lower: &str) -> bool {
+    if model_stem_lower.is_empty() {
+        return false;
+    }
+    if idx_stem_lower == model_stem_lower {
+        return true;
+    }
+    for (byte_start, _) in idx_stem_lower.match_indices(model_stem_lower) {
+        let byte_end = byte_start + model_stem_lower.len();
+        let left_ok = idx_stem_lower[..byte_start]
+            .chars()
+            .next_back()
+            .map(is_token_boundary)
+            .unwrap_or(true);
+        let right_ok = idx_stem_lower[byte_end..]
+            .chars()
+            .next()
+            .map(is_token_boundary)
+            .unwrap_or(true);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn pick_best_index(
+    indexes: &[PathBuf],
+    stem_lower: &str,
+    require_name_match: bool,
+    excluded: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut scored: Vec<(u8, usize, &PathBuf)> = indexes
         .iter()
+        .filter(|p| !excluded.iter().any(|ex| ex == *p))
         .filter_map(|p| {
             let name = p
                 .file_name()
@@ -54,7 +115,7 @@ fn pick_best_index(indexes: &[PathBuf], stem_lower: &str, require_name_match: bo
                 .unwrap_or("")
                 .to_lowercase();
             let exact = idx_stem == stem_lower;
-            let has_stem = name.contains(stem_lower);
+            let has_stem = !exact && stem_matches_on_boundary(&idx_stem, stem_lower);
             let has_added = name.starts_with("added_");
 
             if require_name_match && !exact && !has_stem {
@@ -67,12 +128,12 @@ fn pick_best_index(indexes: &[PathBuf], stem_lower: &str, require_name_match: bo
                 (false, true, false) => 3,
                 (false, false, false) => 4,
             };
-            Some((rank, p))
+            Some((rank, idx_stem.len(), p))
         })
         .collect();
 
-    scored.sort_by_key(|(rank, _)| *rank);
-    scored.into_iter().next().map(|(_, p)| p.clone())
+    scored.sort_by_key(|(rank, len, _)| (*rank, *len));
+    scored.into_iter().next().map(|(_, _, p)| p.clone())
 }
 
 /// Recursively scans `root` (including multi-level subdirectories) for RVC `.pth` models.
@@ -125,6 +186,24 @@ pub fn scan_models(root: &Path) -> Vec<VoiceModel> {
         Vec::new()
     };
 
+    // Cache sibling .index files per directory and collect stems in each directory
+    let mut dir_indexes: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut dir_stems: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for p in &pth_files {
+        if let Some(parent) = p.parent() {
+            let key = parent.to_path_buf();
+            dir_indexes
+                .entry(key.clone())
+                .or_insert_with(|| list_index_files(parent));
+            let stem_lower = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model")
+                .to_lowercase();
+            dir_stems.entry(key).or_default().push(stem_lower);
+        }
+    }
+
     let mut models = Vec::with_capacity(pth_files.len());
     for path in pth_files {
         let stem = path
@@ -142,10 +221,28 @@ pub fn scan_models(root: &Path) -> Vec<VoiceModel> {
         };
 
         let index_path = path.parent().and_then(|dir| {
-            let sibling_indexes = list_index_files(dir);
+            let sibling_indexes = dir_indexes.get(dir).map(Vec::as_slice).unwrap_or(&[]);
             let multi_in_dir = dir_counts.get(dir).copied().unwrap_or(1) > 1;
-            pick_best_index(&sibling_indexes, &stem_lower, multi_in_dir)
-                .or_else(|| pick_best_index(&legacy_indexes, &stem_lower, true))
+            // Exclude sibling indexes that are exact matches for ANOTHER model in the same folder
+            let excluded: Vec<PathBuf> = if multi_in_dir {
+                let other_stems = dir_stems.get(dir).map(Vec::as_slice).unwrap_or(&[]);
+                sibling_indexes
+                    .iter()
+                    .filter(|idx| {
+                        let idx_stem = idx
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        idx_stem != stem_lower && other_stems.iter().any(|other| other == &idx_stem)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            pick_best_index(sibling_indexes, &stem_lower, multi_in_dir, &excluded)
+                .or_else(|| pick_best_index(&legacy_indexes, &stem_lower, true, &[]))
         });
 
         models.push(VoiceModel {
@@ -256,6 +353,35 @@ mod tests {
         let mb = models.iter().find(|m| m.display_name == "manbo").unwrap();
         assert!(dz.index_path.is_none());
         assert!(mb.index_path.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn flat_folder_does_not_cross_pair_prefix_model_with_longer_index() {
+        let base = std::env::temp_dir().join(format!("easy_rvc_prefix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        fs::write(base.join("A.pth"), b"a").unwrap();
+        fs::write(base.join("AB.pth"), b"ab").unwrap();
+        fs::write(base.join("AB.index"), b"idx_ab").unwrap();
+        fs::write(base.join("hutao.pth"), b"ht").unwrap();
+        fs::write(base.join("added_IVF256_hutao_v2.index"), b"idx_ht").unwrap();
+
+        let models = scan_models(&base);
+        let a = models.iter().find(|m| m.display_name == "A").unwrap();
+        let ab = models.iter().find(|m| m.display_name == "AB").unwrap();
+        let ht = models.iter().find(|m| m.display_name == "hutao").unwrap();
+        assert!(a.index_path.is_none(), "A.pth must not bind AB.index");
+        assert_eq!(
+            ab.index_path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            Some("AB.index")
+        );
+        assert_eq!(
+            ht.index_path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            Some("added_IVF256_hutao_v2.index")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

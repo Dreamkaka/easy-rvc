@@ -1,288 +1,401 @@
 use crate::i18n::Strings;
 use crate::ui::app_view::{ActiveTab, EasyRvcApp};
+use crate::ui::spectrum::{
+    ActionTone, PillTone, Spectrum, StatusTone, action_button, button_semantics, hairline,
+    icon_button, kbd_chip, pill_button, segmented_picker, spectrum_slider, spectrum_switch,
+    status_badge, surface_card,
+};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::separator::Separator;
-use gpui_kit::component::slider::Slider;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 impl EasyRvcApp {
-    pub fn render_soundpad_tab(&self, s: Strings, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_soundpad_tab(
+        &self,
+        s: Strings,
+        sp: Spectrum,
+        inner_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let vol_pct = (self.config.sfx_volume * 100.0).round() as i32;
         let active_sfx = self.telemetry.sfx_path.clone().unwrap_or_default();
         let is_playing_any = self.telemetry.sfx_playing || self.soundpad_app.is_some();
 
-        let mut stop_btn = Button::new("sfx-stop-btn")
-            .small()
-            .icon(IconName::Square)
-            .label(s.t("停止播放", "Stop"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.stop_soundpad(cx);
-            }));
-        stop_btn = if is_playing_any {
-            stop_btn.danger()
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(sp.text_primary)
+                            .child(s.t("音效板", "Soundpad")),
+                    )
+                    .children((!self.hotkeys.stop_available).then(|| {
+                        status_badge(sp, StatusTone::Notice, false, s.t("Ctrl+Alt+0 不可用", "Ctrl+Alt+0 Unavailable"))
+                    })),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(action_button(
+                        "sfx-open-dir",
+                        sp,
+                        ActionTone::Soft,
+                        Some(IconName::FolderOpen),
+                        s.t("打开目录", "Folder"),
+                        false,
+                        cx.listener(|this, _, _, _| {
+                            this.open_soundpad_folder();
+                        }),
+                    ))
+                    .child(action_button(
+                        "sfx-rescan",
+                        sp,
+                        ActionTone::Soft,
+                        Some(IconName::RefreshCw),
+                        s.t("刷新", "Refresh"),
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.rescan_sounds(cx);
+                        }),
+                    ))
+                    .child(pill_button(
+                        "sfx-stop-btn",
+                        sp,
+                        if is_playing_any {
+                            PillTone::Negative
+                        } else {
+                            PillTone::Secondary
+                        },
+                        Some(IconName::Square),
+                        s.t("停止播放", "Stop"),
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_soundpad(cx);
+                        }),
+                    )),
+            );
+
+        let controls = surface_card(sp)
+            .gap(px(14.0))
+            .child(
+                h_flex().gap(px(12.0)).items_center()
+                    .child(div().text_size(px(12.0)).text_color(sp.text_secondary)
+                        .child(s.t("播放到", "Play to")))
+                    .child(segmented_picker(
+                        "soundpad-output", sp,
+                        vec![
+                            SharedString::from(s.t("仅本地试听", "This PC Only")),
+                            SharedString::from(s.t("虚拟麦克风", "Virtual Microphone")),
+                        ],
+                        Some(usize::from(self.soundpad_to_virtual)), true,
+                        cx.listener(|this, index: &usize, _, cx| this.set_soundpad_output(*index == 1, cx)),
+                    )),
+            )
+            .children((self.soundpad_to_virtual && !self.enabled).then(|| {
+                div().text_size(px(12.0)).text_color(sp.text_secondary).child(s.t(
+                    "单独播放音效时会临时切换 Windows 默认麦克风，只发送音效。",
+                    "Playing a sound on its own temporarily switches the Windows default microphone and sends only the sound.",
+                ))
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(18.0))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                Icon::new(if vol_pct == 0 {
+                                    IconName::VolumeX
+                                } else {
+                                    IconName::Volume2
+                                })
+                                .size(px(16.0))
+                                .text_color(sp.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(spectrum_slider(&self.sfx_vol_slider, &self.sfx_vol_focus, s.t("音效音量", "Soundpad Volume"), sp, true, cx)),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(44.0))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(sp.control_bg)
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sp.text_primary)
+                                    .child(format!("{vol_pct}%")),
+                            ),
+                    )
+                    .children(self.soundpad_to_virtual.then(|| spectrum_switch(
+                        "sfx-self-monitor",
+                        sp,
+                        self.config.sfx_monitor,
+                        s.t("同时在本机播放", "Also Play on This PC"),
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_sfx_monitor(*checked, cx);
+                        }),
+                    ))),
+            )
+            .children(self.soundpad_to_virtual.then(|| hairline(sp)))
+            .children(
+                self.soundpad_to_virtual
+                    .then(|| self.render_soundpad_app_source(s, sp, inner_w, cx)),
+            );
+
+        let cols = if inner_w >= 1100.0 {
+            5
+        } else if inner_w >= 860.0 {
+            4
+        } else if inner_w >= 620.0 {
+            3
+        } else if inner_w >= 390.0 {
+            2
         } else {
-            stop_btn.outline()
+            1
         };
 
-        let controls = GroupBox::new().outline().child(
-            v_flex()
-                .w_full()
+        let list = if self.sounds.is_empty() {
+            surface_card(sp)
+                .py(px(40.0))
+                .items_center()
                 .gap(px(12.0))
                 .child(
-                    h_flex()
-                        .w_full()
+                    div()
+                        .size(px(48.0))
+                        .rounded(px(14.0))
+                        .bg(sp.control_bg)
+                        .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    Icon::new(IconName::Music)
-                                        .size(px(16.0))
-                                        .text_color(cx.theme().primary),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(cx.theme().foreground)
-                                        .child(s.t("音效板", "Soundpad")),
-                                )
-                                .child(Kbd::label("Ctrl+Alt+1–9").outline()),
-                        )
-                        .child(stop_btn),
-                )
-                .child(Separator::horizontal())
-                // Volume Slider + Preview Switch + Folder actions
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.0))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    Icon::new(if vol_pct == 0 {
-                                        IconName::VolumeX
-                                    } else {
-                                        IconName::Volume2
-                                    })
-                                    .size(px(15.0))
-                                    .text_color(cx.theme().muted_foreground),
-                                )
-                                .child(div().flex_1().child(Slider::new(&self.sfx_vol_slider)))
-                                .child(
-                                    Tag::secondary()
-                                        .outline()
-                                        .xsmall()
-                                        .child(format!("{vol_pct}%")),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    Switch::new("sfx-self-monitor")
-                                        .checked(self.config.sfx_monitor)
-                                        .small()
-                                        .label(s.t("音效自听", "Preview"))
-                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.set_sfx_monitor(*checked, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("sfx-open-dir")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::FolderOpen)
-                                        .label(s.t("打开目录", "Folder"))
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.open_soundpad_folder();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("sfx-rescan")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::RefreshCw)
-                                        .label(s.t("刷新", "Refresh"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.rescan_sounds(cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .child(Separator::horizontal())
-                .child(self.render_soundpad_app_source(s, cx)),
-        );
-
-        let list = if self.sounds.is_empty() {
-            GroupBox::new()
-                .outline()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .py(px(28.0))
-                        .items_center()
-                        .gap(px(12.0))
+                        .justify_center()
                         .child(
                             Icon::new(IconName::Music)
-                                .size(px(28.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(s.t(
-                                    "目录下暂无音频文件（支持 WAV / MP3 / FLAC / OGG / M4A）",
-                                    "No audio clips found (supports WAV / MP3 / FLAC / OGG / M4A)",
-                                )),
-                        )
-                        .child(
-                            Button::new("sfx-pick-folder-empty")
-                                .primary()
-                                .small()
-                                .icon(IconName::FolderOpen)
-                                .label(s.t("选择音效目录", "Choose Folder"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_soundpad_folder(cx);
-                                })),
+                                .size(px(22.0))
+                                .text_color(sp.text_muted),
                         ),
                 )
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(sp.text_primary)
+                        .child(s.t("目录下暂无音频文件", "No Audio Clips Found")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(sp.text_muted)
+                        .child(s.t(
+                            "支持 WAV、MP3、FLAC、OGG 和 M4A。",
+                            "Supports WAV, MP3, FLAC, OGG, and M4A.",
+                        )),
+                )
+                .child(pill_button(
+                    "sfx-pick-folder-empty",
+                    sp,
+                    PillTone::Accent,
+                    Some(IconName::FolderOpen),
+                    s.t("选择音效目录", "Choose Folder"),
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.pick_soundpad_folder(cx);
+                    }),
+                ))
                 .into_any_element()
         } else {
-            let success = cx.theme().success;
-            let success_soft = cx.theme().success.alpha(if cx.theme().is_dark() {
-                0.18
-            } else {
-                0.10
-            });
-            let bg_card = cx.theme().background;
-            let hover_bg = cx.theme().list_hover;
-            let border = cx.theme().border;
-            let fg = cx.theme().foreground;
-            let muted_fg = cx.theme().muted_foreground;
-            let radius = cx.theme().radius;
+            let indexed: Vec<(usize, &crate::scanner::SoundClip)> =
+                self.sounds.iter().enumerate().collect();
+            let mut grid = v_flex().w_full().gap(px(10.0));
 
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(10.0))
-                .children(self.sounds.iter().enumerate().map(|(idx, clip)| {
+            for chunk in indexed.chunks(cols) {
+                let mut row = h_flex().w_full().gap(px(10.0));
+                for &(idx, clip) in chunk {
                     let clip_path = clip.path.to_string_lossy().to_string();
+                    let hotkey_slot = self.config.soundpad_hotkey_slot(&clip_path);
                     let playing = self.telemetry.sfx_playing
                         && !active_sfx.is_empty()
                         && active_sfx.eq_ignore_ascii_case(&clip_path);
 
-                    v_flex()
+                    let bg = if playing {
+                        sp.positive_soft
+                    } else {
+                        sp.layer_2
+                    };
+                    let hover_bg = if playing {
+                        sp.positive_soft
+                    } else {
+                        sp.layer_2_hover
+                    };
+
+                    let mut card = v_flex()
                         .id(("sfx-clip", idx))
-                        .w(px(184.0))
-                        .p(px(12.0))
-                        .rounded(radius)
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(13.0))
+                        .rounded(px(11.0))
                         .cursor_pointer()
-                        .bg(if playing { success_soft } else { bg_card })
-                        .border_1()
-                        .border_color(if playing { success } else { border })
-                        .hover(move |st| if playing { st } else { st.bg(hover_bg) })
-                        .gap(px(8.0))
+                        .bg(bg)
+                        .hover(move |st| st.bg(hover_bg))
+                        .gap(px(10.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.play_soundpad_clip(&clip_path, cx);
-                        }))
+                        }));
+
+                    card = if playing {
+                        card.border(px(0.5)).border_color(sp.positive)
+                    } else {
+                        card.border(px(0.5)).border_color(sp.border_subtle)
+                    };
+
+                    card = button_semantics(card, sp, clip.display_name.clone())
                         .child(
                             h_flex()
+                                .w_full()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(9.0))
                                 .child(
-                                    Icon::new(IconName::Play)
-                                        .size(px(12.0))
-                                        .text_color(if playing { success } else { muted_fg }),
+                                    div()
+                                        .size(px(28.0))
+                                        .rounded(px(8.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(sp.control_bg)
+                                        .child(
+                                            Icon::new(IconName::Play)
+                                                .size(px(12.0))
+                                                .text_color(if playing {
+                                                    sp.positive
+                                                } else {
+                                                    sp.text_secondary
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .overflow_hidden()
-                                        .text_size(px(13.0))
-                                        .font_weight(if playing {
-                                            FontWeight::MEDIUM
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if playing {
+                                            sp.positive
                                         } else {
-                                            FontWeight::NORMAL
+                                            sp.text_primary
                                         })
-                                        .text_color(if playing { success } else { fg })
                                         .child(clip.display_name.clone()),
                                 ),
                         )
                         .child(
                             h_flex()
+                                .w_full()
                                 .items_center()
                                 .justify_between()
-                                .text_size(px(11.0))
-                                .text_color(muted_fg)
-                                .child(if clip.group.is_empty() {
-                                    s.t("默认", "Root").into()
-                                } else {
-                                    clip.group.clone()
-                                })
-                                .children((idx < 9).then(|| {
-                                    Kbd::label(format!("Ctrl+Alt+{}", idx + 1)).outline()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_size(px(12.0))
+                                        .text_color(sp.text_muted)
+                                        .child(if clip.group.is_empty() {
+                                            s.t("默认目录", "Root").into()
+                                        } else {
+                                            clip.group.clone()
+                                        }),
+                                )
+                                .children(hotkey_slot.map(|slot| {
+                                    let shortcut = format!("Ctrl+Alt+{}", slot + 1);
+                                    if self.hotkeys.sound_available[slot] {
+                                        kbd_chip(sp, shortcut)
+                                    } else {
+                                        let label = if s.is_zh() { format!("{shortcut} 不可用") } else { format!("{shortcut} Unavailable") };
+                                        status_badge(sp, StatusTone::Notice, false, label)
+                                    }
                                 })),
-                        )
-                }))
-                .into_any_element()
+                        );
+
+                    row = row.child(card);
+                }
+                for _ in chunk.len()..cols {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                grid = grid.child(row);
+            }
+
+            grid.into_any_element()
         };
 
         v_flex()
+            .w_full()
             .gap(px(16.0))
+            .child(header)
             .child(controls)
             .child(list)
             .child(
-                h_flex().w_full().justify_end().child(
-                    Button::new("sfx-goto-settings")
-                        .ghost()
-                        .xsmall()
-                        .label(s.t("去设置更改音效目录 →", "Change folder in Settings →"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_tab = ActiveTab::Settings;
-                            cx.notify();
-                        })),
-                ),
+                h_flex().w_full().justify_end().child(action_button(
+                    "sfx-goto-settings",
+                    sp,
+                    ActionTone::Quiet,
+                    None,
+                    s.t("去设置更改音效目录 →", "Change folder in Settings →"),
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.active_tab = ActiveTab::Settings;
+                        cx.notify();
+                    }),
+                )),
             )
     }
 
     fn render_soundpad_app_source(
         &self,
         s: Strings,
+        sp: Spectrum,
+        inner_w: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover_bg = cx.theme().list_hover;
-        let bg_item = cx.theme().secondary;
-        let border = cx.theme().border;
-        let fg = cx.theme().foreground;
-        let radius = cx.theme().radius;
+        let active_pid = self.soundpad_app.as_ref().map(|a| a.pid);
+        let list_open = self.soundpad_apps.is_some();
+
+        let app_cols: usize = if inner_w >= 860.0 {
+            3
+        } else if inner_w >= 520.0 {
+            2
+        } else {
+            1
+        };
 
         v_flex()
             .w_full()
-            .gap(px(8.0))
+            .gap(px(12.0))
             .child(
                 h_flex()
                     .w_full()
@@ -293,93 +406,377 @@ impl EasyRvcApp {
                         h_flex()
                             .items_center()
                             .gap(px(8.0))
+                            .min_w_0()
                             .child(
                                 Icon::new(IconName::AppWindow)
-                                    .size(px(14.0))
-                                    .text_color(cx.theme().muted_foreground),
+                                    .size(px(15.0))
+                                    .text_color(sp.text_secondary),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().foreground)
-                                    .child(s.t("应用音源", "Application Audio")),
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sp.text_primary)
+                                    .child(s.t("发送应用声音", "Send App Audio")),
                             )
+                            .children(self.soundpad_apps.as_ref().map(|apps| {
+                                status_badge(
+                                    sp,
+                                    StatusTone::Neutral,
+                                    false,
+                                    if s.is_zh() {
+                                        format!("{} 个应用", apps.len())
+                                    } else {
+                                        format!("{} apps", apps.len())
+                                    },
+                                )
+                            }))
                             .children(self.soundpad_app.as_ref().map(|app| {
                                 let connected = self.telemetry.sfx_playing
                                     && self.telemetry.sfx_path.as_deref()
                                         == Some(app.name.as_str());
-                                let tag = if connected {
-                                    Tag::success().outline()
-                                } else {
-                                    Tag::primary().outline()
-                                };
-                                tag.xsmall().child(format!(
-                                    "{} · {}",
-                                    app.name,
+                                status_badge(
+                                    sp,
                                     if connected {
-                                        s.t("已接入", "Connected")
+                                        StatusTone::Positive
                                     } else {
-                                        s.t("正在接入", "Connecting")
-                                    }
-                                ))
+                                        StatusTone::Accent
+                                    },
+                                    true,
+                                    format!(
+                                        "{} · {}",
+                                        app.name,
+                                        if connected {
+                                            s.t("已接入", "Connected")
+                                        } else {
+                                            s.t("正在接入", "Connecting")
+                                        }
+                                    ),
+                                )
                             })),
                     )
                     .child(
-                        Button::new("soundpad-apps-refresh")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label(if self.soundpad_apps.is_some() {
-                                s.t("刷新应用", "Refresh Apps")
-                            } else {
-                                s.t("选择应用", "Choose App")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_soundpad_apps(cx);
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(action_button(
+                                "soundpad-apps-refresh",
+                                sp,
+                                ActionTone::Soft,
+                                Some(IconName::RefreshCw),
+                                if list_open {
+                                    s.t("刷新应用", "Refresh Apps")
+                                } else if self.soundpad_app.is_some() {
+                                    s.t("切换应用", "Switch App")
+                                } else {
+                                    s.t("选择应用", "Choose App")
+                                },
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_soundpad_apps(cx);
+                                }),
+                            ))
+                            .children(list_open.then(|| {
+                                icon_button(
+                                    "soundpad-apps-close",
+                                    sp,
+                                    s.t("收起应用列表", "Collapse App List"),
+                                    false,
+                                    true,
+                                    28.0,
+                                    Icon::new(IconName::X)
+                                        .size(px(14.0))
+                                        .text_color(sp.text_secondary),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.soundpad_apps = None;
+                                        cx.notify();
+                                    }),
+                                )
                             })),
                     ),
             )
+            // Compact active-app banner when connected and picker is collapsed
+            .children((!list_open).then(|| {
+                self.soundpad_app.as_ref().map(|app| {
+                    let connected = self.telemetry.sfx_playing
+                        && self.telemetry.sfx_path.as_deref() == Some(app.name.as_str());
+                    let tint_bg = if connected {
+                        sp.positive_soft
+                    } else {
+                        sp.accent_soft
+                    };
+                    let tint_fg = if connected {
+                        sp.positive
+                    } else {
+                        sp.accent_text
+                    };
+
+                    h_flex()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(tint_bg)
+                        .border(px(0.5))
+                        .border_color(tint_fg)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .size(px(28.0))
+                                        .rounded(px(8.0))
+                                        .flex_shrink_0()
+                                        .bg(sp.layer_2)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::Volume2)
+                                                .size(px(14.0))
+                                                .text_color(tint_fg),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(sp.text_primary)
+                                                .child(app.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(tint_fg)
+                                                .child(if connected {
+                                                    s.t(
+                                                        "正在将该应用声音混入虚拟麦克风",
+                                                        "Streaming app audio to virtual microphone",
+                                                    )
+                                                } else {
+                                                    s.t("正在建立应用音频捕获...", "Connecting audio loopback...")
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(action_button(
+                            "soundpad-app-disconnect",
+                            sp,
+                            ActionTone::Soft,
+                            Some(IconName::Square),
+                            s.t("断开", "Disconnect"),
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.stop_soundpad(cx);
+                            }),
+                        ))
+                })
+            }).flatten())
+            // Adaptive multi-column Spectrum 2 App Card Grid
             .children(self.soundpad_apps.as_ref().map(|apps| {
                 if apps.is_empty() {
-                    return div()
-                        .text_size(px(12.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(s.t(
-                            "让播放器开始播放，再刷新应用列表。",
-                            "Start playback in the app, then refresh the list.",
-                        ))
+                    return h_flex()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(sp.layer_1)
+                        .border(px(0.5))
+                        .border_color(sp.border_subtle)
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            Icon::new(IconName::VolumeX)
+                                .size(px(15.0))
+                                .text_color(sp.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(sp.text_muted)
+                                .child(s.t(
+                                    "未检测到正在发声的应用。请先在播放器或浏览器中开始播放，再点击「刷新应用」。",
+                                    "No audio apps detected. Start playback in your player or browser, then click Refresh Apps.",
+                                )),
+                        )
                         .into_any_element();
                 }
+
+                let mut grid = v_flex().w_full().gap(px(8.0));
+                for chunk in apps.chunks(app_cols) {
+                    let mut row = h_flex().w_full().gap(px(8.0));
+                    for app in chunk {
+                        let name = app.name.clone();
+                        let pid = app.pid;
+                        let playing = app.playing;
+                        let is_selected = active_pid == Some(pid);
+                        let duplicate = apps.iter().any(|other| other.pid != pid && other.name == name);
+                        let title = if duplicate {
+                            format!("{name} ({pid})")
+                        } else {
+                            name
+                        };
+
+                        let subtitle = if is_selected {
+                            s.t("当前已接入 · 点击重新连接", "Connected · Click to reconnect").to_string()
+                        } else if let Some(detail) = &app.detail {
+                            detail.clone()
+                        } else if playing {
+                            s.t("正在出声 · 点击发送到虚拟麦", "Playing · Click to send").to_string()
+                        } else {
+                            s.t("静音待机 · 点击预设接入", "Idle · Click to route").to_string()
+                        };
+
+                        let bg = if is_selected {
+                            sp.accent_soft
+                        } else if playing {
+                            sp.layer_2
+                        } else {
+                            sp.layer_1
+                        };
+                        let hover_bg = if is_selected {
+                            sp.accent_soft
+                        } else {
+                            sp.control_bg
+                        };
+                        let border_color = if is_selected {
+                            sp.accent
+                        } else if playing {
+                            sp.positive
+                        } else {
+                            sp.border_subtle
+                        };
+
+                        let icon_tile_bg = if is_selected {
+                            sp.accent
+                        } else if playing {
+                            sp.positive_soft
+                        } else {
+                            sp.control_bg
+                        };
+                        let icon_tile_fg = if is_selected {
+                            sp.on_accent
+                        } else if playing {
+                            sp.positive
+                        } else {
+                            sp.text_secondary
+                        };
+                        let icon_name = if is_selected {
+                            IconName::Check
+                        } else if playing {
+                            IconName::Volume2
+                        } else {
+                            IconName::AppWindow
+                        };
+
+                        let app_clone = app.clone();
+                        let card = h_flex()
+                            .id(("soundpad-app", pid as usize))
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(11.0))
+                            .py(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(bg)
+                            .border(px(0.5))
+                            .border_color(border_color)
+                            .hover(move |st| st.bg(hover_bg))
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.play_soundpad_app(app_clone.clone(), cx);
+                            }));
+
+                        let card = button_semantics(card, sp, title.clone())
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .size(px(30.0))
+                                            .rounded(px(8.0))
+                                            .flex_shrink_0()
+                                            .bg(icon_tile_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(icon_name)
+                                                    .size(px(14.0))
+                                                    .text_color(icon_tile_fg),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if is_selected {
+                                                        sp.accent_text
+                                                    } else {
+                                                        sp.text_primary
+                                                    })
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .text_size(px(11.0))
+                                                    .text_color(sp.text_muted)
+                                                    .child(subtitle),
+                                            ),
+                                    ),
+                            )
+                            .children(is_selected.then(|| {
+                                status_badge(sp, StatusTone::Accent, true, s.t("已接入", "Active"))
+                            }))
+                            .children((!is_selected && playing).then(|| {
+                                status_badge(
+                                    sp,
+                                    StatusTone::Positive,
+                                    true,
+                                    s.t("出声中", "Live"),
+                                )
+                            }));
+
+                        row = row.child(card);
+                    }
+                    for _ in chunk.len()..app_cols {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    grid = grid.child(row);
+                }
+
                 div()
                     .id("soundpad-app-list")
-                    .max_h(px(130.0))
+                    .max_h(px(210.0))
                     .w_full()
                     .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .gap(px(4.0))
-                            .children(apps.iter().cloned().map(|app| {
-                                let name = app.name.clone();
-                                h_flex()
-                                    .id(("soundpad-app", app.pid as usize))
-                                    .w_full()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(radius)
-                                    .bg(bg_item)
-                                    .border_1()
-                                    .border_color(border)
-                                    .hover(move |st| st.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(fg)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.play_soundpad_app(app.clone(), cx);
-                                    }))
-                                    .child(name)
-                            })),
-                    )
+                    .child(grid)
                     .into_any_element()
             }))
     }

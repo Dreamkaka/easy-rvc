@@ -55,6 +55,7 @@ class RealtimeAudioTests(unittest.TestCase):
     def test_soundpad_renders_while_voice_inference_is_busy(self):
         engine = server.RealtimeAudioEngine()
         engine.running = True
+        engine._out_stream = object()
         engine._gate.vad_enabled = False
         engine._block_frame = 7680
         worker = server.VoiceWorker(engine, {})
@@ -99,6 +100,44 @@ class RealtimeAudioTests(unittest.TestCase):
                 release.set()
                 worker.thread.join(timeout=3)
             self.assertFalse(worker.thread.is_alive())
+
+    def test_local_preview_never_mixes_into_virtual_output(self):
+        engine = server.RealtimeAudioEngine()
+        engine.running = True
+        engine._mon_stream = object()
+        engine.soundpad.monitor_enabled = False
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "preview.wav"
+            sf.write(path, np.full(480, 0.2), 48_000, subtype="FLOAT")
+            engine.play_sfx(path, playback_id=3, local_only=True)
+
+            virtual = np.empty((480, 2), dtype=np.float32)
+            engine._on_output(virtual, len(virtual), None, None)
+            np.testing.assert_array_equal(virtual, 0)
+            self.assertTrue(engine.soundpad.is_playing)
+
+            local = np.empty((480, 2), dtype=np.float32)
+            engine._on_monitor(local, len(local), None, None)
+            np.testing.assert_allclose(local, 0.17)
+            engine._on_monitor(local, len(local), None, None)
+            self.assertEqual(engine.soundpad.playback_state(), (3, None))
+
+    def test_corrupt_and_empty_wav_fail_fast(self):
+        import time
+
+        player = server.SoundpadPlayer()
+        with TemporaryDirectory() as directory:
+            bad = Path(directory) / "corrupt.wav"
+            bad.write_bytes(b"NOT_A_VALID_RIFF_WAV_HEADER_123456")
+            t0 = time.perf_counter()
+            with self.assertRaises(RuntimeError):
+                player.play(str(bad), playback_id=1)
+            self.assertLess(time.perf_counter() - t0, 2.0)
+
+            empty = Path(directory) / "empty.wav"
+            empty.write_bytes(b"")
+            with self.assertRaises(RuntimeError):
+                player.play(str(empty), playback_id=2)
 
 
 if __name__ == "__main__":

@@ -22,13 +22,20 @@ def _resample(audio, src, dst):
         return np.interp(positions, np.arange(audio.size), audio).astype(np.float32)
 
 
+_SOUNDFILE_NATIVE_EXTS = {".wav", ".wave", ".flac", ".ogg", ".oga", ".aif", ".aiff"}
+
+
 def _decode_audio_48k_mono(file_path: str) -> np.ndarray:
     """Decode WAV/FLAC/OGG/MP3/M4A into 48 kHz mono float32 numpy array."""
     if not os.path.isfile(file_path):
         raise FileNotFoundError(f"Audio file not found: {file_path}")
+    if os.path.getsize(file_path) == 0:
+        raise RuntimeError(f"音频文件为空或已损坏: {os.path.basename(file_path)}")
 
+    ext = os.path.splitext(file_path)[1].lower()
     audio = None
     sr = None
+    sf_err = None
 
     # Fast path via soundfile (WAV, FLAC, OGG, MP3 on newer libsndfile)
     try:
@@ -36,17 +43,54 @@ def _decode_audio_48k_mono(file_path: str) -> np.ndarray:
 
         data, sr = sf.read(file_path, dtype="float32", always_2d=True)
         audio = data.mean(axis=1)
-    except Exception:
+    except Exception as err:
+        sf_err = err
         audio = None
 
-    # Fallback via librosa / audioread / av for M4A, AAC, etc.
+    # For WAV/FLAC/OGG that libsndfile natively supports, fail fast on corrupt headers/data
+    # instead of spending 20-30s cold-importing librosa/numba only to fail again.
+    if audio is None and ext in _SOUNDFILE_NATIVE_EXTS:
+        raise RuntimeError(
+            f"无法解码音频文件 '{os.path.basename(file_path)}'（文件可能已损坏）: {sf_err}"
+        ) from sf_err
+
+    # Fallback via PyAV (lightweight) or librosa for M4A / AAC / legacy MP3
     if audio is None:
         try:
-            import librosa
+            import av
 
-            audio, sr = librosa.load(file_path, sr=TARGET_SR, mono=True)
+            chunks = []
+            with av.open(file_path) as container:
+                stream = next((s for s in container.streams if s.type == "audio"), None)
+                if stream is None:
+                    raise RuntimeError("No audio stream found")
+                sr = int(stream.rate or TARGET_SR)
+                resampler = av.audio.resampler.AudioResampler(
+                    format="fltp", layout="mono", rate=TARGET_SR
+                )
+                for frame in container.decode(stream):
+                    for resampled in resampler.resample(frame):
+                        chunks.append(resampled.to_ndarray()[0])
+            if not chunks:
+                raise RuntimeError("Decoded empty audio stream")
+            audio = np.concatenate(chunks).astype(np.float32, copy=False)
+            sr = TARGET_SR
+        except ImportError:
+            try:
+                import librosa
+
+                audio, sr = librosa.load(file_path, sr=TARGET_SR, mono=True)
+            except Exception as err:
+                raise RuntimeError(
+                    f"无法解码音频文件 '{os.path.basename(file_path)}': {err}"
+                ) from err
         except Exception as err:
-            raise RuntimeError(f"Failed to decode audio '{file_path}': {err}") from err
+            raise RuntimeError(
+                f"无法解码音频文件 '{os.path.basename(file_path)}': {err}"
+            ) from err
+
+    if audio is None or audio.size == 0:
+        raise RuntimeError(f"音频文件不包含有效采样数据: {os.path.basename(file_path)}")
 
     audio = np.asarray(_resample(audio, sr, TARGET_SR), dtype=np.float32)
     peak = float(np.max(np.abs(audio))) if audio.size > 0 else 0.0
@@ -67,10 +111,11 @@ class SoundpadPlayer:
         self._current_path: str | None = None
         self._playback_id = None
         self._app_source = None
+        self._local_only = False
         self.volume: float = 0.85
         self.monitor_enabled: bool = True
 
-    def play(self, file_path: str, output_sr=TARGET_SR, monitor_sr=None, playback_id=None) -> str:
+    def play(self, file_path: str, output_sr=TARGET_SR, monitor_sr=None, playback_id=None, *, local_only=False) -> str:
         norm = os.path.abspath(file_path)
         stat = os.stat(norm)
         key = (norm, stat.st_size, stat.st_mtime_ns)
@@ -89,11 +134,12 @@ class SoundpadPlayer:
         else:
             self._cache.move_to_end(key)
 
-        output = _resample(audio, TARGET_SR, output_sr)
+        output = None if local_only else _resample(audio, TARGET_SR, output_sr)
         monitor = None
         if monitor_sr is not None:
-            monitor = output if monitor_sr == output_sr else _resample(audio, TARGET_SR, monitor_sr)
+            monitor = output if output is not None and monitor_sr == output_sr else _resample(audio, TARGET_SR, monitor_sr)
         with self._lock:
+            self._local_only = local_only
             self._tracks[:] = [output, monitor]
             self._cursors[:] = [0, 0]
             self._current_path = norm
@@ -111,6 +157,7 @@ class SoundpadPlayer:
             source, self._app_source = self._app_source, None
             self._tracks[:] = [None, None]
             self._cursors[:] = [0, 0]
+            self._local_only = False
             self._current_path = None
             self._playback_id = None
         if source is not None:
@@ -127,7 +174,7 @@ class SoundpadPlayer:
     def playback_state(self):
         with self._lock:
             source = self._app_source
-            playing = source.active if source is not None else self._tracks[0] is not None
+            playing = source.active if source is not None else self._tracks[int(self._local_only)] is not None
             path = self._current_path if playing else None
             return self._playback_id, path
 
@@ -152,7 +199,7 @@ class SoundpadPlayer:
             end = start + num_frames
             chunk = audio[start:end]
             self._cursors[track] = end
-            audible = not monitor or self.monitor_enabled
+            audible = self._local_only or not monitor or self.monitor_enabled
             volume = self.volume
 
         if not audible:

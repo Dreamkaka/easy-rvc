@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -31,7 +32,10 @@ pub struct EngineTelemetry {
     pub connected: bool,
     pub running: bool,
     pub model_load: ModelLoadState,
+    pub model_stage_detail: Option<String>,
+    pub model_load_started_at: Option<Instant>,
     pub model_error: Option<String>,
+    pub input_device: Option<String>,
     pub monitor_device: Option<String>,
     pub torch_available: bool,
     pub gpu_name: Option<String>,
@@ -48,6 +52,7 @@ pub struct EngineTelemetry {
     pub recent_logs: VecDeque<String>,
     request_id: u64,
     process_id: Option<u32>,
+    audio_process_id: Option<u32>,
     starting: bool,
 }
 
@@ -57,7 +62,10 @@ impl Default for EngineTelemetry {
             connected: false,
             running: false,
             model_load: ModelLoadState::Idle,
+            model_stage_detail: None,
+            model_load_started_at: None,
             model_error: None,
+            input_device: None,
             monitor_device: None,
             torch_available: false,
             gpu_name: None,
@@ -74,6 +82,7 @@ impl Default for EngineTelemetry {
             recent_logs: VecDeque::with_capacity(40),
             request_id: 0,
             process_id: None,
+            audio_process_id: None,
             starting: false,
         }
     }
@@ -84,8 +93,8 @@ impl EngineTelemetry {
         self.request_id
     }
 
-    pub fn process_id(&self) -> Option<u32> {
-        self.process_id
+    pub fn audio_process_id(&self) -> Option<u32> {
+        self.audio_process_id.or(self.process_id)
     }
 }
 
@@ -94,6 +103,7 @@ pub struct StartEngineParams {
     pub index_path: String,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
+    pub virtual_output: bool,
     pub monitor_device: Option<String>,
     pub pitch: i32,
     pub f0_method: String,
@@ -133,44 +143,101 @@ impl EngineBridge {
     }
 
     fn candidate_roots() -> Vec<PathBuf> {
-        let mut roots = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
-            roots.push(cwd);
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cur = exe.parent();
-            for _ in 0..4 {
-                if let Some(dir) = cur {
-                    let pb = dir.to_path_buf();
-                    if !roots.contains(&pb) {
-                        roots.push(pb);
+        crate::config::candidate_app_roots()
+    }
+
+    /// Checks whether a venv's `pyvenv.cfg` points to a base Python `home` that actually exists
+    /// on this machine. Returns `Err(broken_home)` when a `.venv` was copied from another PC.
+    fn check_venv_home_valid(python_exe: &std::path::Path) -> Result<(), String> {
+        let Some(venv_dir) = python_exe.parent().and_then(|p| p.parent()) else {
+            return Ok(());
+        };
+        let cfg_path = venv_dir.join("pyvenv.cfg");
+        let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+            return Ok(());
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("home") {
+                let rest = rest.trim_start();
+                if let Some(home_val) = rest.strip_prefix('=') {
+                    let home = home_val.trim();
+                    if !home.is_empty() && !std::path::Path::new(home).exists() {
+                        return Err(home.to_string());
                     }
-                    cur = dir.parent();
-                } else {
-                    break;
                 }
             }
         }
-        roots
+        Ok(())
     }
 
-    fn resolve_python() -> PathBuf {
+    pub fn resolve_python() -> Result<PathBuf, String> {
+        let mut broken_venv_home: Option<String> = None;
+
+        // 1. Check bundled portable Python inside app roots first (offline builds)
         for root in Self::candidate_roots() {
             for rel in [
-                ["engine", ".venv", "Scripts", "python.exe"].as_slice(),
-                [".venv", "Scripts", "python.exe"].as_slice(),
                 ["env", "python.exe"].as_slice(),
+                ["engine", "env", "python.exe"].as_slice(),
             ] {
                 let mut p = root.clone();
                 for seg in rel {
                     p.push(seg);
                 }
                 if p.is_file() {
-                    return p;
+                    return Ok(p);
                 }
             }
         }
-        PathBuf::from("python")
+
+        // 2. Check GUI-managed runtime in %LOCALAPPDATA%\EasyRVC\runtime\.venv
+        let managed = crate::config::managed_venv_python();
+        if managed.is_file() {
+            match Self::check_venv_home_valid(&managed) {
+                Ok(()) => return Ok(managed),
+                Err(home) => broken_venv_home = Some(home),
+            }
+        }
+
+        // 3. Check local project/dev virtualenvs
+        for root in Self::candidate_roots() {
+            for rel in [
+                ["engine", ".venv", "Scripts", "python.exe"].as_slice(),
+                [".venv", "Scripts", "python.exe"].as_slice(),
+            ] {
+                let mut p = root.clone();
+                for seg in rel {
+                    p.push(seg);
+                }
+                if p.is_file() {
+                    match Self::check_venv_home_valid(&p) {
+                        Ok(()) => return Ok(p),
+                        Err(home) => {
+                            if broken_venv_home.is_none() {
+                                broken_venv_home = Some(home);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(bad_home) = broken_venv_home {
+            return Err(format!(
+                "检测到本地 Python 虚拟环境指向了不存在的路径（{bad_home}）。请在「设置 → 推理运行环境」点击「一键自动配置」重建本机环境。"
+            ));
+        }
+        Err("尚未配置 AI 变声推理环境。请在「设置 → 推理运行环境」点击「一键自动配置」按本机显卡自动安装。".into())
+    }
+
+    pub fn has_ready_python() -> bool {
+        Self::resolve_python().is_ok()
+    }
+
+    pub fn resolved_python_display() -> Option<String> {
+        Self::resolve_python()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
     }
 
     fn resolve_server_script() -> PathBuf {
@@ -191,7 +258,7 @@ impl EngineBridge {
             }
         }
 
-        let py = Self::resolve_python();
+        let py = Self::resolve_python()?;
         let script = Self::resolve_server_script();
         if !script.is_file() {
             return Err(format!("找不到实时音频引擎脚本: {}", script.display()));
@@ -201,8 +268,11 @@ impl EngineBridge {
         if let Some(engine_dir) = script.parent() {
             cmd.current_dir(engine_dir);
         }
+        let cache_dir = crate::config::assets_cache_dir();
+        let _ = std::fs::create_dir_all(&cache_dir);
         cmd.env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
+            .env("EASY_RVC_CACHE_DIR", &cache_dir)
             .arg("-u")
             .arg(&script)
             .stdin(Stdio::piped())
@@ -231,6 +301,7 @@ impl EngineBridge {
         let pid = child.id();
         if let Ok(mut t) = self.telemetry.lock() {
             t.process_id = Some(pid);
+            t.audio_process_id = None;
             t.connected = false;
             t.recent_logs.clear();
         }
@@ -262,9 +333,12 @@ impl EngineBridge {
                 t.connected = false;
                 t.running = false;
                 t.starting = false;
+                t.input_device = None;
                 t.monitor_device = None;
                 if t.model_load.is_loading() || t.model_load == ModelLoadState::Ready {
                     t.model_load = ModelLoadState::Failed;
+                    t.model_stage_detail = None;
+                    t.model_load_started_at = None;
                     t.model_error = Some(
                         t.recent_logs.back().cloned()
                             .unwrap_or_else(|| "音频引擎意外退出".into()),
@@ -325,6 +399,8 @@ impl EngineBridge {
         match kind {
             "ready" => {
                 t.connected = true;
+                t.audio_process_id = v.get("pid").and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok());
                 t.torch_available = v
                     .get("torch_available")
                     .and_then(|x| x.as_bool())
@@ -357,6 +433,9 @@ impl EngineBridge {
             "state" => {
                 t.running = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
                 t.starting = false;
+                if let Some(device) = v.get("input_device") {
+                    t.input_device = device.as_str().map(str::to_owned);
+                }
                 if let Some(device) = v.get("monitor_device") {
                     t.monitor_device = device.as_str().map(str::to_owned);
                 }
@@ -367,6 +446,7 @@ impl EngineBridge {
                     t.status_message = msg.to_string();
                 }
                 if !t.running {
+                    t.input_device = None;
                     t.monitor_device = None;
                     t.sfx_playing = false;
                     t.sfx_path = None;
@@ -386,10 +466,35 @@ impl EngineBridge {
                     _ => return,
                 };
                 t.model_error = if state == ModelLoadState::Failed {
-                    v.get("message").and_then(Value::as_str).map(str::to_owned)
+                    v.get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|message| !message.is_empty())
+                        .map(str::to_owned)
                 } else {
                     None
                 };
+                t.model_stage_detail = if state.is_loading() {
+                    v.get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            if t.model_load == state {
+                                t.model_stage_detail.clone()
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+                if state.is_loading() {
+                    if t.model_load_started_at.is_none() {
+                        t.model_load_started_at = Some(Instant::now());
+                    }
+                } else {
+                    t.model_load_started_at = None;
+                }
                 t.model_load = state;
             }
             "sfx_started" if current_sound && !t.sfx_finished => {
@@ -451,11 +556,14 @@ impl EngineBridge {
             t.last_error = None;
             t.running = false;
             t.starting = true;
+            t.input_device = None;
             t.monitor_device = None;
             t.sfx_playing = false;
             t.sfx_path = None;
             t.sfx_finished = false;
             t.model_error = None;
+            t.model_stage_detail = None;
+            t.model_load_started_at = if has_model { Some(Instant::now()) } else { None };
             t.model_load = if has_model {
                 ModelLoadState::Preparing
             } else {
@@ -472,6 +580,7 @@ impl EngineBridge {
             "index_path": params.index_path,
             "input_device": params.input_device,
             "output_device": params.output_device,
+            "virtual_output": params.virtual_output,
             "monitor_device": params.monitor_device,
             "pitch": params.pitch,
             "f0_method": params.f0_method,
@@ -490,6 +599,8 @@ impl EngineBridge {
                     t.starting = false;
                     if has_model {
                         t.model_load = ModelLoadState::Failed;
+                        t.model_stage_detail = None;
+                        t.model_load_started_at = None;
                         t.model_error = Some(error.clone());
                     }
                 }
@@ -507,8 +618,8 @@ impl EngineBridge {
         let _ = self.send(Value::Object(map));
     }
 
-    pub fn play_sfx(&self, path: &str) -> Result<(), String> {
-        self.play_soundpad(json!({"cmd": "play_sfx", "path": path}))
+    pub fn play_sfx(&self, path: &str, local_only: bool) -> Result<(), String> {
+        self.play_soundpad(json!({"cmd": "play_sfx", "path": path, "local_only": local_only}))
     }
 
     pub fn play_app_audio(&self, app: &AudioApp) -> Result<(), String> {
@@ -523,6 +634,8 @@ impl EngineBridge {
         let playback_id = {
             let mut t = self.telemetry.lock().map_err(|_| "IPC 锁异常".to_string())?;
             t.sfx_playback_id += 1;
+            t.sfx_playing = false;
+            t.sfx_path = None;
             t.sfx_finished = false;
             t.sfx_playback_id
         };
@@ -550,18 +663,30 @@ impl EngineBridge {
         self.stop_stream_inner(true);
     }
 
+    pub fn clear_model_failure(&self) {
+        if let Ok(mut telemetry) = self.telemetry.lock() {
+            if telemetry.model_load == ModelLoadState::Failed {
+                telemetry.model_load = ModelLoadState::Idle;
+                telemetry.model_error = None;
+            }
+        }
+    }
+
     fn stop_stream_inner(&self, preserve_model_status: bool) {
         let request_id = {
             let Ok(mut t) = self.telemetry.lock() else { return };
             t.request_id += 1;
             t.running = false;
             t.starting = false;
+            t.input_device = None;
             t.monitor_device = None;
             t.sfx_playing = false;
             t.sfx_path = None;
             t.sfx_finished = false;
             if !preserve_model_status {
                 t.model_load = ModelLoadState::Idle;
+                t.model_stage_detail = None;
+                t.model_load_started_at = None;
                 t.model_error = None;
             }
             t.request_id
@@ -661,10 +786,20 @@ mod tests {
         assert_eq!(current(), ModelLoadState::Preparing);
         progress(42, 7, "loading");
         assert_eq!(current(), ModelLoadState::Loading);
+        EngineBridge::apply_event(
+            &telemetry,
+            42,
+            &json!({"type": "model_progress", "request_id": 7, "stage": "loading", "detail": "正在加载语音编码器"}),
+        );
+        assert_eq!(
+            telemetry.lock().unwrap().model_stage_detail.as_deref(),
+            Some("正在加载语音编码器")
+        );
         progress(42, 7, "warming_up");
         assert_eq!(current(), ModelLoadState::WarmingUp);
         progress(42, 7, "ready");
         assert_eq!(current(), ModelLoadState::Ready);
+        assert!(telemetry.lock().unwrap().model_stage_detail.is_none());
         EngineBridge::apply_event(
             &telemetry,
             42,
@@ -677,8 +812,48 @@ mod tests {
             42,
             &json!({"type": "model_progress", "request_id": 7, "stage": "failed", "message": "Invalid weights"}),
         );
-        let failed = telemetry.lock().unwrap();
-        assert_eq!(failed.model_load, ModelLoadState::Failed);
-        assert_eq!(failed.model_error.as_deref(), Some("Invalid weights"));
+        assert_eq!(current(), ModelLoadState::Failed);
+        assert_eq!(telemetry.lock().unwrap().model_error.as_deref(), Some("Invalid weights"));
+        EngineBridge::apply_event(
+            &telemetry,
+            42,
+            &json!({"type": "model_progress", "request_id": 7, "stage": "failed", "message": "  "}),
+        );
+        assert_eq!(current(), ModelLoadState::Failed);
+        assert!(telemetry.lock().unwrap().model_error.is_none());
+    }
+
+    #[test]
+    fn detects_broken_pyvenv_home() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "easy-rvc-venv-check-{}-{suffix}",
+            std::process::id()
+        ));
+        let scripts = base.join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let venv_py = scripts.join("python.exe");
+        std::fs::write(&venv_py, b"").unwrap();
+        std::fs::write(
+            base.join("pyvenv.cfg"),
+            "home = Z:\\definitely-does-not-exist-easy-rvc\\python\nversion_info = 3.12.0\n",
+        )
+        .unwrap();
+
+        let err = EngineBridge::check_venv_home_valid(&venv_py).unwrap_err();
+        assert!(err.contains("definitely-does-not-exist-easy-rvc"));
+
+        // Valid existing directory passes cleanly
+        std::fs::write(
+            base.join("pyvenv.cfg"),
+            format!("home = {}\nversion_info = 3.12.0\n", base.display()),
+        )
+        .unwrap();
+        assert!(EngineBridge::check_venv_home_valid(&venv_py).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,8 +3,16 @@ use crate::config::{AppConfig, CloseAction, F0Method, LatencyMode};
 use crate::engine_bridge::{EngineBridge, EngineTelemetry, ModelLoadState, StartEngineParams};
 use crate::gpu_monitor::{GpuMonitor, GpuStats};
 use crate::i18n::{LanguageSetting, Strings};
+use crate::runtime_setup::{
+    DetectedGpuPlan, RuntimeBackend, RuntimeManager, RuntimeSetupSnapshot, SetupPhase,
+    detect_gpu_plan,
+};
 use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
+use crate::ui::spectrum::{
+    ActionTone, PillTone, Spectrum, StatusTone, action_button, icon_button, pill_button,
+    spectrum_checkbox, status_badge,
+};
 use crate::ui::theme::{self, ThemeMode};
 use crate::ui::tray::{TrayAction, TrayController};
 use crate::win_audio::{
@@ -13,18 +21,14 @@ use crate::win_audio::{
     open_url, set_vbcable_render_visible, show_window,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::sidebar::{Sidebar, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, Subscription, Styled, Window, div, px, rgba,
+    AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, Role, StatefulInteractiveElement, Subscription, Styled, Toggled, Window, div, px, rgba,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
@@ -57,7 +61,7 @@ enum SoundpadSource {
 
 struct PendingAudioStart {
     request_id: u64,
-    cable_capture_id: String,
+    cable_capture_id: Option<String>,
     wait_for_model: bool,
     soundpad_source: Option<SoundpadSource>,
 }
@@ -79,7 +83,7 @@ mod tests {
         let mut telemetry = EngineTelemetry::default();
         let mut pending = PendingAudioStart {
             request_id: telemetry.request_id(),
-            cable_capture_id: "virtual".into(),
+            cable_capture_id: Some("virtual".into()),
             wait_for_model: true,
             soundpad_source: None,
         };
@@ -105,30 +109,49 @@ pub struct EasyRvcApp {
     pub sounds: Vec<SoundClip>,
     pub soundpad_apps: Option<Vec<AudioApp>>,
     pub soundpad_app: Option<AudioApp>,
+    pub soundpad_to_virtual: bool,
     pub audio_env: AudioEnvironment,
     pub engine: Arc<EngineBridge>,
     pub telemetry: EngineTelemetry,
     pub gpu_monitor: GpuMonitor,
     pub gpu_stats: GpuStats,
+    pub gpu_plan: DetectedGpuPlan,
+    pub selected_runtime_backend: RuntimeBackend,
+    pub runtime_manager: RuntimeManager,
+    pub runtime_setup: RuntimeSetupSnapshot,
+    pub runtime_ready: bool,
+    pub show_setup_wizard: bool,
     pub tray: TrayController,
     pub hotkeys: GlobalHotkeyListener,
 
     pub enabled: bool,
+    pub mic_route_active: bool,
     pending_audio_start: Option<PendingAudioStart>,
+    pending_soundpad_route: Option<String>,
+    folder_picker_open: bool,
     pub hwnd_raw: isize,
     pub minimized_to_tray: bool,
     pub show_close_dialog: bool,
     pub close_dialog_remember: bool,
+    close_dialog_focus: FocusHandle,
+    close_return_focus: Option<FocusHandle>,
     pub allow_real_close: bool,
     pub banner_notice: Option<(String, bool)>,
 
-    // gpui-kit interactive component states
+    // Interactive component & layout states
     pub model_search_input: Entity<InputState>,
     pub model_search_query: String,
+    pub selected_model_category: Option<String>,
+    pub model_grid_view: bool,
+    pub sidebar_collapsed: Option<bool>,
     pub pitch_slider: Entity<SliderState>,
     pub gate_slider: Entity<SliderState>,
     pub sfx_vol_slider: Entity<SliderState>,
     pub index_rate_slider: Entity<SliderState>,
+    pub pitch_focus: FocusHandle,
+    pub gate_focus: FocusHandle,
+    pub sfx_vol_focus: FocusHandle,
+    pub index_rate_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -138,6 +161,7 @@ impl EasyRvcApp {
         let recovery_error = config.restore_recording_route().err();
         let models = scan_models(Path::new(&config.models_dir));
         let sounds = scan_sounds(Path::new(&config.soundpad_dir));
+        let mut config_dirty = config.sync_soundpad_hotkeys(&sounds);
 
         let valid_selected = config
             .selected_model_path
@@ -148,6 +172,9 @@ impl EasyRvcApp {
             config.selected_model_path = models
                 .first()
                 .map(|m| m.pth_path.to_string_lossy().to_string());
+            config_dirty = true;
+        }
+        if config_dirty {
             config.save();
         }
 
@@ -160,6 +187,11 @@ impl EasyRvcApp {
         let engine = Arc::new(EngineBridge::new());
         let gpu_monitor = GpuMonitor::start();
         let gpu_stats = gpu_monitor.snapshot();
+        let gpu_plan = detect_gpu_plan();
+        let selected_runtime_backend = gpu_plan.recommended;
+        let runtime_manager = RuntimeManager::new();
+        let runtime_ready = EngineBridge::has_ready_python();
+        let show_setup_wizard = !audio_env.has_vbcable() || !runtime_ready;
         let tray = TrayController::new();
         let hotkeys = GlobalHotkeyListener::start();
         let hwnd_raw = Self::extract_hwnd(window);
@@ -262,8 +294,8 @@ impl EasyRvcApp {
         ));
 
         let view_entity = cx.entity().clone();
-        window.on_window_should_close(cx, move |_window, cx| {
-            view_entity.update(cx, |this, cx| this.handle_window_close_request(cx))
+        window.on_window_should_close(cx, move |window, cx| {
+            view_entity.update(cx, |this, cx| this.handle_window_close_request(window, cx))
         });
 
         cx.spawn(async move |weak_view, cx| loop {
@@ -289,27 +321,46 @@ impl EasyRvcApp {
             sounds,
             soundpad_apps: None,
             soundpad_app: None,
+            soundpad_to_virtual: false,
             audio_env,
             engine,
             telemetry: EngineTelemetry::default(),
             gpu_monitor,
             gpu_stats,
+            gpu_plan,
+            selected_runtime_backend,
+            runtime_manager,
+            runtime_setup: RuntimeSetupSnapshot::default(),
+            runtime_ready,
+            show_setup_wizard,
             tray,
             hotkeys,
             enabled: false,
+            mic_route_active: false,
             pending_audio_start: None,
+            pending_soundpad_route: None,
+            folder_picker_open: false,
             hwnd_raw,
             minimized_to_tray: false,
             show_close_dialog: false,
-            close_dialog_remember: true,
+            close_dialog_remember: false,
+            close_dialog_focus: cx.focus_handle(),
+            close_return_focus: None,
             allow_real_close: false,
             banner_notice: recovery_error.map(|error| (error, true)),
             model_search_input,
             model_search_query: String::new(),
+            selected_model_category: None,
+            model_grid_view: true,
+            sidebar_collapsed: None,
             pitch_slider,
             gate_slider,
             sfx_vol_slider,
             index_rate_slider,
+            pitch_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            gate_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            sfx_vol_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            index_rate_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             _subscriptions: subscriptions,
         }
     }
@@ -350,9 +401,13 @@ impl EasyRvcApp {
                 HotkeyAction::ToggleVoice => self.toggle_master_switch(cx),
                 HotkeyAction::StopSfx => self.stop_soundpad(cx),
                 HotkeyAction::PlaySfxIndex(idx) => {
-                    if let Some(clip) = self.sounds.get(idx) {
-                        let p = clip.path.to_string_lossy().to_string();
-                        self.play_soundpad_clip(&p, cx);
+                    if let Some(path) = self
+                        .config
+                        .soundpad_hotkeys
+                        .get(idx)
+                        .and_then(|slot| slot.clone())
+                    {
+                        self.play_soundpad_clip(&path, cx);
                     }
                 }
             }
@@ -360,16 +415,25 @@ impl EasyRvcApp {
 
         let snap = self.engine.snapshot();
         let model_changed = snap.model_load != self.telemetry.model_load
-            || snap.model_error != self.telemetry.model_error;
+            || snap.model_error != self.telemetry.model_error
+            || snap.model_stage_detail != self.telemetry.model_stage_detail;
         if model_changed {
             let s = self.strings();
             let label = model_load_label(snap.model_load, s);
             self.tray.set_model_status(label);
             if snap.model_load == ModelLoadState::Failed {
-                self.banner_notice = Some((
-                    snap.model_error.clone().unwrap_or_else(|| label.into()),
-                    true,
-                ));
+                let file = self.selected_model().and_then(|model| model.pth_path.file_name());
+                let target = file.map(|name| format!(" {}", name.to_string_lossy())).unwrap_or_default();
+                let mut message = if s.is_zh() {
+                    format!("无法加载模型{target}。请重新下载该文件，或选择其他模型。")
+                } else {
+                    format!("Could not load model{target}. Download it again or choose another model.")
+                };
+                if let Some(detail) = snap.model_error.as_deref() {
+                    message.push(' ');
+                    message.push_str(detail);
+                }
+                self.banner_notice = Some((message, true));
             } else if snap.model_load == ModelLoadState::Ready && self.active_tab != ActiveTab::Home
             {
                 self.banner_notice = Some((label.into(), false));
@@ -387,8 +451,10 @@ impl EasyRvcApp {
             let engine_changed = (snap.rms_db - self.telemetry.rms_db).abs() > 0.3
                 || snap.gated != self.telemetry.gated
                 || snap.running != self.telemetry.running
+                || snap.input_device != self.telemetry.input_device
                 || snap.monitor_device != self.telemetry.monitor_device
                 || model_changed
+                || snap.model_load.is_loading()
                 || audio_route_changed
                 || snap.sfx_playing != self.telemetry.sfx_playing
                 || snap.status_message != self.telemetry.status_message
@@ -400,9 +466,34 @@ impl EasyRvcApp {
                 || (g_snap.vram_pct - self.gpu_stats.vram_pct).abs() > 0.1
                 || g_snap.gpu_name != self.gpu_stats.gpu_name;
 
+            let rt_snap = self.runtime_manager.snapshot();
+            let rt_changed = rt_snap.phase != self.runtime_setup.phase
+                || (rt_snap.progress - self.runtime_setup.progress).abs() > 0.005
+                || rt_snap.detail != self.runtime_setup.detail
+                || rt_snap.last_log != self.runtime_setup.last_log
+                || rt_snap.error != self.runtime_setup.error;
+
+            if rt_changed {
+                if rt_snap.phase == SetupPhase::Done && self.runtime_setup.phase != SetupPhase::Done
+                {
+                    self.runtime_ready = EngineBridge::has_ready_python();
+                    self.audio_env = inspect_audio_environment();
+                    let s = self.strings();
+                    self.banner_notice = Some((
+                        s.t(
+                            "AI 推理环境已自动配置完成，现在可以开启实时变声！",
+                            "AI voice runtime is ready. You can now start voice conversion!",
+                        )
+                        .into(),
+                        false,
+                    ));
+                }
+                self.runtime_setup = rt_snap;
+            }
+
             self.gpu_stats = g_snap;
 
-            if engine_changed || gpu_changed {
+            if engine_changed || gpu_changed || rt_changed {
                 cx.notify();
             }
         }
@@ -419,7 +510,9 @@ impl EasyRvcApp {
         let disconnected = self.telemetry.running && !telemetry.connected && !telemetry.running;
         if start_failed || model_failed || disconnected {
             self.enabled = false;
+            self.mic_route_active = false;
             self.pending_audio_start = None;
+            self.pending_soundpad_route = None;
             self.soundpad_app = None;
             if !disconnected {
                 self.engine.stop_failed_stream();
@@ -435,6 +528,7 @@ impl EasyRvcApp {
             && (!self.telemetry.sfx_finished
                 || telemetry.sfx_playback_id != self.telemetry.sfx_playback_id);
         if sound_finished && self.pending_audio_start.is_none() {
+            self.pending_soundpad_route = None;
             self.soundpad_app = None;
             if !self.enabled {
                 if let Err(error) = self.cleanup_audio_and_restore_mic() {
@@ -450,13 +544,36 @@ impl EasyRvcApp {
             .is_some_and(|start| start.can_route(telemetry))
         {
             let start = self.pending_audio_start.take().expect("pending audio start");
-            if let Err(error) = self.route_microphone(start.cable_capture_id) {
-                self.banner_notice = Some((error, true));
+            if let Some(cable) = start.cable_capture_id {
+                if start.wait_for_model {
+                    if let Err(error) = self.route_microphone(cable) {
+                        self.banner_notice = Some((error, true));
+                    }
+                } else if start.soundpad_source.is_some() {
+                    // Wait for playback to start before changing the default device.
+                    self.pending_soundpad_route = Some(cable);
+                }
             }
             if let Some(source) = start.soundpad_source {
-                self.send_soundpad_source(source);
+                if !self.send_soundpad_source(source) && !self.enabled {
+                    self.pending_soundpad_route = None;
+                    if let Err(error) = self.cleanup_audio_and_restore_mic() {
+                        self.banner_notice = Some((error, true));
+                    }
+                }
             }
             return true;
+        }
+
+        if telemetry.sfx_playing {
+            if let Some(cable_capture_id) = self.pending_soundpad_route.take() {
+                if !self.enabled && self.config.mic_route_backup.is_none() {
+                    if let Err(error) = self.route_microphone(cable_capture_id) {
+                        self.banner_notice = Some((error, true));
+                    }
+                }
+                return true;
+            }
         }
         false
     }
@@ -474,18 +591,23 @@ impl EasyRvcApp {
                 Err(restore_error) => Err(format!("{error}。{restore_error}")),
             };
         }
+        self.mic_route_active = true;
         Ok(())
     }
 
-    fn handle_window_close_request(&mut self, cx: &mut Context<Self>) -> bool {
+    fn handle_window_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.allow_real_close {
             return true;
         }
 
         match self.config.close_action {
             CloseAction::Ask => {
-                self.show_close_dialog = true;
-                cx.notify();
+                if !self.show_close_dialog {
+                    self.show_close_dialog = true;
+                    self.close_return_focus = window.focused(cx);
+                    self.close_dialog_focus.focus(window, cx);
+                    cx.notify();
+                }
                 false
             }
             CloseAction::MinimizeToTray => {
@@ -499,8 +621,20 @@ impl EasyRvcApp {
         }
     }
 
+    fn cancel_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_close_dialog = false;
+        self.close_dialog_remember = false;
+        if let Some(focus) = self.close_return_focus.take() {
+            focus.focus(window, cx);
+        } else {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
     pub fn minimize_to_tray(&mut self, cx: &mut Context<Self>) {
         self.show_close_dialog = false;
+        self.close_return_focus = None;
         self.minimized_to_tray = true;
         hide_window(self.hwnd_raw);
         cx.notify();
@@ -607,14 +741,32 @@ impl EasyRvcApp {
         if self.config.selected_model_path.as_deref() == Some(&pth_path) {
             return;
         }
+        let restart = self.enabled;
+        if restart {
+            self.enabled = false;
+            let restored = self.cleanup_audio_and_restore_mic();
+            self.telemetry = self.engine.snapshot();
+            self.tray.set_model_status(model_load_label(self.telemetry.model_load, self.strings()));
+            if let Err(error) = restored {
+                self.banner_notice = Some((error, true));
+                cx.notify();
+                return;
+            }
+        }
         self.config.flush_selected_model_sidecar();
         self.config.selected_model_path = Some(pth_path);
         self.config.save();
+        if self.telemetry.model_load == ModelLoadState::Failed {
+            self.engine.clear_model_failure();
+            self.telemetry = self.engine.snapshot();
+            self.tray.set_model_status(model_load_label(self.telemetry.model_load, self.strings()));
+            self.banner_notice = None;
+        }
         let pitch = self.current_pitch() as f32;
         self.pitch_slider.update(cx, |slider, cx| {
             slider.set_value(pitch, window, cx);
         });
-        if self.enabled {
+        if restart {
             self.start_voice_pipeline(true, cx);
         }
         cx.notify();
@@ -671,6 +823,10 @@ impl EasyRvcApp {
         let rate_pct = (self.config.index_rate * 100.0).round();
         self.index_rate_slider.update(cx, |slider, cx| {
             slider.set_value(rate_pct, window, cx);
+        });
+        let threshold = self.config.threshold_db;
+        self.gate_slider.update(cx, |slider, cx| {
+            slider.set_value(threshold, window, cx);
         });
         if self.enabled {
             self.start_voice_pipeline(true, cx);
@@ -765,38 +921,74 @@ impl EasyRvcApp {
 
     pub fn rescan_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.strings();
+        let previous = self.config.selected_model_path.clone();
         self.models = scan_models(Path::new(&self.config.models_dir));
-        let still_exists = self
-            .config
-            .selected_model_path
-            .as_deref()
-            .map(|p| self.models.iter().any(|m| m.pth_path.to_string_lossy() == p))
-            .unwrap_or(false);
-        if !still_exists {
-            self.config.selected_model_path = self
-                .models
-                .first()
-                .map(|m| m.pth_path.to_string_lossy().to_string());
+        let selection_removed = previous.is_some() && self.selected_model().is_none();
+        if selection_removed {
+            self.config.selected_model_path = None;
+            self.selected_model_category = None;
+            let was_enabled = self.enabled;
+            let restore_error = if was_enabled {
+                let result = self.cleanup_audio_and_restore_mic();
+                self.enabled = false;
+                self.telemetry = self.engine.snapshot();
+                self.tray.set_model_status(model_load_label(self.telemetry.model_load, s));
+                result.err()
+            } else {
+                self.engine.clear_model_failure();
+                self.telemetry = self.engine.snapshot();
+                self.tray.set_model_status(model_load_label(self.telemetry.model_load, s));
+                None
+            };
             self.config.save();
-            let pitch = self.current_pitch() as f32;
             self.pitch_slider.update(cx, |slider, cx| {
-                slider.set_value(pitch, window, cx);
+                slider.set_value(0.0, window, cx);
             });
+            self.banner_notice = Some((
+                restore_error.unwrap_or_else(|| {
+                    if was_enabled {
+                        s.t(
+                            "找不到当前模型文件，已停止变声。请重新选择音色。",
+                            "Voice changing stopped because the active model file is missing. Select another voice to continue.",
+                        )
+                    } else {
+                        s.t(
+                            "当前目录中找不到上次选择的音色，请重新选择模型。",
+                            "The previously selected voice is missing. Select a model to continue.",
+                        )
+                    }.into()
+                }),
+                true,
+            ));
+            cx.notify();
+            return;
         }
-        self.banner_notice = Some((
-            if s.is_zh() {
+        if previous.is_none() && self.models.len() == 1 {
+            let path = self.models[0].pth_path.to_string_lossy().into_owned();
+            self.select_model(path, window, cx);
+        }
+        self.banner_notice = Some(if self.models.is_empty() {
+            (s.t(
+                "这个文件夹里没有找到 .pth 模型，请选择存放模型的文件夹。",
+                "No .pth models were found in this folder. Choose the folder containing your models.",
+            ).into(), true)
+        } else {
+            let message = if s.is_zh() {
                 format!("已扫描到 {} 个声音模型", self.models.len())
             } else {
                 format!("Found {} voice model(s)", self.models.len())
-            },
-            false,
-        ));
+            };
+            (message, false)
+        });
         cx.notify();
     }
 
     pub fn rescan_sounds(&mut self, cx: &mut Context<Self>) {
         let s = self.strings();
         self.sounds = scan_sounds(Path::new(&self.config.soundpad_dir));
+        if self.config.sync_soundpad_hotkeys(&self.sounds) {
+            self.config.save();
+        }
         self.banner_notice = Some((
             if s.is_zh() {
                 format!("已扫描到 {} 个本地音效", self.sounds.len())
@@ -817,27 +1009,85 @@ impl EasyRvcApp {
     }
 
     pub fn pick_models_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.strings();
-        if let Some(dir) = rfd::FileDialog::new()
-            .set_title(s.t("选择声音模型目录", "Select Voice Models Folder"))
-            .pick_folder()
-        {
-            self.config.models_dir = dir.to_string_lossy().to_string();
-            self.config.save();
-            self.rescan_models(window, cx);
+        if self.folder_picker_open {
+            return;
         }
+        self.folder_picker_open = true;
+        let title = self
+            .strings()
+            .t("选择声音模型目录", "Select Voice Models Folder")
+            .to_string();
+        let initial_dir = self.config.models_dir.clone();
+
+        cx.spawn_in(window, async move |weak_view, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        let mut dialog = rfd::FileDialog::new().set_title(title);
+                        let p = Path::new(&initial_dir);
+                        if p.is_dir() {
+                            dialog = dialog.set_directory(p);
+                        }
+                        dialog.pick_folder()
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            let _ = weak_view.update_in(cx, |this, window, cx| {
+                this.folder_picker_open = false;
+                if let Some(dir) = picked {
+                    this.config.models_dir = dir.to_string_lossy().to_string();
+                    this.config.save();
+                    this.rescan_models(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn pick_soundpad_folder(&mut self, cx: &mut Context<Self>) {
-        let s = self.strings();
-        if let Some(dir) = rfd::FileDialog::new()
-            .set_title(s.t("选择音效文件目录", "Select Soundpad Folder"))
-            .pick_folder()
-        {
-            self.config.soundpad_dir = dir.to_string_lossy().to_string();
-            self.config.save();
-            self.rescan_sounds(cx);
+        if self.folder_picker_open {
+            return;
         }
+        self.folder_picker_open = true;
+        let title = self
+            .strings()
+            .t("选择音效文件目录", "Select Soundpad Folder")
+            .to_string();
+        let initial_dir = self.config.soundpad_dir.clone();
+
+        cx.spawn(async move |weak_view, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        let mut dialog = rfd::FileDialog::new().set_title(title);
+                        let p = Path::new(&initial_dir);
+                        if p.is_dir() {
+                            dialog = dialog.set_directory(p);
+                        }
+                        dialog.pick_folder()
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            let _ = weak_view.update(cx, |this, cx| {
+                this.folder_picker_open = false;
+                if let Some(dir) = picked {
+                    this.config.soundpad_dir = dir.to_string_lossy().to_string();
+                    this.config.save();
+                    this.rescan_sounds(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_vbcable_install(&mut self, cx: &mut Context<Self>) {
@@ -856,6 +1106,37 @@ impl EasyRvcApp {
             }
             Err(err) => self.banner_notice = Some((err, true)),
         }
+        cx.notify();
+    }
+
+    pub fn start_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_setup.phase.is_busy() {
+            return;
+        }
+        if self.enabled || self.telemetry.running {
+            let _ = self.cleanup_audio_and_restore_mic();
+            self.enabled = false;
+        }
+        self.engine.shutdown();
+        let gfx = if self.selected_runtime_backend == RuntimeBackend::Rocm {
+            self.gpu_plan.rocm_gfx.or(Some("gfx1201"))
+        } else {
+            None
+        };
+        self.runtime_manager
+            .start_install(self.selected_runtime_backend, gfx);
+        self.runtime_setup = self.runtime_manager.snapshot();
+        cx.notify();
+    }
+
+    pub fn cancel_runtime_install(&mut self, cx: &mut Context<Self>) {
+        self.runtime_manager.cancel();
+        cx.notify();
+    }
+
+    pub fn recheck_runtime_env(&mut self, cx: &mut Context<Self>) {
+        self.audio_env = inspect_audio_environment();
+        self.runtime_ready = EngineBridge::has_ready_python();
         cx.notify();
     }
 
@@ -884,9 +1165,24 @@ impl EasyRvcApp {
 
     fn start_voice_pipeline(&mut self, enable_rvc: bool, cx: &mut Context<Self>) {
         let s = self.strings();
+        if enable_rvc && self.selected_model().is_none() {
+            self.banner_notice = Some((
+                s.t(
+                    "当前没有可用的声音模型，请先导入或选择一个模型再开启实时变声。",
+                    "No voice model selected. Add and select a model before starting the voice changer.",
+                )
+                .into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
         self.audio_env = inspect_audio_environment();
 
-        let Some(vb_render) = self.audio_env.vbcable_render.clone() else {
+        let use_virtual_output = enable_rvc || self.soundpad_to_virtual;
+        let vb_render = self.audio_env.vbcable_render.clone().filter(|_| use_virtual_output);
+        let vb_capture = self.audio_env.vbcable_capture.clone().filter(|_| use_virtual_output);
+        if use_virtual_output && vb_render.is_none() {
             self.banner_notice = Some((
                 s.t(
                     "请先在「设置」里安装虚拟声卡 (VB-CABLE)。",
@@ -899,7 +1195,7 @@ impl EasyRvcApp {
             cx.notify();
             return;
         };
-        let Some(vb_capture) = self.audio_env.vbcable_capture.clone() else {
+        if use_virtual_output && vb_capture.is_none() {
             self.banner_notice = Some((
                 s.t(
                     "未检测到虚拟麦克风 (CABLE Output)，请检查系统声音设置。",
@@ -934,17 +1230,15 @@ impl EasyRvcApp {
             cx.notify();
             return;
         }
+        self.mic_route_active = false;
         if let Err(error) = self.config.restore_recording_route() {
             self.banner_notice = Some((error, true));
             cx.notify();
             return;
         }
-        if !self
-            .audio_env
-            .render_devices
-            .iter()
-            .any(|endpoint| endpoint.id == vb_render.id)
-        {
+        if vb_render.as_ref().is_some_and(|cable| {
+            !self.audio_env.render_devices.iter().any(|endpoint| endpoint.id == cable.id)
+        }) {
             if let Err(error) = set_vbcable_render_visible(true) {
                 self.banner_notice = Some((error, true));
                 cx.notify();
@@ -977,7 +1271,8 @@ impl EasyRvcApp {
             model_path,
             index_path,
             input_device: chosen_mic.filter(|_| enable_rvc).map(|mic| mic.name),
-            output_device: Some(vb_render.name.clone()),
+            output_device: vb_render.map(|device| device.name),
+            virtual_output: use_virtual_output,
             monitor_device: monitor_dev,
             pitch: self.current_pitch(),
             f0_method: self.config.f0_method.as_str().to_string(),
@@ -1007,7 +1302,7 @@ impl EasyRvcApp {
         self.banner_notice = self.telemetry.model_error.clone().map(|error| (error, true));
         self.pending_audio_start = Some(PendingAudioStart {
             request_id,
-            cable_capture_id: vb_capture.id,
+            cable_capture_id: vb_capture.map(|device| device.id),
             wait_for_model,
             soundpad_source: self.soundpad_app.clone().map(SoundpadSource::App),
         });
@@ -1020,7 +1315,7 @@ impl EasyRvcApp {
     }
 
     pub fn refresh_soundpad_apps(&mut self, cx: &mut Context<Self>) {
-        match app_audio::audio_apps(self.engine.snapshot().process_id()) {
+        match app_audio::audio_apps(self.engine.snapshot().audio_process_id()) {
             Ok(apps) => self.soundpad_apps = Some(apps),
             Err(error) => self.banner_notice = Some((error, true)),
         }
@@ -1030,6 +1325,15 @@ impl EasyRvcApp {
     pub fn play_soundpad_app(&mut self, app: AudioApp, cx: &mut Context<Self>) {
         self.soundpad_apps = None;
         self.play_soundpad_source(SoundpadSource::App(app), cx);
+    }
+
+    pub fn set_soundpad_output(&mut self, to_virtual: bool, cx: &mut Context<Self>) {
+        if self.soundpad_to_virtual != to_virtual {
+            self.stop_soundpad(cx);
+            self.soundpad_to_virtual = to_virtual;
+            self.soundpad_apps = None;
+            cx.notify();
+        }
     }
 
     fn play_soundpad_source(&mut self, source: SoundpadSource, cx: &mut Context<Self>) {
@@ -1048,22 +1352,25 @@ impl EasyRvcApp {
         if !self.engine.snapshot().running {
             return;
         }
-        if !self.enabled && self.config.mic_route_backup.is_none() {
+        if self.soundpad_to_virtual && !self.enabled && self.config.mic_route_backup.is_none() {
             if let Some(cable) = self.audio_env.vbcable_capture.as_ref() {
-                if let Err(error) = self.route_microphone(cable.id.clone()) {
-                    self.banner_notice = Some((error, true));
-                }
+                self.pending_soundpad_route = Some(cable.id.clone());
             }
         }
-        self.send_soundpad_source(source);
+        if !self.send_soundpad_source(source) {
+            self.pending_soundpad_route = None;
+            if !self.enabled {
+                let _ = self.cleanup_audio_and_restore_mic();
+            }
+        }
         cx.notify();
     }
 
-    fn send_soundpad_source(&mut self, source: SoundpadSource) {
+    fn send_soundpad_source(&mut self, source: SoundpadSource) -> bool {
         let result = match source {
             SoundpadSource::File(path) => {
                 self.soundpad_app = None;
-                self.engine.play_sfx(&path)
+                self.engine.play_sfx(&path, !self.soundpad_to_virtual)
             }
             SoundpadSource::App(app) => {
                 let result = self.engine.play_app_audio(&app);
@@ -1081,10 +1388,13 @@ impl EasyRvcApp {
                 },
                 true,
             ));
+            return false;
         }
+        true
     }
 
     pub fn stop_soundpad(&mut self, cx: &mut Context<Self>) {
+        self.pending_soundpad_route = None;
         self.soundpad_app = None;
         if self.enabled {
             if let Some(start) = &mut self.pending_audio_start {
@@ -1103,148 +1413,394 @@ impl EasyRvcApp {
 
     pub fn cleanup_audio_and_restore_mic(&mut self) -> Result<(), String> {
         self.pending_audio_start = None;
+        self.pending_soundpad_route = None;
         self.soundpad_app = None;
         self.engine.stop_stream();
+        self.mic_route_active = false;
         let restore = self.config.restore_recording_route();
         let _ = set_vbcable_render_visible(false);
         restore
     }
 
-    fn render_sidebar(&self, s: Strings, cx: &mut Context<Self>) -> impl IntoElement {
-        let vb_ok = self.audio_env.has_vbcable();
-        let is_dark = cx.theme().is_dark();
-        let voice_ready = self.telemetry.model_load == ModelLoadState::Ready;
-        let success_color = cx.theme().success;
-        let primary_color = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
-        let fg_color = cx.theme().foreground;
-        let muted_fg = cx.theme().muted_foreground;
-
-        let mut home_item = SidebarMenuItem::new(s.t("实时变声", "Voice Changer"))
-            .icon(IconName::Mic)
-            .active(self.active_tab == ActiveTab::Home)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.active_tab = ActiveTab::Home;
-                cx.notify();
-            }));
-        if voice_ready {
-            home_item = home_item.suffix(move |_, _| {
-                div().size(px(8.0)).rounded_full().bg(success_color)
-            });
+    pub fn open_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.banner_notice = None;
+            cx.notify();
         }
+    }
 
-        let soundpad_item = SidebarMenuItem::new(s.t("音效板", "Soundpad"))
-            .icon(IconName::Music)
-            .active(self.active_tab == ActiveTab::Soundpad)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.active_tab = ActiveTab::Soundpad;
-                cx.notify();
-            }));
+    fn render_sidebar(
+        &self,
+        s: Strings,
+        sp: Spectrum,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let vb_ok = self.audio_env.has_vbcable();
+        let is_dark = sp.is_dark;
+        let voice_ready = self.telemetry.model_load == ModelLoadState::Ready;
+        let voice_loading = self.telemetry.model_load.is_loading();
 
-        let settings_item = SidebarMenuItem::new(s.t("设置", "Settings"))
-            .icon(IconName::Settings)
-            .active(self.active_tab == ActiveTab::Settings)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.active_tab = ActiveTab::Settings;
-                cx.notify();
-            }));
+        let nav_items: [(ActiveTab, IconName, &str, bool); 3] = [
+            (
+                ActiveTab::Home,
+                IconName::Mic,
+                s.t("实时变声", "Voice Changer"),
+                voice_ready || voice_loading,
+            ),
+            (
+                ActiveTab::Soundpad,
+                IconName::Music,
+                s.t("音效板", "Soundpad"),
+                self.telemetry.sfx_playing || self.soundpad_app.is_some(),
+            ),
+            (
+                ActiveTab::Settings,
+                IconName::Settings,
+                s.t("设置", "Settings"),
+                false,
+            ),
+        ];
 
-        let menu = SidebarMenu::new()
-            .child(home_item)
-            .child(soundpad_item)
-            .child(settings_item);
+        let brand_badge = div()
+            .size(px(32.0))
+            .rounded(px(9.0))
+            .bg(sp.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(
+                Icon::new(IconName::AudioWaveform)
+                    .size(px(16.0))
+                    .text_color(sp.on_accent),
+            );
 
-        let header = SidebarHeader::new().child(
-            h_flex()
+        let header = if collapsed {
+            v_flex()
                 .w_full()
                 .items_center()
                 .gap(px(10.0))
-                .py(px(4.0))
-                .child(
-                    div()
-                        .size(px(30.0))
-                        .rounded(px(8.0))
-                        .bg(primary_color)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::AudioWaveform)
-                                .size(px(16.0))
-                                .text_color(primary_fg),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg_color)
-                                .child("Easy-RVC"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(muted_fg)
-                                .child(s.t("实时 AI 变声器", "Realtime Voice AI")),
-                        ),
-                ),
-        );
-
-        let footer = SidebarFooter::new().child(
+                .pt(px(14.0))
+                .pb(px(10.0))
+                .child(brand_badge)
+                .child(icon_button(
+                    "sidebar-collapse-toggle",
+                    sp,
+                    s.t("展开侧栏", "Expand Sidebar"),
+                    false,
+                    true,
+                    30.0,
+                    Icon::new(IconName::PanelLeft)
+                        .size(px(14.0))
+                        .text_color(sp.text_muted),
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar_collapsed = Some(false);
+                        cx.notify();
+                    }),
+                ))
+        } else {
             v_flex()
                 .w_full()
-                .gap(px(8.0))
+                .px(px(14.0))
+                .pt(px(14.0))
+                .pb(px(12.0))
                 .child(
-                    Button::new("sidebar-theme-toggle")
-                        .ghost()
-                        .small()
+                    h_flex()
                         .w_full()
-                        .icon(if is_dark { IconName::Moon } else { IconName::Sun })
-                        .label(if is_dark {
-                            s.t("深色外观 · 切换", "Dark · Switch")
-                        } else {
-                            s.t("浅色外观 · 切换", "Light · Switch")
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_quick_theme(window, cx);
-                        })),
-                )
-                .child(if vb_ok {
-                    Tag::success()
-                        .outline()
-                        .small()
-                        .rounded_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .child(Icon::new(IconName::Check).size(px(12.0)))
-                                .child(s.t("虚拟麦正常", "Virtual Mic OK")),
+                                .gap(px(10.0))
+                                .min_w_0()
+                                .child(brand_badge)
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(sp.text_primary)
+                                        .child("Easy-RVC"),
+                                ),
                         )
-                } else {
-                    Tag::warning()
-                        .outline()
-                        .small()
-                        .rounded_full()
-                        .child(s.t("需安装 VB-CABLE", "Need VB-CABLE"))
-                }),
-        );
+                        .child(icon_button(
+                            "sidebar-collapse-toggle",
+                            sp,
+                            s.t("收起侧栏", "Collapse Sidebar"),
+                            false,
+                            true,
+                            28.0,
+                            Icon::new(IconName::PanelLeft)
+                                .size(px(14.0))
+                                .text_color(sp.text_muted),
+                            cx.listener(|this, _, _, cx| {
+                                this.sidebar_collapsed = Some(true);
+                                cx.notify();
+                            }),
+                        )),
+                )
+        };
 
-        Sidebar::new("main-sidebar")
-            .w(px(208.0))
-            .collapsible(false)
-            .header(header)
-            .footer(footer)
-            .child(menu)
+        let mut nav = v_flex()
+            .flex_1()
+            .w_full()
+            .px(px(if collapsed { 10.0 } else { 10.0 }))
+            .py(px(6.0))
+            .gap(px(4.0));
+
+        for (idx, (tab, icon, label, active_dot)) in nav_items.into_iter().enumerate() {
+            let is_active = self.active_tab == tab;
+            let item = if collapsed {
+                let bg = if is_active {
+                    sp.inverse_bg
+                } else {
+                    gpui_kit::transparent_black()
+                };
+                let fg = if is_active {
+                    sp.inverse_fg
+                } else {
+                    sp.text_secondary
+                };
+                let hover_bg = if is_active {
+                    sp.inverse_hover
+                } else {
+                    sp.control_bg
+                };
+
+                div()
+                    .id(("nav-rail", idx))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_toggled(if is_active { Toggled::True } else { Toggled::False })
+                    .tab_index(0)
+                    .focus_visible(move |style| style.border(px(0.5)).border_color(sp.accent_text))
+                    .relative()
+                    .w_full()
+                    .h(px(40.0))
+                    .rounded(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(bg)
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_tab(tab, cx);
+                    }))
+                    .child(Icon::new(icon).size(px(17.0)).text_color(fg))
+                    .children(active_dot.then(|| {
+                        div()
+                            .absolute()
+                            .top(px(7.0))
+                            .right(px(9.0))
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(sp.positive)
+                    }))
+            } else {
+                let bg = if is_active {
+                    sp.layer_2
+                } else {
+                    gpui_kit::transparent_black()
+                };
+                let hover_bg = if is_active {
+                    sp.layer_2
+                } else {
+                    sp.control_bg
+                };
+                let icon_color = if is_active {
+                    sp.accent
+                } else {
+                    sp.text_muted
+                };
+                let text_color = if is_active {
+                    sp.text_primary
+                } else {
+                    sp.text_secondary
+                };
+
+                let row = h_flex()
+                    .id(("nav-item", idx))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_toggled(if is_active { Toggled::True } else { Toggled::False })
+                    .tab_index(0)
+                    .focus_visible(move |style| style.border(px(0.5)).border_color(sp.accent_text))
+                    .w_full()
+                    .h(px(38.0))
+                    .px(px(11.0))
+                    .rounded(px(9.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .bg(bg)
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_tab(tab, cx);
+                    }));
+
+                row.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .min_w_0()
+                        .child(Icon::new(icon).size(px(16.0)).text_color(icon_color))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(text_color)
+                                .child(label),
+                        ),
+                )
+                .children(active_dot.then(|| {
+                    div()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .bg(if voice_loading && tab == ActiveTab::Home {
+                            sp.accent
+                        } else {
+                            sp.positive
+                        })
+                }))
+            };
+            nav = nav.child(item);
+        }
+
+        let footer = if collapsed {
+            v_flex()
+                .w_full()
+                .items_center()
+                .px(px(10.0))
+                .py(px(12.0))
+                .gap(px(8.0))
+                .border_t(px(0.5))
+                .border_color(sp.border_subtle)
+                .child(icon_button(
+                    "sidebar-theme-toggle",
+                    sp,
+                    if is_dark { s.t("切换到浅色", "Switch to Light") } else { s.t("切换到深色", "Switch to Dark") },
+                    false,
+                    false,
+                    36.0,
+                    Icon::new(if is_dark { IconName::Moon } else { IconName::Sun })
+                        .size(px(15.0))
+                        .text_color(sp.text_primary),
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_quick_theme(window, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .id("sidebar-vb-dot")
+                        .size(px(28.0))
+                        .rounded_full()
+                        .bg(if vb_ok {
+                            sp.positive_soft
+                        } else {
+                            sp.notice_soft
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_tab = ActiveTab::Settings;
+                            cx.notify();
+                        }))
+                        .child(div().size(px(8.0)).rounded_full().bg(if vb_ok {
+                            sp.positive
+                        } else {
+                            sp.notice
+                        })),
+                )
+        } else {
+            v_flex()
+                .w_full()
+                .px(px(12.0))
+                .py(px(12.0))
+                .gap(px(8.0))
+                .border_t(px(0.5))
+                .border_color(sp.border_subtle)
+                .child(
+                    action_button(
+                        "sidebar-theme-toggle",
+                        sp,
+                        ActionTone::Soft,
+                        Some(if is_dark { IconName::Moon } else { IconName::Sun }),
+                        if is_dark {
+                            s.t("切换到浅色", "Switch to Light")
+                        } else {
+                            s.t("切换到深色", "Switch to Dark")
+                        },
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_quick_theme(window, cx);
+                        }),
+                    )
+                    .w_full(),
+                )
+                .child(
+                    div()
+                        .id("sidebar-vb-status")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_tab = ActiveTab::Settings;
+                            cx.notify();
+                        }))
+                        .child(
+                            status_badge(
+                                sp,
+                                if vb_ok {
+                                    StatusTone::Positive
+                                } else {
+                                    StatusTone::Notice
+                                },
+                                true,
+                                if vb_ok {
+                                    s.t("虚拟麦已就绪", "Virtual Mic Ready")
+                                } else {
+                                    s.t("需安装 VB-CABLE", "Install VB-CABLE")
+                                },
+                            )
+                            .w_full()
+                            .justify_center()
+                            .h(px(26.0)),
+                        ),
+                )
+        };
+
+        v_flex()
+            .w(px(if collapsed { 64.0 } else { 204.0 }))
+            .h_full()
+            .flex_shrink_0()
+            .bg(sp.layer_0)
+            .border_r(px(0.5))
+            .border_color(sp.border_subtle)
+            .child(header)
+            .child(nav)
+            .child(footer)
     }
 
-    fn render_telemetry_bar(&self, s: Strings, cx: &Context<Self>) -> impl IntoElement {
+    fn render_telemetry_bar(
+        &self,
+        s: Strings,
+        sp: Spectrum,
+        content_w: f32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let _ = cx;
         let model_or_gpu = self
             .selected_model()
-            .map(|m| m.display_name.clone())
+            .map(|m| m.short_name().to_string())
             .or_else(|| self.gpu_stats.gpu_name.clone())
             .unwrap_or_else(|| s.t("未选模型", "No Model").into());
 
@@ -1253,31 +1809,31 @@ impl EasyRvcApp {
             LatencyMode::Balanced => "280ms",
             LatencyMode::Quality => "440ms",
         };
-        let engine_spec = format!("{} · {}", self.config.f0_method.short_label(), latency_tag);
+        let engine_spec = format!("{} / {}", self.config.f0_method.short_label(), latency_tag);
 
         let model_vram_text = if self.telemetry.model_load.is_loading() {
-            s.t("模型显存 加载中", "Model VRAM ...").into()
+            s.t("显存加载中", "VRAM ...").into()
         } else if self.telemetry.model_vram_mb >= 1024.0 {
             let gb = self.telemetry.model_vram_mb / 1024.0;
             if s.is_zh() {
-                format!("模型显存 {:.2}G", gb)
+                format!("模型 {:.2}G", gb)
             } else {
                 format!("Model {:.2}G", gb)
             }
         } else if self.telemetry.model_vram_mb > 0.5 {
             if s.is_zh() {
-                format!("模型显存 {:.0}M", self.telemetry.model_vram_mb)
+                format!("模型 {:.0}M", self.telemetry.model_vram_mb)
             } else {
                 format!("Model {:.0}M", self.telemetry.model_vram_mb)
             }
         } else {
-            s.t("模型显存 0M", "Model 0M").into()
+            s.t("模型 0M", "Model 0M").into()
         };
 
         let total_vram_text = if self.gpu_stats.vram_total_gb > 0.1 {
             if s.is_zh() {
                 format!(
-                    "总显存 {:.0}% ({:.1}/{:.0}G)",
+                    "显存 {:.0}% ({:.1}/{:.0}G)",
                     self.gpu_stats.vram_pct,
                     self.gpu_stats.vram_used_gb,
                     self.gpu_stats.vram_total_gb
@@ -1291,7 +1847,7 @@ impl EasyRvcApp {
                 )
             }
         } else {
-            s.t("总显存 --", "VRAM --").into()
+            s.t("显存 --", "VRAM --").into()
         };
 
         let infer_text = match self.telemetry.model_load {
@@ -1300,26 +1856,47 @@ impl EasyRvcApp {
             }
             ModelLoadState::Preparing => s.t("启动中", "Starting").into(),
             ModelLoadState::Loading => s.t("加载中", "Loading").into(),
-            ModelLoadState::WarmingUp => s.t("预热中", "Warming up").into(),
+            ModelLoadState::WarmingUp => s.t("预热中", "Warming").into(),
             ModelLoadState::Ready => s.t("就绪", "Ready").into(),
-            ModelLoadState::Failed => s.t("加载失败", "Failed").into(),
+            ModelLoadState::Failed => s.t("失败", "Failed").into(),
             ModelLoadState::Idle => s.t("待机", "Idle").into(),
         };
 
         let gpu_text = format!("GPU {:.0}%", self.gpu_stats.gpu_util_pct);
-        let model_vram_active = self.telemetry.model_vram_mb > 0.5;
-        let is_failed = self.telemetry.model_load == ModelLoadState::Failed;
+        let status_dot_color = match self.telemetry.model_load {
+            ModelLoadState::Ready => sp.positive,
+            ModelLoadState::Failed => sp.negative,
+            _ if self.enabled => sp.accent,
+            _ => sp.text_muted,
+        };
+
+        let metric = |icon: IconName, color: gpui_kit::Hsla, text: String| {
+            h_flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(Icon::new(icon).size(px(11.5)).text_color(color))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(sp.text_secondary)
+                        .child(text),
+                )
+        };
+        let sep = || div().w(px(0.5)).h(px(12.0)).bg(sp.border_subtle);
+
+        let show_total_vram = content_w >= 760.0;
 
         h_flex()
             .w_full()
+            .h(px(32.0))
+            .flex_shrink_0()
             .px(px(16.0))
-            .py(px(8.0))
-            .bg(cx.theme().sidebar)
-            .border_t_1()
-            .border_color(cx.theme().border)
+            .bg(sp.layer_0)
+            .border_t(px(0.5))
+            .border_color(sp.border_subtle)
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .overflow_hidden()
             .child(
                 h_flex()
@@ -1328,17 +1905,25 @@ impl EasyRvcApp {
                     .overflow_hidden()
                     .items_center()
                     .gap(px(8.0))
+                    .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(status_dot_color))
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().foreground)
+                            .text_color(sp.text_primary)
                             .child(model_or_gpu),
                     )
                     .child(
-                        Tag::secondary()
-                            .outline()
-                            .xsmall()
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(sp.control_bg)
+                            .text_size(px(12.0))
+                            .text_color(sp.text_muted)
+                            .flex_shrink_0()
                             .child(engine_spec),
                     ),
             )
@@ -1346,74 +1931,410 @@ impl EasyRvcApp {
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        (if model_vram_active {
-                            Tag::primary().outline()
+                    .gap(px(10.0))
+                    .child(metric(
+                        IconName::Cpu,
+                        if self.telemetry.model_vram_mb > 0.5 {
+                            sp.accent
                         } else {
-                            Tag::secondary().outline()
-                        })
-                        .xsmall()
-                        .rounded_full()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(Icon::new(IconName::Cpu).size(px(11.0)))
-                                .child(model_vram_text),
-                        ),
+                            sp.text_muted
+                        },
+                        model_vram_text,
+                    ))
+                    .children(show_total_vram.then(|| sep()))
+                    .children(
+                        show_total_vram
+                            .then(|| metric(IconName::Gauge, sp.text_muted, total_vram_text)),
                     )
-                    .child(
-                        Tag::secondary()
-                            .outline()
-                            .xsmall()
-                            .rounded_full()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(Icon::new(IconName::Gauge).size(px(11.0)))
-                                    .child(total_vram_text),
-                            ),
-                    )
-                    .child(
-                        (if is_failed {
-                            Tag::danger().outline()
+                    .child(sep())
+                    .child(metric(
+                        IconName::Clock,
+                        if self.telemetry.model_load == ModelLoadState::Failed {
+                            sp.negative
+                        } else if self.telemetry.model_load == ModelLoadState::Ready {
+                            sp.positive
                         } else {
-                            Tag::warning().outline()
-                        })
-                        .xsmall()
-                        .rounded_full()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(Icon::new(IconName::Clock).size(px(11.0)))
-                                .child(infer_text),
-                        ),
-                    )
-                    .child(
-                        Tag::success()
-                            .outline()
-                            .xsmall()
-                            .rounded_full()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(Icon::new(IconName::Zap).size(px(11.0)))
-                                    .child(gpu_text),
-                            ),
-                    ),
+                            sp.notice
+                        },
+                        infer_text,
+                    ))
+                    .child(sep())
+                    .child(metric(IconName::Zap, sp.positive, gpu_text)),
             )
     }
 
-    fn render_close_dialog(&self, s: Strings, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_close_dialog(
+        &self,
+        s: Strings,
+        sp: Spectrum,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let remember = self.close_dialog_remember;
-        let backdrop = if cx.theme().is_dark() {
-            rgba(0x000000B3)
+        let backdrop = if sp.is_dark {
+            rgba(0x000000b3)
         } else {
             rgba(0x00000066)
+        };
+
+        div()
+            .id("close-dialog-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                v_flex()
+                    .id("close-dialog-card")
+                    .role(Role::Dialog)
+                    .aria_label(s.t("关闭窗口", "Close Window"))
+                    .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.cancel_close(window, cx);
+                        }
+                    }))
+                    .w(px(430.0))
+                    .p(px(24.0))
+                    .rounded(px(14.0))
+                    .bg(sp.layer_2)
+                    .border(px(0.5))
+                    .border_color(sp.border_subtle)
+                    .shadow_lg()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(sp.text_primary)
+                            .child(s.t("关闭窗口", "Close Window")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(sp.text_secondary)
+                            .child(s.t(
+                                "要收进右下角托盘继续在后台变声，还是直接退出并恢复原麦克风？",
+                                "Minimize to system tray to keep running, or exit and restore your microphone?",
+                            )),
+                    )
+                    .child(spectrum_checkbox(
+                        "close-remember-checkbox",
+                        sp,
+                        remember,
+                        s.t("记住我的选择，下次不再提示", "Remember my choice"),
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            cx.stop_propagation();
+                            this.close_dialog_remember = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .mt(px(6.0))
+                            .child(action_button(
+                                "btn-close-cancel",
+                                sp,
+                                ActionTone::Quiet,
+                                None,
+                                s.t("取消", "Cancel"),
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_close(window, cx);
+                                }),
+                            ))
+                            .child(pill_button(
+                                "btn-close-exit",
+                                sp,
+                                PillTone::Negative,
+                                None,
+                                s.t("直接退出", "Exit"),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_close_exit(cx);
+                                }),
+                            ))
+                            .child(pill_button(
+                                "btn-close-tray",
+                                sp,
+                                PillTone::Accent,
+                                None,
+                                s.t("最小化到后台", "Minimize to Tray"),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_close_minimize(cx);
+                                }),
+                            )),
+                    )
+                    .focus_trap("close-dialog-focus", &self.close_dialog_focus),
+            )
+    }
+}
+
+impl Render for EasyRvcApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.strings();
+        let sp = Spectrum::of(cx.theme().is_dark());
+        let viewport = window.viewport_size();
+        let vw: f32 = viewport.width.into();
+        let vh: f32 = viewport.height.into();
+
+        let sidebar_collapsed = self.sidebar_collapsed.unwrap_or(vw < 1040.0);
+        let sidebar_w = if sidebar_collapsed { 64.0 } else { 204.0 };
+        let content_w = (vw - sidebar_w).max(320.0);
+        let content_h = (vh - 32.0).max(320.0);
+
+        let mut right_pane = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(sp.layer_1);
+
+        if let Some((msg, is_warn)) = &self.banner_notice {
+            let (bg, fg, icon) = if *is_warn {
+                (sp.negative_soft, sp.negative, IconName::CircleAlert)
+            } else {
+                (sp.positive_soft, sp.positive, IconName::CircleCheck)
+            };
+            right_pane = right_pane.child(
+                h_flex()
+                    .id("app-notice")
+                    .role(if *is_warn { Role::Alert } else { Role::Status })
+                    .aria_label(msg.clone())
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .bg(bg)
+                    .border_b(px(0.5))
+                    .border_color(sp.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Icon::new(icon).size(px(14.0)).text_color(fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(sp.text_primary)
+                                    .child(msg.clone()),
+                            ),
+                    )
+                    .child(icon_button(
+                        "banner-close-btn",
+                        sp,
+                        s.t("关闭提示", "Dismiss Notice"),
+                        false,
+                        true,
+                        24.0,
+                        Icon::new(IconName::X)
+                            .size(px(13.0))
+                            .text_color(sp.text_secondary),
+                        cx.listener(|this, _, _, cx| {
+                            this.banner_notice = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        let body = match self.active_tab {
+            ActiveTab::Home => self
+                .render_home_tab(s, sp, content_w, content_h, cx)
+                .into_any_element(),
+            ActiveTab::Soundpad => div()
+                .id("soundpad-scroll-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(24.0))
+                        .py(px(20.0))
+                        .child(self.render_soundpad_tab(s, sp, content_w - 48.0, cx)),
+                )
+                .into_any_element(),
+            ActiveTab::Settings => div()
+                .id("settings-scroll-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(24.0))
+                        .py(px(20.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(920.0))
+                                .child(self.render_settings_tab(s, sp, content_w - 48.0, cx)),
+                        ),
+                )
+                .into_any_element(),
+        };
+
+        right_pane = right_pane
+            .child(body)
+            .child(self.render_telemetry_bar(s, sp, content_w, cx));
+
+        let mut root = h_flex()
+            .relative()
+            .size_full()
+            .font_family(cx.theme().font_family.clone())
+            .bg(sp.layer_1)
+            .text_color(sp.text_primary)
+            .child(self.render_sidebar(s, sp, sidebar_collapsed, cx))
+            .child(right_pane);
+
+        if self.show_close_dialog {
+            root = root.child(self.render_close_dialog(s, sp, cx));
+        } else if self.show_setup_wizard {
+            root = root.child(self.render_setup_wizard_dialog(s, sp, cx));
+        }
+
+        root
+    }
+}
+
+impl EasyRvcApp {
+    fn render_setup_wizard_dialog(
+        &self,
+        s: Strings,
+        sp: Spectrum,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let vb_ok = self.audio_env.has_vbcable();
+        let rt_ok = self.runtime_ready;
+        let busy = self.runtime_setup.phase.is_busy();
+        let all_ready = vb_ok && rt_ok;
+        let backdrop = if sp.is_dark {
+            rgba(0x000000B8)
+        } else {
+            rgba(0x0000005E)
+        };
+
+        let backend_choices: Vec<RuntimeBackend> = if self.gpu_plan.rocm_gfx.is_some() {
+            vec![
+                RuntimeBackend::Rocm,
+                RuntimeBackend::Cuda,
+                RuntimeBackend::Cpu,
+            ]
+        } else if self.gpu_plan.is_legacy_amd {
+            vec![RuntimeBackend::Zluda, RuntimeBackend::Cpu]
+        } else {
+            vec![
+                RuntimeBackend::Cuda,
+                RuntimeBackend::CudaLegacy,
+                RuntimeBackend::Rocm,
+                RuntimeBackend::Cpu,
+            ]
+        };
+
+        let mut backend_row = div().flex().flex_wrap().gap(px(6.0));
+        for (i, backend) in backend_choices.into_iter().enumerate() {
+            let active = self.selected_runtime_backend == backend;
+            let label = if s.is_zh() {
+                backend.short_label()
+            } else {
+                backend.short_label_en()
+            };
+            backend_row = backend_row.child(action_button(
+                ("wizard-backend", i),
+                sp,
+                if active {
+                    ActionTone::Selected
+                } else {
+                    ActionTone::Soft
+                },
+                None,
+                label,
+                true,
+                cx.listener(move |this, _, _, cx| {
+                    if !this.runtime_setup.phase.is_busy() {
+                        this.selected_runtime_backend = backend;
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+
+        let gpu_hint = if let Some(gfx) = self.gpu_plan.rocm_gfx {
+            if s.is_zh() {
+                format!(
+                    "已识别显卡：{}（推荐原生 ROCm 7 · {gfx}）",
+                    self.gpu_plan.primary_gpu
+                )
+            } else {
+                format!(
+                    "Detected GPU: {} (Recommended: Native ROCm 7 · {gfx})",
+                    self.gpu_plan.primary_gpu
+                )
+            }
+        } else if self.gpu_plan.is_legacy_amd {
+            if s.is_zh() {
+                format!(
+                    "已识别老款 A 卡：{}（可选 ZLUDA GPU 加速或免折腾 CPU 模式）",
+                    self.gpu_plan.primary_gpu
+                )
+            } else {
+                format!(
+                    "Detected legacy AMD GPU: {} (Choose ZLUDA acceleration or CPU mode)",
+                    self.gpu_plan.primary_gpu
+                )
+            }
+        } else if s.is_zh() {
+            format!(
+                "已识别显卡：{}（推荐 {}）",
+                self.gpu_plan.primary_gpu,
+                self.gpu_plan.recommended.short_label()
+            )
+        } else {
+            format!(
+                "Detected GPU: {} (Recommended: {})",
+                self.gpu_plan.primary_gpu,
+                self.gpu_plan.recommended.short_label_en()
+            )
         };
 
         div()
@@ -1423,132 +2344,380 @@ impl EasyRvcApp {
             .flex()
             .items_center()
             .justify_center()
+            .p(px(20.0))
             .child(
                 v_flex()
-                    .w(px(420.0))
-                    .p(px(22.0))
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().border)
+                    .w(px(560.0))
+                    .max_w_full()
+                    .p(px(24.0))
+                    .rounded(px(14.0))
+                    .bg(sp.layer_2)
+                    .border(px(0.5))
+                    .border_color(sp.border_subtle)
                     .shadow_lg()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .child(s.t("关闭窗口", "Close Window")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(s.t(
-                                "要收进右下角托盘继续在后台变声，还是直接退出并恢复原麦克风？",
-                                "Minimize to system tray to keep running, or exit and restore your microphone?",
-                            )),
-                    )
-                    .child(
-                        Checkbox::new("close-remember-checkbox")
-                            .checked(remember)
-                            .label(s.t("记住我的选择，下次不再提示", "Remember my choice"))
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.close_dialog_remember = *checked;
-                                cx.notify();
-                            })),
-                    )
+                    .gap(px(16.0))
                     .child(
                         h_flex()
                             .w_full()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .mt(px(4.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
                             .child(
-                                Button::new("btn-close-cancel")
-                                    .ghost()
-                                    .label(s.t("取消", "Cancel"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_close_dialog = false;
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .size(px(36.0))
+                                            .rounded(px(10.0))
+                                            .bg(sp.accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::Sparkles)
+                                                    .size(px(18.0))
+                                                    .text_color(sp.on_accent),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(17.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(sp.text_primary)
+                                                    .child(s.t(
+                                                        "欢迎使用 Easy-RVC · 首次环境检测",
+                                                        "Welcome to Easy-RVC · First-Run Setup",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(sp.text_muted)
+                                                    .child(s.t(
+                                                        "自动检测虚拟声卡与显卡推理环境，无需手动安装 Python 或命令行操作",
+                                                        "Auto-configures virtual audio driver and GPU runtime with zero CLI setup",
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .children((!busy).then(|| {
+                                icon_button(
+                                    "wizard-close-x",
+                                    sp,
+                                    s.t("关闭向导", "Close Setup"),
+                                    false,
+                                    true,
+                                    28.0,
+                                    Icon::new(IconName::X)
+                                        .size(px(14.0))
+                                        .text_color(sp.text_secondary),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_setup_wizard = false;
                                         cx.notify();
-                                    })),
-                            )
+                                    }),
+                                )
+                            })),
+                    )
+                    // Step 1: VB-CABLE Virtual Audio Driver
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(sp.layer_1)
+                            .border(px(0.5))
+                            .border_color(if vb_ok {
+                                sp.positive
+                            } else {
+                                sp.border_subtle
+                            })
+                            .gap(px(10.0))
                             .child(
-                                Button::new("btn-close-exit")
-                                    .danger()
-                                    .label(s.t("直接退出", "Exit"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_close_exit(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-close-tray")
-                                    .primary()
-                                    .label(s.t("最小化到后台", "Minimize to Tray"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_close_minimize(cx);
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        v_flex()
+                                            .gap(px(4.0))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(sp.text_primary)
+                                                            .child(s.t(
+                                                                "1. 虚拟麦克风驱动（VB-CABLE）",
+                                                                "1. Virtual Microphone Driver (VB-CABLE)",
+                                                            )),
+                                                    )
+                                                    .child(status_badge(
+                                                        sp,
+                                                        if vb_ok {
+                                                            StatusTone::Positive
+                                                        } else {
+                                                            StatusTone::Notice
+                                                        },
+                                                        true,
+                                                        if vb_ok {
+                                                            s.t("已就绪", "Ready")
+                                                        } else {
+                                                            s.t("未安装", "Missing")
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(sp.text_muted)
+                                                    .child(if vb_ok {
+                                                        s.t(
+                                                            "已检测到虚拟声卡，可一键接管系统麦克风",
+                                                            "Virtual cable detected and ready for routing",
+                                                        )
+                                                    } else {
+                                                        s.t(
+                                                            "用于把变声后的声音发送给游戏、语音软件和直播工具",
+                                                            "Routes transformed voice to games, Discord, and chat apps",
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .children((!vb_ok).then(|| {
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(action_button(
+                                                "wizard-refresh-vb",
+                                                sp,
+                                                ActionTone::Soft,
+                                                Some(IconName::RefreshCw),
+                                                s.t("刷新", "Check"),
+                                                true,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.recheck_runtime_env(cx);
+                                                }),
+                                            ))
+                                            .child(pill_button(
+                                                "wizard-install-vb",
+                                                sp,
+                                                PillTone::Accent,
+                                                Some(IconName::Download),
+                                                s.t("一键安装", "Install"),
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.trigger_vbcable_install(cx);
+                                                }),
+                                            ))
                                     })),
                             ),
+                    )
+                    // Step 2: AI Inference Runtime
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(sp.layer_1)
+                            .border(px(0.5))
+                            .border_color(if rt_ok {
+                                sp.positive
+                            } else {
+                                sp.border_subtle
+                            })
+                            .gap(px(10.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(sp.text_primary)
+                                                    .child(s.t(
+                                                        "2. AI 变声推理引擎",
+                                                        "2. AI Voice Inference Runtime",
+                                                    )),
+                                            )
+                                            .child(status_badge(
+                                                sp,
+                                                if rt_ok {
+                                                    StatusTone::Positive
+                                                } else if busy {
+                                                    StatusTone::Accent
+                                                } else {
+                                                    StatusTone::Notice
+                                                },
+                                                true,
+                                                if rt_ok {
+                                                    s.t("已就绪", "Ready")
+                                                } else if busy {
+                                                    s.t("配置中", "Installing")
+                                                } else {
+                                                    s.t("待配置", "Not Installed")
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(sp.text_secondary)
+                                    .child(gpu_hint),
+                            )
+                            .children((!rt_ok || busy).then(|| backend_row))
+                            .children(busy.then(|| {
+                                v_flex()
+                                    .w_full()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(sp.track_bg)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui_kit::relative(
+                                                        self.runtime_setup.progress.clamp(0.05, 1.0),
+                                                    ))
+                                                    .rounded_full()
+                                                    .bg(sp.accent),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(sp.text_primary)
+                                            .child(self.runtime_setup.detail.clone()),
+                                    )
+                                    .children((!self.runtime_setup.last_log.is_empty()).then(
+                                        || {
+                                            div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .text_size(px(11.0))
+                                                .text_color(sp.text_muted)
+                                                .child(self.runtime_setup.last_log.clone())
+                                        },
+                                    ))
+                            }))
+                            .children(self.runtime_setup.verify_summary.as_ref().map(|sum| {
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(sp.positive_soft)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(sp.positive)
+                                    .child(sum.clone())
+                            }))
+                            .children(self.runtime_setup.error.as_ref().map(|err| {
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(sp.negative_soft)
+                                    .text_size(px(12.0))
+                                    .text_color(sp.negative)
+                                    .child(err.clone())
+                            }))
+                            .children((!rt_ok).then(|| {
+                                h_flex().w_full().justify_end().gap(px(8.0)).child(if busy {
+                                    action_button(
+                                        "wizard-cancel-rt",
+                                        sp,
+                                        ActionTone::Soft,
+                                        None,
+                                        s.t("取消安装", "Cancel"),
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cancel_runtime_install(cx);
+                                        }),
+                                    )
+                                } else {
+                                    pill_button(
+                                        "wizard-install-rt",
+                                        sp,
+                                        PillTone::Accent,
+                                        Some(IconName::Download),
+                                        s.t("一键自动配置推理环境", "Install Inference Runtime"),
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.start_runtime_install(cx);
+                                        }),
+                                    )
+                                })
+                            })),
+                    )
+                    // Footer actions
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(sp.text_muted)
+                                    .child(s.t(
+                                        "随时可在「设置 → 推理运行环境」中重新切换显卡后端",
+                                        "You can switch GPU backends anytime in Settings",
+                                    )),
+                            )
+                            .child(if all_ready {
+                                pill_button(
+                                    "wizard-done-enter",
+                                    sp,
+                                    PillTone::Accent,
+                                    Some(IconName::Check),
+                                    s.t("进入主界面", "Start Using Easy-RVC"),
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_setup_wizard = false;
+                                        cx.notify();
+                                    }),
+                                )
+                            } else {
+                                action_button(
+                                    "wizard-skip-later",
+                                    sp,
+                                    ActionTone::Soft,
+                                    None,
+                                    if busy {
+                                        s.t("后台继续安装", "Run in Background")
+                                    } else {
+                                        s.t("稍后配置", "Skip for Now")
+                                    },
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_setup_wizard = false;
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
                     ),
             )
-    }
-}
-
-impl Render for EasyRvcApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = self.strings();
-
-        let content = match self.active_tab {
-            ActiveTab::Home => self.render_home_tab(s, cx).into_any_element(),
-            ActiveTab::Soundpad => self.render_soundpad_tab(s, cx).into_any_element(),
-            ActiveTab::Settings => self.render_settings_tab(s, cx).into_any_element(),
-        };
-
-        let mut right_pane = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_hidden()
-            .bg(cx.theme().background);
-
-        if let Some((msg, is_warn)) = &self.banner_notice {
-            let alert = if *is_warn {
-                Alert::error("banner-alert", msg.clone())
-            } else {
-                Alert::success("banner-alert", msg.clone())
-            };
-            right_pane = right_pane.child(alert.banner().small().on_close(cx.listener(
-                |this, _, _, cx| {
-                    this.banner_notice = None;
-                    cx.notify();
-                },
-            )));
-        }
-
-        right_pane = right_pane
-            .child(
-                div()
-                    .id("main-scroll-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(div().px(px(22.0)).py(px(16.0)).child(content)),
-            )
-            .child(self.render_telemetry_bar(s, cx));
-
-        let mut root = h_flex()
-            .relative()
-            .size_full()
-            .font_family(cx.theme().font_family.clone())
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.render_sidebar(s, cx))
-            .child(right_pane);
-
-        if self.show_close_dialog {
-            root = root.child(self.render_close_dialog(s, cx));
-        }
-
-        root
     }
 }

@@ -430,10 +430,12 @@ mod win_impl {
 
     /// Installs bundled VB-CABLE silently with UAC elevation, or downloads official package first.
     pub fn launch_vbcable_installer() -> Result<String, String> {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let bundled = cwd.join("drivers").join("VBCABLE_Setup_x64.exe");
+        let bundled = crate::config::candidate_app_roots()
+            .into_iter()
+            .map(|root| root.join("drivers").join("VBCABLE_Setup_x64.exe"))
+            .find(|p| p.is_file());
 
-        if bundled.is_file() {
+        if let Some(bundled) = bundled {
             run_elevated(&bundled, "-i -h")?;
             return Ok("已调起内置 VB-CABLE 静默安装程序，请在 UAC 弹窗中确认并等待几秒后刷新状态。".into());
         }
@@ -484,19 +486,38 @@ mod win_impl {
         Ok(())
     }
 
+    fn shell_open_detached(target: String, ensure_dir: bool) {
+        std::thread::spawn(move || {
+            if ensure_dir {
+                let _ = std::fs::create_dir_all(&target);
+            }
+            unsafe {
+                let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let verb = to_wide("open");
+                let wide_target = to_wide(&target);
+                ShellExecuteW(
+                    None,
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(wide_target.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+                if com_hr.is_ok() {
+                    CoUninitialize();
+                }
+            }
+        });
+    }
+
     pub fn open_url(url: &str) -> Result<(), String> {
-        let verb = to_wide("open");
-        let target = to_wide(url);
-        unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        {
+            return Err("无效的外部链接地址".into());
         }
+        shell_open_detached(trimmed.to_string(), false);
         Ok(())
     }
 
@@ -652,19 +673,11 @@ mod win_impl {
     }
 
     pub fn open_folder(path: &str) {
-        let _ = std::fs::create_dir_all(path);
-        let verb = to_wide("open");
-        let target = to_wide(path);
-        unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
         }
+        shell_open_detached(trimmed.to_string(), true);
     }
 }
 

@@ -15,11 +15,15 @@ pub enum HotkeyAction {
 
 pub struct GlobalHotkeyListener {
     rx: Receiver<HotkeyAction>,
+    pub voice_available: bool,
+    pub stop_available: bool,
+    pub sound_available: [bool; 9],
 }
 
 impl GlobalHotkeyListener {
     pub fn start() -> Self {
         let (tx, rx) = mpsc::channel();
+        let (availability_tx, availability_rx) = mpsc::channel();
 
         #[cfg(windows)]
         std::thread::spawn(move || {
@@ -35,11 +39,12 @@ impl GlobalHotkeyListener {
 
             unsafe {
                 // 'M' = 0x4D, '0' = 0x30, '1'..'9' = 0x31..0x39
-                let _ = RegisterHotKey(None, ID_TOGGLE_VOICE, mods, 0x4D);
-                let _ = RegisterHotKey(None, ID_STOP_SFX, mods, 0x30);
-                for idx in 0..9i32 {
-                    let _ = RegisterHotKey(None, ID_SFX_BASE + idx, mods, (0x31 + idx) as u32);
-                }
+                let voice_available = RegisterHotKey(None, ID_TOGGLE_VOICE, mods, 0x4D).is_ok();
+                let stop_available = RegisterHotKey(None, ID_STOP_SFX, mods, 0x30).is_ok();
+                let sound_available = std::array::from_fn(|idx| {
+                    RegisterHotKey(None, ID_SFX_BASE + idx as i32, mods, 0x31 + idx as u32).is_ok()
+                });
+                let _ = availability_tx.send((voice_available, stop_available, sound_available));
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -71,9 +76,10 @@ impl GlobalHotkeyListener {
         });
 
         #[cfg(not(windows))]
-        let _ = tx;
+        drop((tx, availability_tx));
 
-        Self { rx }
+        let (voice_available, stop_available, sound_available) = availability_rx.recv().unwrap_or_default();
+        Self { rx, voice_available, stop_available, sound_available }
     }
 
     pub fn poll_actions(&self) -> Vec<HotkeyAction> {

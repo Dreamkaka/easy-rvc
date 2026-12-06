@@ -8,33 +8,46 @@
 - **一键切换麦克风**：变声就绪后，Windows 默认录音切换至 VB-CABLE。停止、引擎失败或崩溃重启时，按原先的系统默认和通信默认恢复。
 - **多级目录自动扫描**：设置页只需指定模型目录，自动递归发现所有子目录中的 `.pth`（自动过滤训练底模 `G_*/D_*`），并自动配对同目录 `.index`，且**按模型记住上次调好的音调（Pitch）**。
 - **分贝门限 + VAD 杂音过滤**：实时可视化音量条 + 门限红线 + 智能人声检测（VAD），自动拦截呼吸声、键盘声和无人声时的背景杂音并跳过推理。
-- **内置 Soundpad 音效板 + 全局热键**：点击本地音频（WAV/MP3/FLAC/OGG/M4A）直接混入虚拟麦，**完全不走变声器**，原音质输出且支持独立本地自听。支持全屏游戏/托盘后台全局热键：
+- **内置 Soundpad 音效板 + 全局热键**：本地音效（WAV/MP3/FLAC/OGG/M4A）默认仅在本机试听。切到「虚拟麦克风」后，点击音效可直接发送，不经过变声处理。全屏游戏和托盘后台也可以使用全局热键：
   - `Ctrl + Alt + M`：一键开启/关闭实时变声
   - `Ctrl + Alt + 1` ~ `9`：直接播放音效板前 9 个音效
   - `Ctrl + Alt + 0`：立即停止播放音效
 
-- **应用音源**：先在音乐软件中播放，再在音效板点击「选择应用」。选中应用的声音会按音效板音量直接送入虚拟麦，可与变声后的麦克风一起使用。选择本地音效会切换音效板音源。
+- **应用音源**：先在音乐软件中播放，再在音效板切到「虚拟麦克风」，点击「选择应用」。选中应用的声音会按音效板音量送入虚拟麦，可与变声后的麦克风一起使用。选择本地音效会切换音效板音源。
 - **首次关闭友好弹窗**：第一次点击关闭按钮时弹窗询问「最小化到后台（托盘）」还是「直接退出」，支持记住选择并在设置中随时修改。
 
-## 直接运行（本机已全部预装配置完毕）
+## 直接运行与打包单文件安装程序
 
-双击根目录的 [`start-easy-rvc.bat`](./start-easy-rvc.bat)（或直接运行 `target\release\easy-rvc.exe`）。
+- **客户端内置首次引导（零 `.bat`、无需安装 Rust/Python）**：
+  - 直接运行 `easy-rvc.exe`，首次启动会自动检测本机是否安装了 **VB-CABLE 虚拟声卡** 以及 **AI 推理运行环境**。
+  - 若尚未就绪，客户端会在 Spectrum 2 界面内直接弹出初始化向导，自动识别显卡并后台静默配置（写入 `%LOCALAPPDATA%\EasyRVC\runtime`，完美适配只读 `Program Files` 安装目录，全程无命令行黑框）：
+    - **NVIDIA 显卡**：现代 RTX / GTX 16 自动安装 **CUDA 12.8**；老款 GTX 10 / 9 自动安装 **CUDA 12.6 (PyTorch 2.7.1)**。
+    - **AMD RX 9000 / 7000 / Ryzen AI Max**：自动按显卡型号匹配原生 Windows **ROCm 7** 架构轮子（`gfx1201` / `gfx1200` / `gfx1100` / `gfx1101` / `gfx1102` / `gfx1151`）。
+    - **非 9000/7000 的老 AMD 独显（RX 6000 / RX 5000 等）**：向导内可直接选择 **ZLUDA GPU 加速模式**（引擎已内置 `rvc/lib/zluda.py` 兼容层与卷积补丁，配合 AMD HIP SDK + ZLUDA 即可 GPU 实时变声）或 **CPU 通用模式**（免折腾兜底）。
+    - **Intel 核显 / 无独显**：自动使用 **CPU 通用模式**，保证开箱即用。
+- **一键打包标准单文件安装程序 `Easy-RVC-Setup-0.1.0.exe`**：
+  ```powershell
+  # 若本机未装 Inno Setup 6，先执行一次：winget install JRSoftware.InnoSetup
+  .\scripts\build_installer.ps1
+  ```
+  编译完成后会在 `dist/` 生成单个标准安装程序（约 30–40 MB），装入 `Program Files\Easy-RVC` 并自动创建桌面图标。
+- **开发调试 / 便携目录运行**：也可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat) 或 [`setup-env.bat`](./setup-env.bat)。
 
 ## 环境重建参考
 
-### 1. 准备 Python 实时推理环境（建议使用 `uv`）
+### 1. 一键自动配置（推荐）
+
+直接双击根目录的 [`setup-env.bat`](./setup-env.bat)，或按需手动指定后端：
 
 ```powershell
-cd engine
-uv venv --python 3.12
-# AMD RX 9070 (gfx1201) 原生 Windows ROCm：
-uv pip install --python .venv\Scripts\python.exe --index-url https://repo.amd.com/rocm/whl-multi-arch/ --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match "rocm[libraries,device-gfx1201]==7.14.1" "torch[device-gfx1201]==2.11.0+rocm7.14.1" "torchaudio==2.11.0+rocm7.14.1"
-# 其余精简实时音频依赖：
-uv pip install --python .venv\Scripts\python.exe --no-deps torchfcpe torchcrepe resampy
-uv pip install --python .venv\Scripts\python.exe numpy scipy sounddevice soundfile soxr librosa webrtcvad-wheels transformers faiss-cpu einops requests onnxruntime local-attention
+# 自动检测显卡并配置
+.\setup-env.bat
+# 手动指定后端（auto / cuda / cuda-legacy / rocm / zluda / cpu）
+.\setup-env.bat -Backend cuda -Force
+.\setup-env.bat -Backend rocm -Gfx gfx1201 -Force
 ```
 
-- **NVIDIA 显卡**：将上面的 PyTorch 换成 CUDA 轮子（如 `--extra-index-url https://download.pytorch.org/whl/cu128`）即可。
+如需手动执行 `uv` 命令，可参考 [`scripts/setup_env.ps1`](./scripts/setup_env.ps1)。
 
 ### 2. 重新编译 GPUI Release 正式版
 
@@ -48,7 +61,7 @@ cargo build --release
 ### 3. 首次使用步骤
 
 1. 若系统尚未安装虚拟声卡，点击「设置」→ **一键安装 VB-CABLE**（也可提前将 `VBCABLE_Setup_x64.exe` 放进 `drivers/` 目录实现离线静默安装）。
-2. 在「设置」中选择你的模型目录（支持多级子文件夹）与音效目录。
+2. 在首页选择存放 `.pth` 模型的文件夹，或在「设置」里查看推荐下载地址。模型文件夹支持多级子文件夹。
 3. 回到「首页变声」，选择音色模型，点击 **立即开启** 即可全局生效。
 
 ### 实时推理与显存

@@ -10,12 +10,16 @@ import time
 import requests
 
 
-def download_http(url, destination, progress=None, sha256=None, retries=3):
+def download_http(
+    url, destination, progress=None, sha256=None, retries=2, cancel_event=None
+):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = Path(str(destination) + ".part")
     metadata_file = Path(str(partial) + ".json")
     for attempt in range(retries + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("下载已取消")
         offset = 0
         metadata = {}
         try:
@@ -37,7 +41,7 @@ def download_http(url, destination, progress=None, sha256=None, retries=3):
             )
         try:
             with requests.get(
-                url, stream=True, headers=headers, timeout=(30, 60)
+                url, stream=True, headers=headers, timeout=(15, 30)
             ) as response:
                 if response.status_code == 416:
                     metadata_file.unlink(missing_ok=True)
@@ -80,6 +84,8 @@ def download_http(url, destination, progress=None, sha256=None, retries=3):
                         encoding="utf-8",
                     )
                     for block in response.iter_content(1024 * 256):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("下载已取消")
                         if block:
                             file.write(block)
                             received += len(block)

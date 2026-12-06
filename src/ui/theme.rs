@@ -1,5 +1,6 @@
+use crate::ui::spectrum::Spectrum;
 use gpui_kit::component::{Theme, ThemeMode as KitThemeMode};
-use gpui_kit::{App, Window, rgb};
+use gpui_kit::{App, Window, px};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +53,7 @@ fn detect_windows_dark_mode() -> bool {
     false
 }
 
-/// Apply app-wide typography and Indigo accent colors on top of `gpui-kit`'s default theme.
+/// Apply the app's typography and Radix color tokens to GPUI Kit.
 pub fn init_app_theme(cx: &mut App) {
     let config = crate::config::AppConfig::load();
     apply_theme(config.theme_mode, None, cx);
@@ -66,32 +67,68 @@ pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
         KitThemeMode::Light
     };
     Theme::change(kit_mode, window, cx);
+
+    let sp = Spectrum::of(is_dark);
     Theme::update(cx, |theme| {
         theme.font_family = "Microsoft YaHei UI".into();
-        let primary = rgb(0x3E63DD).into();
-        let primary_fg = rgb(0xFCFCFD).into();
-        let (primary_hover, primary_active, ring) = if is_dark {
-            (
-                rgb(0x4E73EB).into(),
-                rgb(0x3451B2).into(),
-                rgb(0x5B7CFA).into(),
-            )
-        } else {
-            (
-                rgb(0x3451B2).into(),
-                rgb(0x2B4499).into(),
-                rgb(0x3E63DD).into(),
-            )
-        };
-        theme.primary = primary;
-        theme.primary_hover = primary_hover;
-        theme.primary_active = primary_active;
-        theme.primary_foreground = primary_fg;
-        theme.button_primary = primary;
-        theme.button_primary_hover = primary_hover;
-        theme.button_primary_active = primary_active;
-        theme.button_primary_foreground = primary_fg;
-        theme.slider_bar = primary;
-        theme.ring = ring;
+        theme.radius = px(8.0);
+        theme.radius_lg = px(12.0);
+
+        // Surfaces & neutral hierarchy
+        theme.background = sp.layer_1;
+        theme.foreground = sp.text_primary;
+        theme.muted = sp.control_bg;
+        theme.muted_foreground = sp.text_muted;
+        theme.secondary = sp.control_bg;
+        theme.secondary_hover = sp.control_hover;
+        theme.secondary_active = sp.control_active;
+        theme.secondary_foreground = sp.text_primary;
+        theme.popover = sp.layer_2;
+        theme.popover_foreground = sp.text_primary;
+        theme.sidebar = sp.layer_0;
+        theme.sidebar_foreground = sp.text_primary;
+        theme.sidebar_border = sp.border_subtle;
+        theme.border = sp.border_subtle;
+        theme.input = sp.border_strong;
+
+        // List & interactive states
+        theme.colors.list = sp.layer_2;
+        theme.list_hover = sp.control_bg;
+        theme.list_active = sp.accent_soft;
+        theme.list_active_border = sp.accent;
+        theme.accent = sp.control_bg;
+        theme.accent_foreground = sp.text_primary;
+
+        // Accent and semantic colors
+        theme.primary = sp.accent;
+        theme.primary_hover = sp.accent_hover;
+        theme.primary_active = sp.accent_active;
+        theme.primary_foreground = sp.on_accent;
+        theme.button_primary = sp.accent;
+        theme.button_primary_hover = sp.accent_hover;
+        theme.button_primary_active = sp.accent_active;
+        theme.button_primary_foreground = sp.on_accent;
+
+        theme.danger = sp.negative_button;
+        theme.danger_hover = sp.negative_hover;
+        theme.danger_active = sp.negative_hover;
+        theme.danger_foreground = sp.on_accent;
+        theme.button_danger = sp.negative_button;
+        theme.button_danger_hover = sp.negative_hover;
+        theme.button_danger_active = sp.negative_hover;
+        theme.button_danger_foreground = sp.on_accent;
+
+        theme.success = sp.positive;
+        theme.warning = sp.notice;
+
+        // Controls & scrollbar polish
+        theme.slider_bar = sp.slider_fill;
+        theme.slider_thumb = sp.layer_2;
+        theme.ring = sp.accent;
+        theme.caret = sp.accent;
+        theme.selection = sp.accent_soft;
+        theme.scrollbar = gpui_kit::transparent_black();
+        theme.scrollbar_thumb = sp.scrollbar_thumb;
+        theme.scrollbar_thumb_hover = sp.scrollbar_thumb_hover;
     });
 }

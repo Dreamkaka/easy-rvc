@@ -1,4 +1,5 @@
 use crate::i18n::LanguageSetting;
+use crate::scanner::SoundClip;
 use crate::ui::theme::ThemeMode;
 use crate::win_audio::{self, MicRouteBackup};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "\"second\"");
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn soundpad_hotkeys_stay_pinned_when_earlier_clip_is_added() {
+        let mut cfg = AppConfig::default();
+        let clip = |name: &str| SoundClip {
+            display_name: name.into(),
+            group: String::new(),
+            path: PathBuf::from(format!("C:\\sounds\\{name}.wav")),
+        };
+
+        let initial = vec![clip("beta"), clip("gamma")];
+        assert!(cfg.sync_soundpad_hotkeys(&initial));
+        assert_eq!(cfg.soundpad_hotkey_slot("C:\\sounds\\beta.wav"), Some(0));
+        assert_eq!(cfg.soundpad_hotkey_slot("C:\\sounds\\gamma.wav"), Some(1));
+
+        // Adding a clip that sorts alphabetically first must NOT shift existing hotkey slots.
+        let rescanned = vec![clip("alpha"), clip("beta"), clip("gamma")];
+        assert!(cfg.sync_soundpad_hotkeys(&rescanned));
+        assert_eq!(cfg.soundpad_hotkey_slot("C:\\sounds\\beta.wav"), Some(0));
+        assert_eq!(cfg.soundpad_hotkey_slot("C:\\sounds\\gamma.wav"), Some(1));
+        assert_eq!(cfg.soundpad_hotkey_slot("C:\\sounds\\alpha.wav"), Some(2));
+    }
+
+    #[test]
+    fn heals_stale_models_and_sounds_dirs_after_relocation() {
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("easy-rvc-reloc-test-{}-{suffix}", std::process::id()));
+        let models = base.join("models");
+        let sounds = base.join("sounds");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&sounds).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.models_dir = base.join("nonexistent-old-models").to_string_lossy().to_string();
+        cfg.soundpad_dir = base.join("nonexistent-old-sounds").to_string_lossy().to_string();
+        assert!(cfg.heal_relocated_dirs(&base));
+        assert_eq!(PathBuf::from(&cfg.models_dir), models);
+        assert_eq!(PathBuf::from(&cfg.soundpad_dir), sounds);
+
+        // Existing valid directories must stay untouched
+        assert!(!cfg.heal_relocated_dirs(&base));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 
@@ -134,6 +179,8 @@ pub struct AppConfig {
     pub monitor_enabled: bool,
     pub sfx_volume: f32,
     pub sfx_monitor: bool,
+    #[serde(default)]
+    pub soundpad_hotkeys: [Option<String>; 9],
     pub preferred_input_device: Option<String>,
     pub close_action: CloseAction,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,12 +191,127 @@ pub struct AppConfig {
     pub language: LanguageSetting,
 }
 
+/// Candidate root directories ordered from the executable's location upward (up to 4 levels),
+/// followed by the current working directory. This keeps portable builds working even when
+/// launched from `target/release/easy-rvc.exe` or a desktop shortcut with a different CWD.
+pub fn candidate_app_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                let pb = dir.to_path_buf();
+                if !roots.contains(&pb) {
+                    roots.push(pb);
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if !roots.contains(&cwd) {
+            roots.push(cwd);
+        }
+    }
+    roots
+}
+
+/// Resolves the Easy-RVC application root directory by locating `engine/server.py`,
+/// `models/`, `sounds/`, or `drivers/` starting from the executable directory upward.
+pub fn app_root_dir() -> PathBuf {
+    let roots = candidate_app_roots();
+    for root in &roots {
+        if root.join("engine").join("server.py").is_file() {
+            return root.clone();
+        }
+    }
+    for root in &roots {
+        if root.join("models").is_dir()
+            || root.join("sounds").is_dir()
+            || root.join("drivers").is_dir()
+        {
+            return root.clone();
+        }
+    }
+    roots.into_iter().next().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Writable per-user data directory (`%LOCALAPPDATA%\EasyRVC`) so installations inside
+/// read-only `Program Files\Easy-RVC` can safely store Python runtimes, caches, models, and sounds.
+pub fn user_data_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("EasyRVC");
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("EasyRVC");
+        }
+    }
+    app_root_dir()
+}
+
+pub fn managed_runtime_dir() -> PathBuf {
+    user_data_dir().join("runtime")
+}
+
+pub fn managed_venv_python() -> PathBuf {
+    managed_runtime_dir()
+        .join(".venv")
+        .join("Scripts")
+        .join("python.exe")
+}
+
+pub fn assets_cache_dir() -> PathBuf {
+    user_data_dir().join("assets")
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".easyrvc-write-probe-{}", std::process::id()));
+    let ok = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+        .is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+fn default_models_and_sounds_base() -> PathBuf {
+    let app_root = app_root_dir();
+    if app_root.join("models").is_dir() && dir_is_writable(&app_root.join("models")) {
+        return app_root;
+    }
+    if dir_is_writable(&app_root) {
+        return app_root;
+    }
+    user_data_dir()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
-        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let base = default_models_and_sounds_base();
+        let app_root = app_root_dir();
+        let sounds_dir = if base == app_root {
+            app_root.join("sounds")
+        } else {
+            let user_sounds = base.join("sounds");
+            if !user_sounds.exists() && app_root.join("sounds").is_dir() {
+                app_root.join("sounds")
+            } else {
+                user_sounds
+            }
+        };
         Self {
             models_dir: base.join("models").to_string_lossy().to_string(),
-            soundpad_dir: base.join("sounds").to_string_lossy().to_string(),
+            soundpad_dir: sounds_dir.to_string_lossy().to_string(),
             selected_model_path: None,
             model_pitches: HashMap::new(),
             latency_mode: LatencyMode::Balanced,
@@ -160,6 +322,7 @@ impl Default for AppConfig {
             monitor_enabled: false,
             sfx_volume: 0.85,
             sfx_monitor: true,
+            soundpad_hotkeys: std::array::from_fn(|_| None),
             preferred_input_device: None,
             close_action: CloseAction::Ask,
             saved_original_mic_id: None,
@@ -177,13 +340,43 @@ impl AppConfig {
             let _ = fs::create_dir_all(&dir);
             return dir.join("config.json");
         }
-        PathBuf::from("easy-rvc-config.json")
+        app_root_dir().join("easy-rvc-config.json")
+    }
+
+    fn heal_relocated_dirs(&mut self, base: &Path) -> bool {
+        let mut changed = false;
+        let fallback_models = base.join("models");
+        let user_models = user_data_dir().join("models");
+        if self.models_dir.trim().is_empty() || !Path::new(&self.models_dir).is_dir() {
+            if fallback_models.is_dir() {
+                self.models_dir = fallback_models.to_string_lossy().to_string();
+                changed = true;
+            } else if user_models.is_dir() {
+                self.models_dir = user_models.to_string_lossy().to_string();
+                changed = true;
+            }
+        }
+        let fallback_sounds = base.join("sounds");
+        let user_sounds = user_data_dir().join("sounds");
+        if self.soundpad_dir.trim().is_empty() || !Path::new(&self.soundpad_dir).is_dir() {
+            if fallback_sounds.is_dir() {
+                self.soundpad_dir = fallback_sounds.to_string_lossy().to_string();
+                changed = true;
+            } else if user_sounds.is_dir() {
+                self.soundpad_dir = user_sounds.to_string_lossy().to_string();
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn load() -> Self {
         let path = Self::config_file_path();
         if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
+                if cfg.heal_relocated_dirs(&app_root_dir()) {
+                    cfg.save();
+                }
                 return cfg;
             }
         }
@@ -248,6 +441,57 @@ impl AppConfig {
             let pitch = self.pitch_for_model(Some(p));
             ModelSidecarConfig { pitch }.save_for(Path::new(p));
         }
+    }
+
+    /// Keeps existing Ctrl+Alt+1..9 hotkey bindings pinned to their audio files across rescans.
+    /// Removes bindings whose files no longer exist in `clips`, and only fills empty slots.
+    pub fn sync_soundpad_hotkeys(&mut self, clips: &[SoundClip]) -> bool {
+        let clip_paths: Vec<String> = clips
+            .iter()
+            .map(|c| c.path.to_string_lossy().to_string())
+            .collect();
+        let original = self.soundpad_hotkeys.clone();
+
+        // Keep valid existing bindings (deduplicating case-insensitively on Windows).
+        let mut seen: Vec<String> = Vec::new();
+        for slot in &mut self.soundpad_hotkeys {
+            let keep = slot.as_deref().and_then(|bound| {
+                clip_paths
+                    .iter()
+                    .find(|p| p.eq_ignore_ascii_case(bound))
+                    .cloned()
+            });
+            match keep {
+                Some(canonical) if !seen.iter().any(|s| s.eq_ignore_ascii_case(&canonical)) => {
+                    seen.push(canonical.clone());
+                    *slot = Some(canonical);
+                }
+                _ => {
+                    *slot = None;
+                }
+            }
+        }
+
+        // Fill only empty slots with unbound clips in scan order.
+        for path in &clip_paths {
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(path)) {
+                continue;
+            }
+            if let Some(empty_slot) = self.soundpad_hotkeys.iter_mut().find(|s| s.is_none()) {
+                *empty_slot = Some(path.clone());
+                seen.push(path.clone());
+            } else {
+                break;
+            }
+        }
+
+        self.soundpad_hotkeys != original
+    }
+
+    pub fn soundpad_hotkey_slot(&self, clip_path: &str) -> Option<usize> {
+        self.soundpad_hotkeys
+            .iter()
+            .position(|slot| slot.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(clip_path)))
     }
 
     pub fn reset_engine_defaults(&mut self) {

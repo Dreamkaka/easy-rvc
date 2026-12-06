@@ -104,6 +104,8 @@ class Realtime:
             # device,
             sid,
             device=kwargs.get("device"),
+            progress_cb=kwargs.get("progress_cb"),
+            cancel_event=kwargs.get("cancel_event"),
         )
         self.device = self.pipeline.device
         self.dtype = self.pipeline.dtype
@@ -548,7 +550,7 @@ class VoiceChanger:
     def prepare_index(self, rate):
         self.vc_model.pipeline.prepare_index(rate)
 
-    def warmup(self, **kwargs):
+    def warmup(self, progress_cb=None, cancel_event=None, **kwargs):
         """Warm the full inference path before accepting microphone blocks."""
         model = self.vc_model
         vad, threshold = model.vad, model.input_sensitivity
@@ -558,7 +560,11 @@ class VoiceChanger:
         )
         tone = 0.08 * np.sin(phase)
         try:
-            for _ in range(2):
+            for step in range(2):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("已取消模型预热")
+                if progress_cb is not None:
+                    progress_cb(f"正在预热 GPU 推理图 ({step + 1}/2)...")
                 output, _ = self.process_audio(tone, **kwargs)
                 if not np.isfinite(output).all():
                     raise RuntimeError("Model warmup produced non-finite audio")

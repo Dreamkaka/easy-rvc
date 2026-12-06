@@ -2,18 +2,26 @@
 pub struct AudioApp {
     pub pid: u32,
     pub name: String,
+    pub detail: Option<String>,
+    pub playing: bool,
 }
 
 #[cfg(windows)]
 mod windows_capture {
     use super::AudioApp;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::io::{self, Write};
     use std::mem::{size_of, ManuallyDrop};
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::Duration;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
+    use windows_core::BOOL;
     use windows::Win32::Media::Audio::{
         eRender, ActivateAudioInterfaceAsync, AudioSessionStateExpired,
         IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
@@ -65,6 +73,54 @@ mod windows_capture {
         }
     }
 
+    fn visible_window_titles() -> HashMap<u32, String> {
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let mut pid = 0_u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return BOOL(1);
+            }
+            let titles = &mut *(lparam.0 as *mut HashMap<u32, String>);
+            if titles.contains_key(&pid) {
+                return BOOL(1);
+            }
+            let mut buf = vec![0_u16; (len as usize) + 1];
+            let read = GetWindowTextW(hwnd, &mut buf);
+            if read > 0 {
+                let title = String::from_utf16_lossy(&buf[..read as usize]).trim().to_owned();
+                if !title.is_empty() {
+                    titles.insert(pid, title);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut titles = HashMap::new();
+        let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&mut titles as *mut HashMap<u32, String>) as isize)) };
+        titles
+    }
+
+    fn clean_window_detail(app_name: &str, raw_title: &str) -> Option<String> {
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(app_name) {
+            return None;
+        }
+        let suffix = format!(" - {app_name}");
+        let cleaned = trimmed.strip_suffix(&suffix).unwrap_or(trimmed).trim();
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case(app_name) {
+            None
+        } else {
+            Some(cleaned.to_owned())
+        }
+    }
+
     fn process_name(pid: u32) -> windows_core::Result<String> {
         let handle = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
         let mut path = vec![0_u16; 32768];
@@ -78,13 +134,41 @@ mod windows_capture {
             "cloudmusic" => "网易云音乐".into(),
             "qqmusic" => "QQ 音乐".into(),
             "kugou" | "kugoumusic" => "酷狗音乐".into(),
+            "kwmusic" => "酷我音乐".into(),
+            "lx-music-desktop" => "洛雪音乐".into(),
+            "yesplaymusic" => "YesPlayMusic".into(),
+            "hyplayer" => "HyPlayer".into(),
+            "applemusic" => "Apple Music".into(),
+            "spotify" => "Spotify".into(),
+            "foobar2000" => "foobar2000".into(),
+            "musicbee" => "MusicBee".into(),
+            "potplayermini64" | "potplayermini" => "PotPlayer".into(),
+            "vlc" => "VLC".into(),
+            "bilibili" => "哔哩哔哩".into(),
+            "douyin" => "抖音".into(),
+            "centbrowser" => "Cent Browser".into(),
+            "chrome" => "Google Chrome".into(),
+            "msedge" => "Microsoft Edge".into(),
+            "firefox" => "Firefox".into(),
+            "brave" => "Brave".into(),
+            "vivaldi" => "Vivaldi".into(),
+            "opera" => "Opera".into(),
+            "arc" => "Arc".into(),
+            "steam" | "steamwebhelper" => "Steam".into(),
+            "wallpaper64" | "wallpaper32" => "Wallpaper Engine".into(),
+            "wechat" | "weixin" => "微信".into(),
+            "qq" => "QQ".into(),
+            "discord" => "Discord".into(),
+            "telegram" => "Telegram".into(),
+            "obs64" => "OBS Studio".into(),
             _ => name.to_owned(),
         })
     }
 
     pub fn audio_apps(engine_pid: Option<u32>) -> windows_core::Result<Vec<AudioApp>> {
         let _com = ComApartment::enter();
-        let mut apps = BTreeMap::new();
+        let window_titles = visible_window_titles();
+        let mut apps = BTreeMap::<u32, AudioApp>::new();
         unsafe {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
@@ -99,17 +183,25 @@ mod windows_capture {
                     }
                     let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
                     let Ok(pid) = control.GetProcessId() else { continue };
-                    if pid == 0 || pid == std::process::id() || Some(pid) == engine_pid || apps.contains_key(&pid) {
+                    if pid == 0 || pid == std::process::id() || Some(pid) == engine_pid {
                         continue;
                     }
-                    if let Ok(name) = process_name(pid) {
-                        apps.insert(pid, name);
+                    let playing = session.cast::<IAudioMeterInformation>().ok()
+                        .and_then(|meter| meter.GetPeakValue().ok())
+                        .is_some_and(|peak| peak > 0.0001);
+                    if let Some(app) = apps.get_mut(&pid) {
+                        app.playing |= playing;
+                    } else if let Ok(name) = process_name(pid) {
+                        let detail = window_titles
+                            .get(&pid)
+                            .and_then(|title| clean_window_detail(&name, title));
+                        apps.insert(pid, AudioApp { pid, name, detail, playing });
                     }
                 }
             }
         }
-        let mut apps: Vec<_> = apps.into_iter().map(|(pid, name)| AudioApp { pid, name }).collect();
-        apps.sort_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
+        let mut apps: Vec<_> = apps.into_values().collect();
+        apps.sort_by(|a, b| b.playing.cmp(&a.playing).then(a.name.cmp(&b.name)).then(a.pid.cmp(&b.pid)));
         Ok(apps)
     }
 
