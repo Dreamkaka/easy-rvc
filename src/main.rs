@@ -21,7 +21,6 @@ icon_assets!(
     AppIcons,
     [
         AppWindow,
-        AudioLines,
         AudioWaveform,
         Check,
         Clock,
@@ -41,13 +40,11 @@ icon_assets!(
         RotateCcw,
         Search,
         Settings,
-        SlidersHorizontal,
         Sparkles,
         Square,
         Sun,
         Volume2,
         VolumeX,
-        X,
         Zap
     ]
 );
