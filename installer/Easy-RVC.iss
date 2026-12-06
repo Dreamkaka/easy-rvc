@@ -3,7 +3,9 @@
 ; Writable user data (Python runtime, caches, models) lives in %LOCALAPPDATA%\EasyRVC.
 
 #define MyAppName "Easy-RVC"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "Easy-RVC"
 #define MyAppExeName "easy-rvc.exe"
 

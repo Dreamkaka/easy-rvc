@@ -1,0 +1,114 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Installer version (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Easy-RVC Setup (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_name }}" -match '^v(.+)$') {
+            $ver = $Matches[1]
+          } elseif ("${{ inputs.version }}") {
+            $ver = "${{ inputs.version }}".TrimStart('v')
+          } else {
+            $ver = "0.1.0"
+          }
+          echo "value=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: $ver"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Add Windows SDK fxc.exe to PATH
+        shell: pwsh
+        run: |
+          $fxc = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Select-Object -Last 1).DirectoryName
+          if (-not $fxc) {
+            throw "Windows SDK x64 fxc.exe not found on runner."
+          }
+          Write-Host "Found fxc.exe at: $fxc"
+          echo $fxc >> $env:GITHUB_PATH
+
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build release easy-rvc.exe
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Ensure Inno Setup 6 is available and compile installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            $iscc = (Get-ChildItem "C:\Program Files (x86)\Inno Setup*", "C:\Program Files\Inno Setup*", "$env:LOCALAPPDATA\Programs\Inno Setup*" -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1).FullName
+          }
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = (Get-ChildItem "C:\Program Files (x86)\Inno Setup*", "C:\Program Files\Inno Setup*" -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1).FullName
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after installation."
+          }
+
+          $ver = "${{ steps.version.outputs.value }}"
+          Write-Host "Compiling installer with ISCC: $iscc (version $ver)"
+          & $iscc "/DMyAppVersion=$ver" "installer\Easy-RVC.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $installer = Get-ChildItem "dist" -Filter "Easy-RVC-Setup-*.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "Expected installer not found in dist/"
+          }
+          $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($installer.Name)" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Write-Host "Built: $($installer.Name) ($([Math]::Round($installer.Length / 1MB, 2)) MB) SHA256=$hash"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Easy-RVC-Setup-Windows-x64
+          path: |
+            dist/Easy-RVC-Setup-*.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Easy-RVC-Setup-*.exe
+            dist/SHA256SUMS.txt
