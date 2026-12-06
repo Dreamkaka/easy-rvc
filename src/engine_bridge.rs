@@ -1,4 +1,5 @@
 use crate::app_audio::AudioApp;
+use crate::runtime_setup::{active_runtime, verify_runtime, VerifiedRuntime};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -125,6 +126,7 @@ struct ChildHandle {
 pub struct EngineBridge {
     telemetry: Arc<Mutex<EngineTelemetry>>,
     handle: Arc<Mutex<Option<ChildHandle>>>,
+    runtime: Mutex<Option<VerifiedRuntime>>,
 }
 
 impl EngineBridge {
@@ -132,6 +134,7 @@ impl EngineBridge {
         Self {
             telemetry: Arc::new(Mutex::new(EngineTelemetry::default())),
             handle: Arc::new(Mutex::new(None)),
+            runtime: Mutex::new(None),
         }
     }
 
@@ -171,76 +174,68 @@ impl EngineBridge {
         Ok(())
     }
 
-    pub fn resolve_python() -> Result<PathBuf, String> {
-        let mut broken_venv_home: Option<String> = None;
+    pub fn probe_runtime() -> Result<Option<VerifiedRuntime>, String> {
+        let server = Self::resolve_server_script();
+        let state = Arc::new(Mutex::new(Default::default()));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        if let Some(mut runtime) = active_runtime() {
+            runtime.summary =
+                verify_runtime(&runtime.python, &server, runtime.backend, &state, &cancel)?;
+            return Ok(Some(runtime));
+        }
 
-        // 1. Check bundled portable Python inside app roots first (offline builds)
-        for root in Self::candidate_roots() {
-            for rel in [
-                ["env", "python.exe"].as_slice(),
-                ["engine", "env", "python.exe"].as_slice(),
-            ] {
-                let mut p = root.clone();
-                for seg in rel {
-                    p.push(seg);
+        // Existing bundled, legacy managed, and development environments can be
+        // reused after the same test as a new install.
+        let roots = Self::candidate_roots();
+        let mut candidates: Vec<_> = roots
+            .iter()
+            .flat_map(|root| {
+                [
+                    root.join("env/python.exe"),
+                    root.join("engine/env/python.exe"),
+                ]
+            })
+            .collect();
+        candidates.push(crate::config::managed_venv_python());
+        candidates.extend(roots.iter().flat_map(|root| {
+            [
+                root.join("engine/.venv/Scripts/python.exe"),
+                root.join(".venv/Scripts/python.exe"),
+            ]
+        }));
+        candidates.dedup();
+        let mut error = None;
+        for python in candidates.into_iter().filter(|path| path.is_file()) {
+            if let Err(home) = Self::check_venv_home_valid(&python) {
+                error = Some(format!("Python runtime base folder is missing: {home}"));
+                continue;
+            }
+            match verify_runtime(&python, &server, None, &state, &cancel) {
+                Ok(summary) => {
+                    return Ok(Some(VerifiedRuntime {
+                        root: crate::config::managed_runtime_dir(),
+                        python,
+                        backend: None,
+                        summary,
+                    }))
                 }
-                if p.is_file() {
-                    return Ok(p);
-                }
+                Err(err) => error = Some(err),
             }
         }
-
-        // 2. Check GUI-managed runtime in %LOCALAPPDATA%\EasyRVC\runtime\.venv
-        let managed = crate::config::managed_venv_python();
-        if managed.is_file() {
-            match Self::check_venv_home_valid(&managed) {
-                Ok(()) => return Ok(managed),
-                Err(home) => broken_venv_home = Some(home),
-            }
-        }
-
-        // 3. Check local project/dev virtualenvs
-        for root in Self::candidate_roots() {
-            for rel in [
-                ["engine", ".venv", "Scripts", "python.exe"].as_slice(),
-                [".venv", "Scripts", "python.exe"].as_slice(),
-            ] {
-                let mut p = root.clone();
-                for seg in rel {
-                    p.push(seg);
-                }
-                if p.is_file() {
-                    match Self::check_venv_home_valid(&p) {
-                        Ok(()) => return Ok(p),
-                        Err(home) => {
-                            if broken_venv_home.is_none() {
-                                broken_venv_home = Some(home);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(bad_home) = broken_venv_home {
-            return Err(format!(
-                "检测到本地 Python 虚拟环境指向了不存在的路径（{bad_home}）。请在「设置 → 推理运行环境」点击「一键自动配置」重建本机环境。"
-            ));
-        }
-        Err("尚未配置 AI 变声推理环境。请在「设置 → 推理运行环境」点击「一键自动配置」按本机显卡自动安装。".into())
+        error.map_or(Ok(None), Err)
     }
 
-    pub fn has_ready_python() -> bool {
-        Self::resolve_python().is_ok()
+    pub fn set_runtime(&self, runtime: VerifiedRuntime) {
+        if let Ok(mut active) = self.runtime.lock() {
+            *active = Some(runtime);
+        }
     }
 
-    pub fn resolved_python_display() -> Option<String> {
-        Self::resolve_python()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
+    pub fn verified_runtime(&self) -> Option<VerifiedRuntime> {
+        self.runtime.lock().ok()?.clone()
     }
 
-    fn resolve_server_script() -> PathBuf {
+    pub fn resolve_server_script() -> PathBuf {
         for root in Self::candidate_roots() {
             let p = root.join("engine").join("server.py");
             if p.is_file() {
@@ -258,7 +253,10 @@ impl EngineBridge {
             }
         }
 
-        let py = Self::resolve_python()?;
+        let runtime = self.verified_runtime().ok_or(
+            "推理环境尚未通过检查，请在设置中完成初始化 / Complete runtime setup in Settings first",
+        )?;
+        let py = runtime.python;
         let script = Self::resolve_server_script();
         if !script.is_file() {
             return Err(format!("找不到实时音频引擎脚本: {}", script.display()));

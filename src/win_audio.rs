@@ -428,42 +428,55 @@ mod win_impl {
         }
     }
 
-    /// Installs bundled VB-CABLE silently with UAC elevation, or downloads official package first.
-    pub fn launch_vbcable_installer() -> Result<String, String> {
-        let bundled = crate::config::candidate_app_roots()
-            .into_iter()
-            .map(|root| root.join("drivers").join("VBCABLE_Setup_x64.exe"))
-            .find(|p| p.is_file());
+    /// Downloads the complete vendor package and waits for its interactive installer.
+    pub fn launch_vbcable_installer() -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
 
-        if let Some(bundled) = bundled {
-            run_elevated(&bundled, "-i -h")?;
-            return Ok("已调起内置 VB-CABLE 静默安装程序，请在 UAC 弹窗中确认并等待几秒后刷新状态。".into());
-        }
-
-        // Download official VB-CABLE pack into %TEMP%\EasyRVC-VBCABLE and launch silent install
-        let temp_dir = std::env::temp_dir().join("EasyRVC-VBCABLE");
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let setup_exe = temp_dir.join("VBCABLE_Setup_x64.exe");
-
-        if !setup_exe.is_file() {
-            let ps_script = format!(
-                "$zip = '{}'; $out = '{}'; Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip' -OutFile $zip; Expand-Archive -Path $zip -DestinationPath $out -Force",
-                temp_dir.join("vbcable.zip").display(),
-                temp_dir.display()
-            );
-            let status = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
-                .status()
-                .map_err(|e| format!("无法下载 VB-CABLE 官方安装包: {e}"))?;
-            if !status.success() || !setup_exe.is_file() {
-                // Fallback: open official download page in browser
-                let _ = open_url("https://vb-audio.com/Cable/");
-                return Err("自动下载失败，已为你打开 VB-CABLE 官网，请手动下载安装后点击刷新。".into());
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| err.to_string())?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "EasyRVC-VBCABLE-{}-{timestamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).map_err(|err| err.to_string())?;
+        let script = r#"
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.Encoding]::UTF8
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $zip = Join-Path $env:EASY_RVC_DRIVER_DIR 'vbcable.zip'
+            Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip' -OutFile $zip -UseBasicParsing -TimeoutSec 120
+            Expand-Archive -LiteralPath $zip -DestinationPath $env:EASY_RVC_DRIVER_DIR
+            $setup = Get-ChildItem -LiteralPath $env:EASY_RVC_DRIVER_DIR -Recurse -File -Filter 'VBCABLE_Setup_x64.exe' | Select-Object -First 1
+            if (!$setup) { throw 'The VB-CABLE package does not contain the installer' }
+            foreach ($name in @('vbMmeCable64_win10.inf', 'vbaudio_cable64_win10.cat', 'vbaudio_cable64_win10.sys')) {
+                if (!(Test-Path -LiteralPath (Join-Path $setup.DirectoryName $name) -PathType Leaf)) {
+                    throw "The VB-CABLE package is missing $name"
+                }
             }
+            $signature = Get-AuthenticodeSignature -LiteralPath $setup.FullName
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'BUREL VINCENT') {
+                throw 'The VB-CABLE installer signature could not be verified'
+            }
+            $installer = Start-Process -FilePath $setup.FullName -WorkingDirectory $setup.DirectoryName -Verb RunAs -Wait -PassThru
+            if ($installer.ExitCode -notin @(0, 1641, 3010)) {
+                throw "VB-CABLE setup exited with code $($installer.ExitCode)"
+            }
+        "#;
+        let result = std::process::Command::new("powershell.exe")
+            .creation_flags(0x0800_0000)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("EASY_RVC_DRIVER_DIR", &dir)
+            .output();
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = result.map_err(|err| err.to_string())?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
         }
-
-        run_elevated(&setup_exe, "-i -h")?;
-        Ok("已下载并调起 VB-CABLE 静默安装程序，确认 UAC 授权后稍等几秒点击刷新即可。".into())
     }
 
     fn run_elevated(exe: &PathBuf, args: &str) -> Result<(), String> {
@@ -721,7 +734,7 @@ pub fn show_window(_hwnd_raw: isize) {}
 #[cfg(not(windows))]
 pub fn open_folder(_path: &str) {}
 #[cfg(not(windows))]
-pub fn launch_vbcable_installer() -> Result<String, String> {
+pub fn launch_vbcable_installer() -> Result<(), String> {
     Err("VB-CABLE 仅支持 Windows".into())
 }
 #[cfg(not(windows))]

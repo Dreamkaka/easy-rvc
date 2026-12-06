@@ -49,9 +49,6 @@ Source: "..\engine\*"; DestDir: "{app}\engine"; Flags: ignoreversion recursesubd
 ; Starter soundboard audio clips
 Source: "..\sounds\*"; DestDir: "{app}\sounds"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
-; Optional offline VB-CABLE installer (if placed in drivers/ before packaging)
-Source: "..\drivers\VBCABLE_Setup_x64.exe"; DestDir: "{app}\drivers"; Flags: ignoreversion skipifsourcedoesntexist
-
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon

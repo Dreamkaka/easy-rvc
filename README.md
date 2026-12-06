@@ -20,17 +20,16 @@
 
 - **客户端内置首次引导（零 `.bat`、无需安装 Rust/Python）**：
   - 直接运行 `easy-rvc.exe`，首次启动会自动检测本机是否安装了 **VB-CABLE 虚拟声卡** 以及 **AI 推理运行环境**。
-  - 若尚未就绪，客户端会在 Spectrum 2 界面内直接弹出初始化向导，自动识别显卡并后台静默配置（写入 `%LOCALAPPDATA%\EasyRVC\runtime`，完美适配只读 `Program Files` 安装目录，全程无命令行黑框）：
-    - **NVIDIA 显卡**：现代 RTX / GTX 16 自动安装 **CUDA 12.8**；老款 GTX 10 / 9 自动安装 **CUDA 12.6 (PyTorch 2.7.1)**。
-    - **AMD RX 9000 / 7000 / Ryzen AI Max**：自动按显卡型号匹配原生 Windows **ROCm 7** 架构轮子（`gfx1201` / `gfx1200` / `gfx1100` / `gfx1101` / `gfx1102` / `gfx1151`）。
-    - **非 9000/7000 的老 AMD 独显（RX 6000 / RX 5000 等）**：向导内可直接选择 **ZLUDA GPU 加速模式**（引擎已内置 `rvc/lib/zluda.py` 兼容层与卷积补丁，配合 AMD HIP SDK + ZLUDA 即可 GPU 实时变声）或 **CPU 通用模式**（免折腾兜底）。
-    - **Intel 核显 / 无独显**：自动使用 **CPU 通用模式**，保证开箱即用。
+  - 初始化向导显示推荐后端、存储位置和所需空间。运行环境默认存到 `%LOCALAPPDATA%\EasyRVC\runtime`，可在下载前换盘。安装会验证音频引擎与所选设备，失败或取消后可重试，已有的可用环境会保留。
+    - **NVIDIA 显卡**：现代 RTX / GTX 16 使用 CUDA 12.8，老款 GTX 10 / 9 使用 CUDA 12.6（PyTorch 2.7.1）。
+    - **支持的 AMD 显卡**：按型号匹配 Windows ROCm 7 架构。驱动或 GPU 测试失败时，可以检查驱动后重试，或选择 CPU。
+    - **老款 AMD、Intel 核显或无独显**：向导默认使用 CPU。已有的手动环境可以通过启动检查后继续使用。
 - **一键打包标准单文件安装程序 `Easy-RVC-Setup-0.1.0.exe`**：
   ```powershell
   # 若本机未装 Inno Setup 6，先执行一次：winget install JRSoftware.InnoSetup
   .\scripts\build_installer.ps1
   ```
-  编译完成后会在 `dist/` 生成单个标准安装程序（约 30–40 MB），装入 `Program Files\Easy-RVC` 并自动创建桌面图标。
+  编译完成后会在 `dist/` 生成单个标准安装程序，默认装入 `Program Files\Easy-RVC`。
 - **开发调试 / 便携目录运行**：也可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat) 或 [`setup-env.bat`](./setup-env.bat)。
 
 ## 环境重建参考
@@ -60,7 +59,7 @@ cargo build --release
 
 ### 3. 首次使用步骤
 
-1. 若系统尚未安装虚拟声卡，点击「设置」→ **一键安装 VB-CABLE**（也可提前将 `VBCABLE_Setup_x64.exe` 放进 `drivers/` 目录实现离线静默安装）。
+1. 若系统尚未安装虚拟声卡，在向导中点击 **安装驱动**，按提示确认管理员权限并运行 VB-CABLE 安装程序。按驱动提示重启 Windows 后，Easy-RVC 会自动重新检测。
 2. 在首页选择存放 `.pth` 模型的文件夹，或在「设置」里查看推荐下载地址。模型文件夹支持多级子文件夹。
 3. 回到「首页变声」，选择音色模型，点击 **立即开启** 即可全局生效。
 

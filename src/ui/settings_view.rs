@@ -1,7 +1,5 @@
 use crate::config::{CloseAction, F0Method, LatencyMode};
-use crate::engine_bridge::EngineBridge;
 use crate::i18n::{LanguageSetting, Strings};
-use crate::runtime_setup::RuntimeBackend;
 use crate::ui::app_view::EasyRvcApp;
 use crate::ui::spectrum::{
     ActionTone, PillTone, Spectrum, StatusTone, action_button, button_semantics, hairline, pill_button,
@@ -70,18 +68,12 @@ impl EasyRvcApp {
     ) -> impl IntoElement {
         let rt_ok = self.runtime_ready;
         let busy = self.runtime_setup.phase.is_busy();
-        let current_py = EngineBridge::resolved_python_display();
-
-        let all_backends = [
-            RuntimeBackend::Cuda,
-            RuntimeBackend::CudaLegacy,
-            RuntimeBackend::Rocm,
-            RuntimeBackend::Zluda,
-            RuntimeBackend::Cpu,
-        ];
-
+        let current_py = self
+            .engine
+            .verified_runtime()
+            .map(|runtime| runtime.python.display().to_string());
         let mut backend_chips = div().flex().flex_wrap().gap(px(6.0));
-        for (idx, backend) in all_backends.into_iter().enumerate() {
+        for (idx, backend) in self.gpu_plan.backend_choices().iter().copied().enumerate() {
             let active = self.selected_runtime_backend == backend;
             let base_label = if s.is_zh() {
                 backend.short_label()
@@ -185,89 +177,46 @@ impl EasyRvcApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(if busy {
-                                action_button(
-                                    "settings-cancel-rt",
-                                    sp,
-                                    ActionTone::Soft,
-                                    None,
-                                    s.t("取消", "Cancel"),
-                                    false,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.cancel_runtime_install(cx);
-                                    }),
-                                )
-                            } else {
-                                pill_button(
-                                    "settings-install-rt",
-                                    sp,
-                                    if rt_ok {
-                                        PillTone::Secondary
-                                    } else {
-                                        PillTone::Accent
-                                    },
-                                    Some(IconName::Download),
-                                    if rt_ok {
-                                        s.t("切换 / 重装后端", "Switch / Reinstall")
-                                    } else {
-                                        s.t("一键自动配置", "Auto Install")
-                                    },
-                                    false,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.start_runtime_install(cx);
-                                    }),
-                                )
-                            }),
+                            .children((!self.runtime_probe_pending).then(|| {
+                                if busy {
+                                    action_button(
+                                        "settings-cancel-rt",
+                                        sp,
+                                        ActionTone::Soft,
+                                        None,
+                                        s.t("取消", "Cancel"),
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cancel_runtime_install(cx);
+                                        }),
+                                    )
+                                } else {
+                                    pill_button(
+                                        "settings-install-rt",
+                                        sp,
+                                        if rt_ok {
+                                            PillTone::Secondary
+                                        } else {
+                                            PillTone::Accent
+                                        },
+                                        Some(IconName::Download),
+                                        if rt_ok {
+                                            s.t("切换 / 重装后端", "Switch / Reinstall")
+                                        } else {
+                                            s.t("一键自动配置", "Auto Install")
+                                        },
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.start_runtime_install(cx);
+                                        }),
+                                    )
+                                }
+                            })),
                     ),
             )
             .child(backend_chips)
-            .children(busy.then(|| {
-                v_flex()
-                    .w_full()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(sp.track_bg)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui_kit::relative(
-                                        self.runtime_setup.progress.clamp(0.05, 1.0),
-                                    ))
-                                    .rounded_full()
-                                    .bg(sp.accent),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(sp.text_primary)
-                            .child(self.runtime_setup.detail.clone()),
-                    )
-                    .children((!self.runtime_setup.last_log.is_empty()).then(|| {
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .text_size(px(11.0))
-                            .text_color(sp.text_muted)
-                            .child(self.runtime_setup.last_log.clone())
-                    }))
-            }))
-            .children(self.runtime_setup.error.as_ref().map(|err| {
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(sp.negative_soft)
-                    .text_size(px(12.0))
-                    .text_color(sp.negative)
-                    .child(err.clone())
-            }))
+            .child(self.render_runtime_location(s, sp, cx))
+            .child(self.render_runtime_activity(s, sp))
             .children(current_py.map(|path| {
                 div()
                     .w_full()
@@ -867,7 +816,9 @@ impl EasyRvcApp {
                                     PillTone::Accent
                                 },
                                 None,
-                                if vb_ok {
+                                if self.vbcable_installing {
+                                    s.t("安装中…", "Installing…")
+                                } else if vb_ok {
                                     s.t("重装驱动", "Reinstall")
                                 } else {
                                     s.t("一键安装 VB-CABLE", "Install VB-CABLE")
@@ -878,6 +829,20 @@ impl EasyRvcApp {
                                 }),
                             )),
                     ),
+            )
+            .children(
+                self.vbcable_install_notice
+                    .as_ref()
+                    .map(|(message, is_error)| {
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(if *is_error {
+                                sp.negative
+                            } else {
+                                sp.text_secondary
+                            })
+                            .child(message.clone())
+                    }),
             )
             .child(hairline(sp))
             .child(

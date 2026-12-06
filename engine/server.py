@@ -6,6 +6,7 @@ Uses trimmed Applio RVC realtime worker + WASAPI audio I/O + Soundpad dual-track
 
 import gc
 import json
+import math
 import os
 import queue
 import sys
@@ -18,6 +19,17 @@ ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 os.chdir(ENGINE_DIR)
+
+if cache_dir := os.environ.get("EASY_RVC_CACHE_DIR"):
+    for setting, folder in (
+        ("NUMBA_CACHE_DIR", "numba"),
+        ("MIOPEN_USER_DB_PATH", "miopen-db"),
+        ("MIOPEN_CUSTOM_CACHE_DIR", "miopen-kernels"),
+    ):
+        if setting not in os.environ:
+            path = os.path.join(cache_dir, folder)
+            os.makedirs(path, exist_ok=True)
+            os.environ[setting] = path
 
 # Inherited by spawned RVC worker: skip slow MIOpen exhaustive search & log spam on AMD ROCm
 os.environ.setdefault("MIOPEN_FIND_MODE", "2")
@@ -773,6 +785,41 @@ def detect_hardware() -> dict:
     return {"torch_available": True, "device": "auto", "gpu_name": None}
 
 
+def check_runtime(backend: str) -> None:
+    """Exercise the installed inference and audio dependencies without opening a stream."""
+    import sounddevice as sd
+    import torch
+    import torchaudio  # noqa: F401
+    import torchfcpe  # noqa: F401
+
+    sd.query_hostapis()
+    _ensure_ml_imports()
+    gpu_available = torch.cuda.is_available()
+    cuda_build = getattr(torch.version, "cuda", None)
+    rocm_build = getattr(torch.version, "hip", None)
+    gpu_required = backend in ("cuda", "rocm") or (
+        backend == "auto" and (cuda_build or rocm_build)
+    )
+    if gpu_required and not gpu_available:
+        raise RuntimeError("PyTorch cannot use the selected GPU. Check the driver or switch to CPU.")
+    if backend == "cuda" and (not cuda_build or rocm_build):
+        raise RuntimeError("The installed PyTorch is not an NVIDIA CUDA build.")
+    if backend == "rocm" and not rocm_build:
+        raise RuntimeError("The installed PyTorch is not an AMD ROCm build.")
+
+    if backend == "cpu" and (cuda_build or rocm_build):
+        raise RuntimeError("The installed PyTorch is not a CPU-only build.")
+
+    device = "cuda" if gpu_available else "cpu"
+    signal = torch.ones((1, 1, 32), device=device)
+    kernel = torch.ones((1, 1, 3), device=device)
+    result = torch.nn.functional.conv1d(signal, kernel).mean().item()
+    if not math.isclose(result, 3.0, rel_tol=1e-5):
+        raise RuntimeError(f"Inference self-test returned an unexpected result: {result}")
+    name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
+    print(f"Runtime verified: PyTorch {torch.__version__} · {name}", file=_REAL_STDOUT, flush=True)
+
+
 def main() -> None:
     engine = RealtimeAudioEngine()
     hw = detect_hardware()
@@ -839,4 +886,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--check-runtime":
+        check_runtime(sys.argv[2])
+    else:
+        main()

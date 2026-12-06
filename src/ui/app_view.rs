@@ -4,8 +4,8 @@ use crate::engine_bridge::{EngineBridge, EngineTelemetry, ModelLoadState, StartE
 use crate::gpu_monitor::{GpuMonitor, GpuStats};
 use crate::i18n::{LanguageSetting, Strings};
 use crate::runtime_setup::{
-    DetectedGpuPlan, RuntimeBackend, RuntimeManager, RuntimeSetupSnapshot, SetupPhase,
-    detect_gpu_plan,
+    available_gib, detect_gpu_plan, preferred_runtime_root, DetectedGpuPlan, RuntimeBackend,
+    RuntimeManager, RuntimeSetupSnapshot, SetupPhase,
 };
 use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
@@ -32,7 +32,7 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -120,6 +120,12 @@ pub struct EasyRvcApp {
     pub runtime_manager: RuntimeManager,
     pub runtime_setup: RuntimeSetupSnapshot,
     pub runtime_ready: bool,
+    pub runtime_root: PathBuf,
+    pub runtime_free_gib: Option<u64>,
+    pub runtime_probe_pending: bool,
+    pub runtime_probe_error: Option<String>,
+    pub vbcable_installing: bool,
+    pub vbcable_install_notice: Option<(String, bool)>,
     pub show_setup_wizard: bool,
     pub tray: TrayController,
     pub hotkeys: GlobalHotkeyListener,
@@ -190,8 +196,10 @@ impl EasyRvcApp {
         let gpu_plan = detect_gpu_plan();
         let selected_runtime_backend = gpu_plan.recommended;
         let runtime_manager = RuntimeManager::new();
-        let runtime_ready = EngineBridge::has_ready_python();
-        let show_setup_wizard = !audio_env.has_vbcable() || !runtime_ready;
+        let runtime_root = preferred_runtime_root();
+        let runtime_free_gib = available_gib(&runtime_root);
+        let show_setup_wizard = !audio_env.has_vbcable();
+        Self::probe_runtime(cx);
         let tray = TrayController::new();
         let hotkeys = GlobalHotkeyListener::start();
         let hwnd_raw = Self::extract_hwnd(window);
@@ -331,7 +339,13 @@ impl EasyRvcApp {
             selected_runtime_backend,
             runtime_manager,
             runtime_setup: RuntimeSetupSnapshot::default(),
-            runtime_ready,
+            runtime_ready: false,
+            runtime_root,
+            runtime_free_gib,
+            runtime_probe_pending: true,
+            runtime_probe_error: None,
+            vbcable_installing: false,
+            vbcable_install_notice: None,
             show_setup_wizard,
             tray,
             hotkeys,
@@ -468,25 +482,44 @@ impl EasyRvcApp {
 
             let rt_snap = self.runtime_manager.snapshot();
             let rt_changed = rt_snap.phase != self.runtime_setup.phase
-                || (rt_snap.progress - self.runtime_setup.progress).abs() > 0.005
-                || rt_snap.detail != self.runtime_setup.detail
+                || rt_snap.elapsed_secs != self.runtime_setup.elapsed_secs
                 || rt_snap.last_log != self.runtime_setup.last_log
                 || rt_snap.error != self.runtime_setup.error;
 
             if rt_changed {
                 if rt_snap.phase == SetupPhase::Done && self.runtime_setup.phase != SetupPhase::Done
                 {
-                    self.runtime_ready = EngineBridge::has_ready_python();
+                    if let Some(runtime) = rt_snap.verified_runtime.clone() {
+                        // The soundboard can start the old engine while installation runs.
+                        if self.enabled || self.mic_route_active || self.telemetry.running {
+                            if let Err(error) = self.cleanup_audio_and_restore_mic() {
+                                self.banner_notice = Some((error, true));
+                            }
+                            self.enabled = false;
+                        }
+                        self.stop_soundpad(cx);
+                        self.engine.shutdown();
+                        self.engine.set_runtime(runtime);
+                        self.runtime_ready = true;
+                        self.runtime_probe_error = None;
+                        self.runtime_free_gib = available_gib(&self.runtime_root);
+                    }
                     self.audio_env = inspect_audio_environment();
                     let s = self.strings();
-                    self.banner_notice = Some((
-                        s.t(
-                            "AI 推理环境已自动配置完成，现在可以开启实时变声！",
-                            "AI voice runtime is ready. You can now start voice conversion!",
-                        )
-                        .into(),
-                        false,
-                    ));
+                    if !self
+                        .banner_notice
+                        .as_ref()
+                        .is_some_and(|(_, is_error)| *is_error)
+                    {
+                        self.banner_notice = Some((
+                            s.t(
+                                "推理环境已通过检查。",
+                                "The inference runtime passed verification.",
+                            )
+                            .into(),
+                            false,
+                        ));
+                    }
                 }
                 self.runtime_setup = rt_snap;
             }
@@ -643,6 +676,7 @@ impl EasyRvcApp {
     pub fn perform_clean_exit(&mut self, cx: &mut Context<Self>) {
         self.show_close_dialog = false;
         self.allow_real_close = true;
+        self.runtime_manager.cancel();
         self.config.flush_selected_model_sidecar();
         self.config.save();
         let _ = self.cleanup_audio_and_restore_mic();
@@ -1090,12 +1124,112 @@ impl EasyRvcApp {
         .detach();
     }
 
-    pub fn trigger_vbcable_install(&mut self, cx: &mut Context<Self>) {
-        match launch_vbcable_installer() {
-            Ok(msg) => self.banner_notice = Some((msg, false)),
-            Err(err) => self.banner_notice = Some((err, true)),
+    fn probe_runtime(cx: &mut Context<Self>) {
+        cx.spawn(async move |weak_view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { EngineBridge::probe_runtime() })
+                .await;
+            let _ = weak_view.update(cx, |this, cx| {
+                this.runtime_probe_pending = false;
+                match result {
+                    Ok(Some(runtime)) => {
+                        if let Some(backend) = runtime
+                            .backend
+                            .filter(|backend| this.gpu_plan.backend_choices().contains(backend))
+                        {
+                            this.selected_runtime_backend = backend;
+                        }
+                        this.engine.set_runtime(runtime);
+                        this.runtime_ready = true;
+                        this.runtime_probe_error = None;
+                    }
+                    Ok(None) => {}
+                    Err(error) => this.runtime_probe_error = Some(error),
+                }
+                if !this.runtime_ready && this.audio_env.has_vbcable() {
+                    this.show_setup_wizard = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_runtime_folder(&mut self, cx: &mut Context<Self>) {
+        if self.folder_picker_open || self.runtime_setup.phase.is_busy() {
+            return;
         }
+        self.folder_picker_open = true;
+        let initial = self.runtime_root.clone();
+        let title = self.strings().t(
+            "选择推理环境的存储位置",
+            "Choose where to store the runtime",
+        );
+        cx.spawn(async move |weak_view, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        let mut dialog = rfd::FileDialog::new().set_title(title);
+                        if let Some(path) = initial.ancestors().find(|p| p.is_dir()) {
+                            dialog = dialog.set_directory(path);
+                        }
+                        dialog.pick_folder().map(|path| {
+                            if path == initial {
+                                path
+                            } else {
+                                path.join("EasyRVC-runtime")
+                            }
+                        })
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+            let _ = weak_view.update(cx, |this, cx| {
+                this.folder_picker_open = false;
+                if let Some(path) = picked.filter(|_| !this.runtime_setup.phase.is_busy()) {
+                    this.runtime_free_gib = available_gib(&path);
+                    this.runtime_root = path;
+                    this.runtime_setup = RuntimeSetupSnapshot::default();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_vbcable_install(&mut self, cx: &mut Context<Self>) {
+        if self.vbcable_installing {
+            return;
+        }
+        self.vbcable_installing = true;
+        self.vbcable_install_notice = None;
         cx.notify();
+        cx.spawn(async move |weak_view, cx| {
+            let result = cx.background_executor().spawn(async { launch_vbcable_installer() }).await;
+            let _ = weak_view.update(cx, |this, cx| {
+                this.vbcable_installing = false;
+                this.audio_env = inspect_audio_environment();
+                let s = this.strings();
+                let notice = match result {
+                    Ok(()) if this.audio_env.has_vbcable() => (s.t(
+                        "已检测到 VB-CABLE。若驱动安装程序提示重启，请先重启 Windows。",
+                        "VB-CABLE detected. Restart Windows if the driver installer requested it.",
+                    ).into(), false),
+                    Ok(()) => (s.t(
+                        "请按驱动安装程序提示重启 Windows，重新打开 Easy-RVC 会自动检测。",
+                        "Follow the driver installer's restart prompt. Easy-RVC checks again on launch.",
+                    ).into(), false),
+                    Err(error) => (format!("{} {error}", s.t("VB-CABLE 安装未完成。", "VB-CABLE setup did not finish.")), true),
+                };
+                this.vbcable_install_notice = Some(notice.clone());
+                this.banner_notice = Some(notice);
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn trigger_vbcable_organize(&mut self, cx: &mut Context<Self>) {
@@ -1110,21 +1244,16 @@ impl EasyRvcApp {
     }
 
     pub fn start_runtime_install(&mut self, cx: &mut Context<Self>) {
-        if self.runtime_setup.phase.is_busy() {
+        if self.runtime_setup.phase.is_busy() || self.runtime_probe_pending {
             return;
         }
-        if self.enabled || self.telemetry.running {
-            let _ = self.cleanup_audio_and_restore_mic();
-            self.enabled = false;
-        }
-        self.engine.shutdown();
-        let gfx = if self.selected_runtime_backend == RuntimeBackend::Rocm {
-            self.gpu_plan.rocm_gfx.or(Some("gfx1201"))
-        } else {
-            None
-        };
-        self.runtime_manager
-            .start_install(self.selected_runtime_backend, gfx);
+        self.runtime_probe_error = None;
+        self.runtime_manager.start_install(
+            self.selected_runtime_backend,
+            self.gpu_plan.rocm_gfx,
+            self.runtime_root.clone(),
+            EngineBridge::resolve_server_script(),
+        );
         self.runtime_setup = self.runtime_manager.snapshot();
         cx.notify();
     }
@@ -1134,10 +1263,123 @@ impl EasyRvcApp {
         cx.notify();
     }
 
-    pub fn recheck_runtime_env(&mut self, cx: &mut Context<Self>) {
+    pub fn recheck_vbcable(&mut self, cx: &mut Context<Self>) {
         self.audio_env = inspect_audio_environment();
-        self.runtime_ready = EngineBridge::has_ready_python();
+        if self.audio_env.has_vbcable() {
+            self.vbcable_install_notice = None;
+        }
         cx.notify();
+    }
+
+    pub(super) fn render_runtime_location(
+        &self,
+        s: Strings,
+        sp: Spectrum,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let needed = self.selected_runtime_backend.required_gib();
+        let available = self.runtime_free_gib;
+        let space = match (s.is_zh(), available) {
+            (true, Some(free)) => format!("可用 {free} GiB · 建议预留 {needed} GiB"),
+            (false, Some(free)) => format!("{free} GiB free · {needed} GiB recommended"),
+            (true, None) => format!("建议预留 {needed} GiB"),
+            (false, None) => format!("{needed} GiB recommended"),
+        };
+        v_flex()
+            .gap(px(4.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.text_secondary)
+                            .child(s.t("推理环境存储位置", "Runtime storage")),
+                    )
+                    .children((!self.runtime_setup.phase.is_busy()).then(|| {
+                        action_button(
+                            "runtime-choose-folder",
+                            sp,
+                            ActionTone::Soft,
+                            None,
+                            s.t("更改", "Change"),
+                            false,
+                            cx.listener(|this, _, _, cx| this.pick_runtime_folder(cx)),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_secondary)
+                    .child(self.runtime_root.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(sp.text_muted)
+                    .child(space),
+            )
+    }
+
+    pub(super) fn render_runtime_activity(&self, s: Strings, sp: Spectrum) -> impl IntoElement {
+        let snapshot = &self.runtime_setup;
+        let mut status = snapshot.phase.label(s.is_zh()).to_owned();
+        if self.runtime_probe_pending {
+            status = s
+                .t(
+                    "正在检查已有的推理环境…",
+                    "Checking for an existing runtime…",
+                )
+                .into();
+        } else if snapshot.phase.is_busy() {
+            let elapsed = snapshot.elapsed_secs;
+            status.push_str(&format!(" · {}:{:02}", elapsed / 60, elapsed % 60));
+        }
+        let error = snapshot
+            .error
+            .as_ref()
+            .or(self.runtime_probe_error.as_ref());
+        v_flex()
+            .gap(px(4.0))
+            .children((!status.is_empty()).then(|| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_primary)
+                    .child(status)
+            }))
+            .children(
+                (snapshot.phase.is_busy() && !snapshot.last_log.is_empty()).then(|| {
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(sp.text_muted)
+                        .child(snapshot.last_log.clone())
+                }),
+            )
+            .children(error.map(|error| {
+                let detail = error
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.negative)
+                    .child(detail)
+            }))
+            .children(self.engine.verified_runtime().map(|runtime| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.positive)
+                    .child(runtime.summary)
+            }))
     }
 
     pub fn toggle_master_switch(&mut self, cx: &mut Context<Self>) {
@@ -2254,25 +2496,8 @@ impl EasyRvcApp {
             rgba(0x0000005E)
         };
 
-        let backend_choices: Vec<RuntimeBackend> = if self.gpu_plan.rocm_gfx.is_some() {
-            vec![
-                RuntimeBackend::Rocm,
-                RuntimeBackend::Cuda,
-                RuntimeBackend::Cpu,
-            ]
-        } else if self.gpu_plan.is_legacy_amd {
-            vec![RuntimeBackend::Zluda, RuntimeBackend::Cpu]
-        } else {
-            vec![
-                RuntimeBackend::Cuda,
-                RuntimeBackend::CudaLegacy,
-                RuntimeBackend::Rocm,
-                RuntimeBackend::Cpu,
-            ]
-        };
-
         let mut backend_row = div().flex().flex_wrap().gap(px(6.0));
-        for (i, backend) in backend_choices.into_iter().enumerate() {
+        for (i, backend) in self.gpu_plan.backend_choices().iter().copied().enumerate() {
             let active = self.selected_runtime_backend == backend;
             let label = if s.is_zh() {
                 backend.short_label()
@@ -2314,12 +2539,12 @@ impl EasyRvcApp {
         } else if self.gpu_plan.is_legacy_amd {
             if s.is_zh() {
                 format!(
-                    "已识别老款 A 卡：{}（可选 ZLUDA GPU 加速或免折腾 CPU 模式）",
+                    "已识别老款 A 卡：{}（自动配置支持 CPU 模式）",
                     self.gpu_plan.primary_gpu
                 )
             } else {
                 format!(
-                    "Detected legacy AMD GPU: {} (Choose ZLUDA acceleration or CPU mode)",
+                    "Detected legacy AMD GPU: {} (automatic setup supports CPU mode)",
                     self.gpu_plan.primary_gpu
                 )
             }
@@ -2347,8 +2572,11 @@ impl EasyRvcApp {
             .p(px(20.0))
             .child(
                 v_flex()
-                    .w(px(560.0))
+                    .w(px(580.0))
                     .max_w_full()
+                    .max_h_full()
+                    .id("runtime-setup-scroll")
+                    .overflow_y_scrollbar()
                     .p(px(24.0))
                     .rounded(px(14.0))
                     .bg(sp.layer_2)
@@ -2504,7 +2732,7 @@ impl EasyRvcApp {
                                                 s.t("刷新", "Check"),
                                                 true,
                                                 cx.listener(|this, _, _, cx| {
-                                                    this.recheck_runtime_env(cx);
+                                                    this.recheck_vbcable(cx);
                                                 }),
                                             ))
                                             .child(pill_button(
@@ -2512,7 +2740,7 @@ impl EasyRvcApp {
                                                 sp,
                                                 PillTone::Accent,
                                                 Some(IconName::Download),
-                                                s.t("一键安装", "Install"),
+                                                if self.vbcable_installing { s.t("安装中…", "Installing…") } else { s.t("安装驱动", "Install Driver") },
                                                 false,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.trigger_vbcable_install(cx);
@@ -2521,6 +2749,18 @@ impl EasyRvcApp {
                                     })),
                             ),
                     )
+                    .children(self.vbcable_installing.then(|| {
+                        div().text_size(px(12.0)).text_color(sp.text_secondary)
+                            .child(s.t(
+                                "正在下载官方驱动包，请留意 Windows 管理员权限提示。",
+                                "Downloading the official driver. Watch for the Windows administrator prompt.",
+                            ))
+                    }))
+                    .children(self.vbcable_install_notice.as_ref().map(|(message, is_error)| {
+                        div().text_size(px(12.0))
+                            .text_color(if *is_error { sp.negative } else { sp.text_secondary })
+                            .child(message.clone())
+                    }))
                     // Step 2: AI Inference Runtime
                     .child(
                         v_flex()
@@ -2582,67 +2822,9 @@ impl EasyRvcApp {
                                     .child(gpu_hint),
                             )
                             .children((!rt_ok || busy).then(|| backend_row))
-                            .children(busy.then(|| {
-                                v_flex()
-                                    .w_full()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(sp.track_bg)
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(gpui_kit::relative(
-                                                        self.runtime_setup.progress.clamp(0.05, 1.0),
-                                                    ))
-                                                    .rounded_full()
-                                                    .bg(sp.accent),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(sp.text_primary)
-                                            .child(self.runtime_setup.detail.clone()),
-                                    )
-                                    .children((!self.runtime_setup.last_log.is_empty()).then(
-                                        || {
-                                            div()
-                                                .w_full()
-                                                .overflow_hidden()
-                                                .text_size(px(11.0))
-                                                .text_color(sp.text_muted)
-                                                .child(self.runtime_setup.last_log.clone())
-                                        },
-                                    ))
-                            }))
-                            .children(self.runtime_setup.verify_summary.as_ref().map(|sum| {
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(sp.positive_soft)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(sp.positive)
-                                    .child(sum.clone())
-                            }))
-                            .children(self.runtime_setup.error.as_ref().map(|err| {
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(7.0))
-                                    .bg(sp.negative_soft)
-                                    .text_size(px(12.0))
-                                    .text_color(sp.negative)
-                                    .child(err.clone())
-                            }))
-                            .children((!rt_ok).then(|| {
+                            .children((!rt_ok || busy).then(|| self.render_runtime_location(s, sp, cx)))
+                            .child(self.render_runtime_activity(s, sp))
+                            .children((busy || (!rt_ok && !self.runtime_probe_pending)).then(|| {
                                 h_flex().w_full().justify_end().gap(px(8.0)).child(if busy {
                                     action_button(
                                         "wizard-cancel-rt",
