@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -26,6 +26,15 @@ impl ModelLoadState {
     pub fn is_loading(self) -> bool {
         matches!(self, Self::Preparing | Self::Loading | Self::WarmingUp)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    Confirmed,
+    ProcessExited,
+    NoProcess,
+    WriteFailed,
+    TimedOut,
 }
 
 #[derive(Debug, Clone)]
@@ -50,9 +59,12 @@ pub struct EngineTelemetry {
     pub sfx_finished: bool,
     pub status_message: String,
     pub last_error: Option<String>,
+    pub error_seq: u64,
     pub recent_logs: VecDeque<String>,
     request_id: u64,
+    stop_ack_request_id: u64,
     process_id: Option<u32>,
+    process_exited_for_pid: Option<u32>,
     audio_process_id: Option<u32>,
     starting: bool,
 }
@@ -80,9 +92,12 @@ impl Default for EngineTelemetry {
             sfx_finished: false,
             status_message: "待机中".into(),
             last_error: None,
+            error_seq: 0,
             recent_logs: VecDeque::with_capacity(40),
             request_id: 0,
+            stop_ack_request_id: 0,
             process_id: None,
+            process_exited_for_pid: None,
             audio_process_id: None,
             starting: false,
         }
@@ -92,6 +107,10 @@ impl Default for EngineTelemetry {
 impl EngineTelemetry {
     pub fn request_id(&self) -> u64 {
         self.request_id
+    }
+
+    pub fn stop_ack_request_id(&self) -> u64 {
+        self.stop_ack_request_id
     }
 
     pub fn audio_process_id(&self) -> Option<u32> {
@@ -123,8 +142,14 @@ struct ChildHandle {
     stdin: ChildStdin,
 }
 
+enum StopDispatch {
+    Sent(u64),
+    Done(u64, StopOutcome),
+}
+
 pub struct EngineBridge {
     telemetry: Arc<Mutex<EngineTelemetry>>,
+    stop_cv: Arc<Condvar>,
     handle: Arc<Mutex<Option<ChildHandle>>>,
     runtime: Mutex<Option<VerifiedRuntime>>,
 }
@@ -133,6 +158,7 @@ impl EngineBridge {
     pub fn new() -> Self {
         Self {
             telemetry: Arc::new(Mutex::new(EngineTelemetry::default())),
+            stop_cv: Arc::new(Condvar::new()),
             handle: Arc::new(Mutex::new(None)),
             runtime: Mutex::new(None),
         }
@@ -299,12 +325,14 @@ impl EngineBridge {
         let pid = child.id();
         if let Ok(mut t) = self.telemetry.lock() {
             t.process_id = Some(pid);
+            t.process_exited_for_pid = None;
             t.audio_process_id = None;
             t.connected = false;
             t.recent_logs.clear();
         }
 
         let telem_out = Arc::clone(&self.telemetry);
+        let stop_cv_out = Arc::clone(&self.stop_cv);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut raw = Vec::new();
@@ -317,38 +345,13 @@ impl EngineBridge {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                                Self::apply_event(&telem_out, pid, &v);
+                                Self::apply_event_notifying(&telem_out, Some(&stop_cv_out), pid, &v);
                             }
                         }
                     }
                 }
             }
-            if let Ok(mut t) = telem_out.lock() {
-                if t.process_id != Some(pid) {
-                    return;
-                }
-                let was_in_use = t.running || t.starting;
-                t.connected = false;
-                t.running = false;
-                t.starting = false;
-                t.input_device = None;
-                t.monitor_device = None;
-                if t.model_load.is_loading() || t.model_load == ModelLoadState::Ready {
-                    t.model_load = ModelLoadState::Failed;
-                    t.model_stage_detail = None;
-                    t.model_load_started_at = None;
-                    t.model_error = Some(
-                        t.recent_logs.back().cloned()
-                            .unwrap_or_else(|| "音频引擎意外退出".into()),
-                    );
-                }
-                t.rms_db = -90.0;
-                t.gated = true;
-                t.model_vram_mb = 0.0;
-                if was_in_use && t.last_error.is_none() && t.model_load != ModelLoadState::Failed {
-                    t.last_error = Some("音频引擎意外退出".into());
-                }
-            }
+            Self::handle_stdout_eof(&telem_out, Some(&stop_cv_out), pid);
         });
 
         if let Some(err_stream) = stderr {
@@ -383,7 +386,57 @@ impl EngineBridge {
         Ok(())
     }
 
+    fn handle_stdout_eof(
+        telemetry: &Arc<Mutex<EngineTelemetry>>,
+        stop_cv: Option<&Condvar>,
+        pid: u32,
+    ) {
+        if let Ok(mut t) = telemetry.lock() {
+            if t.process_id != Some(pid) {
+                return;
+            }
+            let was_in_use = t.running || t.starting;
+            t.connected = false;
+            t.running = false;
+            t.starting = false;
+            t.process_exited_for_pid = Some(pid);
+            t.input_device = None;
+            t.monitor_device = None;
+            if t.model_load.is_loading() || t.model_load == ModelLoadState::Ready {
+                t.model_load = ModelLoadState::Failed;
+                t.model_stage_detail = None;
+                t.model_load_started_at = None;
+                t.model_error = Some(
+                    t.recent_logs
+                        .back()
+                        .cloned()
+                        .unwrap_or_else(|| "音频引擎意外退出".into()),
+                );
+            }
+            t.rms_db = -90.0;
+            t.gated = true;
+            t.model_vram_mb = 0.0;
+            if was_in_use && t.last_error.is_none() && t.model_load != ModelLoadState::Failed {
+                t.last_error = Some("音频引擎意外退出".into());
+                t.error_seq += 1;
+            }
+            if let Some(cv) = stop_cv {
+                cv.notify_all();
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn apply_event(telemetry: &Arc<Mutex<EngineTelemetry>>, pid: u32, v: &Value) {
+        Self::apply_event_notifying(telemetry, None, pid, v);
+    }
+
+    fn apply_event_notifying(
+        telemetry: &Arc<Mutex<EngineTelemetry>>,
+        stop_cv: Option<&Condvar>,
+        pid: u32,
+        v: &Value,
+    ) {
         let Ok(mut t) = telemetry.lock() else {
             return;
         };
@@ -444,6 +497,22 @@ impl EngineBridge {
                     t.status_message = msg.to_string();
                 }
                 if !t.running {
+                    let stopped_ack = v
+                        .get("stopped_ack")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let matching_request_id = v
+                        .get("request_id")
+                        .and_then(Value::as_u64)
+                        .filter(|&id| id == t.request_id);
+                    if stopped_ack {
+                        if let Some(ack_id) = matching_request_id {
+                            t.stop_ack_request_id = t.stop_ack_request_id.max(ack_id);
+                            if let Some(cv) = stop_cv {
+                                cv.notify_all();
+                            }
+                        }
+                    }
                     t.input_device = None;
                     t.monitor_device = None;
                     t.sfx_playing = false;
@@ -507,6 +576,9 @@ impl EngineBridge {
                 t.sfx_path = None;
                 t.sfx_finished = true;
                 t.last_error = v.get("message").and_then(Value::as_str).map(str::to_owned);
+                if t.last_error.is_some() {
+                    t.error_seq += 1;
+                }
             }
             "sfx_stopped" => {
                 t.sfx_playing = false;
@@ -524,6 +596,7 @@ impl EngineBridge {
             "error" => {
                 if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
                     t.last_error = Some(msg.to_string());
+                    t.error_seq += 1;
                     t.status_message = format!("错误: {msg}");
                 }
             }
@@ -667,11 +740,107 @@ impl EngineBridge {
     }
 
     pub fn stop_stream(&self) {
-        self.stop_stream_inner(false);
+        let _ = self.stop_stream_inner(false);
     }
 
-    pub fn stop_failed_stream(&self) {
-        self.stop_stream_inner(true);
+    pub fn stop_stream_and_wait(&self, timeout: Duration) -> (u64, StopOutcome) {
+        self.stop_stream_and_wait_inner(false, timeout)
+    }
+
+    pub fn stop_failed_stream_and_wait(&self, timeout: Duration) -> (u64, StopOutcome) {
+        self.stop_stream_and_wait_inner(true, timeout)
+    }
+
+    fn stop_stream_and_wait_inner(
+        &self,
+        preserve_model_status: bool,
+        timeout: Duration,
+    ) -> (u64, StopOutcome) {
+        match self.stop_stream_inner(preserve_model_status) {
+            StopDispatch::Sent(request_id) => {
+                let mut outcome = self.wait_for_stop(request_id, timeout);
+                if outcome == StopOutcome::TimedOut {
+                    if let Ok(mut guard) = self.handle.lock() {
+                        if guard
+                            .as_mut()
+                            .is_some_and(|h| matches!(h.child.try_wait(), Ok(Some(_))))
+                        {
+                            outcome = StopOutcome::ProcessExited;
+                        }
+                    }
+                }
+                (request_id, outcome)
+            }
+            StopDispatch::Done(request_id, outcome) => (request_id, outcome),
+        }
+    }
+
+    pub fn is_child_alive(&self) -> bool {
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.as_mut() {
+                return matches!(h.child.try_wait(), Ok(None));
+            }
+        }
+        false
+    }
+
+    fn is_process_confirmed_exited(
+        &self,
+        expected_pid: Option<u32>,
+        eof_pid: Option<u32>,
+    ) -> bool {
+        let Some(pid) = expected_pid else {
+            return false;
+        };
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.as_mut() {
+                if h.child.id() == pid {
+                    return matches!(h.child.try_wait(), Ok(Some(_)));
+                }
+            }
+        }
+        eof_pid == Some(pid)
+    }
+
+    pub fn wait_for_stop(&self, request_id: u64, timeout: Duration) -> StopOutcome {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.telemetry.lock() else {
+            return StopOutcome::TimedOut;
+        };
+        let expected_pid = guard.process_id;
+        loop {
+            if guard.stop_ack_request_id >= request_id {
+                return StopOutcome::Confirmed;
+            }
+            if expected_pid.is_some()
+                && guard.process_exited_for_pid == expected_pid
+                && self.is_process_confirmed_exited(expected_pid, guard.process_exited_for_pid)
+            {
+                return StopOutcome::ProcessExited;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return StopOutcome::TimedOut;
+            };
+            if remaining.is_zero() {
+                return StopOutcome::TimedOut;
+            }
+            let Ok((next, wait_res)) = self.stop_cv.wait_timeout(guard, remaining) else {
+                return StopOutcome::TimedOut;
+            };
+            guard = next;
+            if guard.stop_ack_request_id >= request_id {
+                return StopOutcome::Confirmed;
+            }
+            if expected_pid.is_some()
+                && guard.process_exited_for_pid == expected_pid
+                && self.is_process_confirmed_exited(expected_pid, guard.process_exited_for_pid)
+            {
+                return StopOutcome::ProcessExited;
+            }
+            if wait_res.timed_out() {
+                return StopOutcome::TimedOut;
+            }
+        }
     }
 
     pub fn clear_model_failure(&self) {
@@ -683,9 +852,11 @@ impl EngineBridge {
         }
     }
 
-    fn stop_stream_inner(&self, preserve_model_status: bool) {
+    fn stop_stream_inner(&self, preserve_model_status: bool) -> StopDispatch {
         let request_id = {
-            let Ok(mut t) = self.telemetry.lock() else { return };
+            let Ok(mut t) = self.telemetry.lock() else {
+                return StopDispatch::Done(0, StopOutcome::WriteFailed);
+            };
             t.request_id += 1;
             t.sfx_playback_id += 1;
             t.running = false;
@@ -703,9 +874,40 @@ impl EngineBridge {
             }
             t.request_id
         };
-        if let Ok(mut guard) = self.handle.lock() {
-            if let Some(handle) = guard.as_mut() {
-                let _ = Self::write_command(handle, json!({ "cmd": "stop", "request_id": request_id }));
+        let Ok(mut guard) = self.handle.lock() else {
+            return StopDispatch::Done(request_id, StopOutcome::WriteFailed);
+        };
+        let Some(handle) = guard.as_mut() else {
+            return StopDispatch::Done(request_id, StopOutcome::NoProcess);
+        };
+        let pid = handle.child.id();
+        match handle.child.try_wait() {
+            Ok(Some(_)) => {
+                if let Ok(mut t) = self.telemetry.lock() {
+                    if t.process_id == Some(pid) {
+                        t.process_exited_for_pid = Some(pid);
+                    }
+                }
+                return StopDispatch::Done(request_id, StopOutcome::ProcessExited);
+            }
+            Err(_) => {
+                return StopDispatch::Done(request_id, StopOutcome::WriteFailed);
+            }
+            Ok(None) => {}
+        }
+        match Self::write_command(handle, json!({ "cmd": "stop", "request_id": request_id })) {
+            Ok(()) => StopDispatch::Sent(request_id),
+            Err(_) => {
+                if matches!(handle.child.try_wait(), Ok(Some(_))) {
+                    if let Ok(mut t) = self.telemetry.lock() {
+                        if t.process_id == Some(pid) {
+                            t.process_exited_for_pid = Some(pid);
+                        }
+                    }
+                    StopDispatch::Done(request_id, StopOutcome::ProcessExited)
+                } else {
+                    StopDispatch::Done(request_id, StopOutcome::WriteFailed)
+                }
             }
         }
     }
@@ -713,7 +915,21 @@ impl EngineBridge {
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.handle.lock() {
             if let Some(mut h) = guard.take() {
-                let _ = Self::write_command(&mut h, json!({ "cmd": "quit" }));
+                let sent = Self::write_command(&mut h, json!({ "cmd": "quit" })).is_ok();
+                if sent {
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    loop {
+                        match h.child.try_wait() {
+                            Ok(Some(_)) | Err(_) => return,
+                            Ok(None) => {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                }
                 let _ = h.child.kill();
                 let _ = h.child.wait();
             }
@@ -867,5 +1083,135 @@ mod tests {
         assert!(EngineBridge::check_venv_home_valid(&venv_py).is_ok());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wait_for_stop_wakes_only_on_strict_stopped_ack_or_eof() {
+        let bridge = Arc::new(EngineBridge::new());
+        {
+            let mut t = bridge.telemetry.lock().unwrap();
+            t.process_id = Some(99);
+            t.request_id = 5;
+            t.running = true;
+        }
+        // Must ignore request_id: null and stopped_ack: false
+        EngineBridge::apply_event_notifying(
+            &bridge.telemetry,
+            Some(&bridge.stop_cv),
+            99,
+            &json!({"type": "state", "request_id": null, "running": false, "stopped_ack": true}),
+        );
+        assert_eq!(bridge.telemetry.lock().unwrap().stop_ack_request_id(), 0);
+        EngineBridge::apply_event_notifying(
+            &bridge.telemetry,
+            Some(&bridge.stop_cv),
+            99,
+            &json!({"type": "state", "request_id": 5, "running": false, "stopped_ack": false}),
+        );
+        assert_eq!(bridge.telemetry.lock().unwrap().stop_ack_request_id(), 0);
+        EngineBridge::apply_event_notifying(
+            &bridge.telemetry,
+            Some(&bridge.stop_cv),
+            99,
+            &json!({"type": "state", "request_id": 5, "running": false}),
+        );
+        assert_eq!(bridge.telemetry.lock().unwrap().stop_ack_request_id(), 0);
+
+        let telemetry = Arc::clone(&bridge.telemetry);
+        let stop_cv = Arc::clone(&bridge.stop_cv);
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            EngineBridge::apply_event_notifying(
+                &telemetry,
+                Some(&stop_cv),
+                99,
+                &json!({"type": "state", "request_id": 5, "running": false, "stopped_ack": true}),
+            );
+        });
+
+        let started = Instant::now();
+        let outcome = bridge.wait_for_stop(5, Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        notifier.join().unwrap();
+
+        assert_eq!(outcome, StopOutcome::Confirmed);
+        assert!(elapsed < Duration::from_millis(350));
+        assert_eq!(bridge.telemetry.lock().unwrap().stop_ack_request_id(), 5);
+    }
+
+    #[test]
+    fn error_seq_increments_on_sfx_failed_error_and_eof() {
+        let telemetry = Arc::new(Mutex::new(EngineTelemetry {
+            process_id: Some(77),
+            request_id: 3,
+            sfx_playback_id: 10,
+            running: true,
+            connected: true,
+            ..EngineTelemetry::default()
+        }));
+
+        // 1. sfx_failed increments error_seq even for repeated identical messages
+        EngineBridge::apply_event(
+            &telemetry,
+            77,
+            &json!({"type": "sfx_failed", "sfx_playback_id": 10, "message": "Decode failed"}),
+        );
+        {
+            let t = telemetry.lock().unwrap();
+            assert_eq!(t.error_seq, 1);
+            assert_eq!(t.last_error.as_deref(), Some("Decode failed"));
+            assert!(t.sfx_finished);
+        }
+
+        // 2. error event increments error_seq
+        EngineBridge::apply_event(
+            &telemetry,
+            77,
+            &json!({"type": "error", "request_id": 3, "message": "Decode failed"}),
+        );
+        {
+            let t = telemetry.lock().unwrap();
+            assert_eq!(t.error_seq, 2);
+            assert_eq!(t.last_error.as_deref(), Some("Decode failed"));
+        }
+
+        // 3. Unexpected EOF while in use increments error_seq when last_error was cleared
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.last_error = None;
+            t.running = true;
+        }
+        let cv = Condvar::new();
+        EngineBridge::handle_stdout_eof(&telemetry, Some(&cv), 77);
+        {
+            let t = telemetry.lock().unwrap();
+            assert_eq!(t.error_seq, 3);
+            assert!(t.last_error.is_some());
+            assert_eq!(t.process_exited_for_pid, Some(77));
+            assert_eq!(t.stop_ack_request_id(), 0);
+        }
+    }
+
+    #[test]
+    fn wait_for_stop_returns_process_exited_on_eof_and_no_process_when_unspawned() {
+        let bridge = Arc::new(EngineBridge::new());
+        let (_req, outcome) = bridge.stop_stream_and_wait(Duration::from_millis(50));
+        assert_eq!(outcome, StopOutcome::NoProcess);
+
+        {
+            let mut t = bridge.telemetry.lock().unwrap();
+            t.process_id = Some(88);
+            t.request_id = 4;
+            t.running = true;
+        }
+        let telemetry = Arc::clone(&bridge.telemetry);
+        let stop_cv = Arc::clone(&bridge.stop_cv);
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            EngineBridge::handle_stdout_eof(&telemetry, Some(&stop_cv), 88);
+        });
+        let outcome = bridge.wait_for_stop(4, Duration::from_millis(500));
+        notifier.join().unwrap();
+        assert_eq!(outcome, StopOutcome::ProcessExited);
     }
 }

@@ -38,6 +38,7 @@ os.environ.setdefault("MIOPEN_LOG_LEVEL", "0")
 os.environ.setdefault("MIOPEN_ENABLE_LOGGING", "0")
 os.environ.setdefault("DISABLE_ADDMM_CUDA_LT", "1")
 os.environ.setdefault("AMD_COMGR_CACHE", "0")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:64")
 
 # Ensure UTF-8 stdio on Chinese/non-UTF8 Windows locales before anything reads/writes
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -241,6 +242,77 @@ def _read_model_vram_mb() -> float:
 _MODEL_LOCK = threading.Lock()
 
 
+class _StreamResampler:
+    """Stateful streaming resampler backed by soxr.ResampleStream with fallback."""
+
+    def __init__(self, src_sr: int, dst_sr: int, fallback=None):
+        self.src_sr = int(src_sr)
+        self.dst_sr = int(dst_sr)
+        self._fallback = fallback
+        self._stream = None
+        self._discontinuity = False
+        self._init_stream()
+
+    def _init_stream(self) -> None:
+        self._stream = None
+        if self.src_sr != self.dst_sr and _soxr is not None:
+            try:
+                self._stream = _soxr.ResampleStream(
+                    self.src_sr, self.dst_sr, 1, dtype="float32", quality="LQ"
+                )
+            except Exception:
+                self._stream = None
+
+    def consume_discontinuity(self) -> bool:
+        flag = self._discontinuity
+        self._discontinuity = False
+        return flag
+
+    def reset(self) -> None:
+        self._discontinuity = False
+        if self._stream is not None:
+            try:
+                self._stream.clear()
+                return
+            except Exception:
+                pass
+        self._init_stream()
+
+    def flush(self) -> np.ndarray:
+        if self.src_sr == self.dst_sr or self._stream is None:
+            return np.empty(0, dtype=np.float32)
+        try:
+            out = self._stream.resample_chunk(np.empty(0, dtype=np.float32), last=True)
+            self.reset()
+            return np.asarray(out, dtype=np.float32).reshape(-1)
+        except Exception:
+            self._stream = None
+            self._discontinuity = True
+            return np.empty(0, dtype=np.float32)
+
+    def process(self, data: np.ndarray) -> np.ndarray:
+        if data is None or data.size == 0:
+            return np.empty(0, dtype=np.float32)
+        if self.src_sr == self.dst_sr:
+            return np.asarray(data, dtype=np.float32)
+        arr = np.ascontiguousarray(data, dtype=np.float32)
+        if self._stream is not None:
+            try:
+                out = self._stream.resample_chunk(arr, last=False)
+                return np.asarray(out, dtype=np.float32).reshape(-1)
+            except Exception:
+                self._stream = None
+                self._discontinuity = True
+        if self._fallback is not None:
+            return self._fallback(arr, self.src_sr, self.dst_sr)
+        n = int(round(arr.size * self.dst_sr / float(self.src_sr)))
+        if n <= 0:
+            return np.empty(0, dtype=np.float32)
+        x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n, endpoint=False)
+        return np.interp(x_new, x_old, arr).astype(np.float32)
+
+
 class VoiceWorker:
     """Process captured blocks and publish them in order to the playback FIFOs."""
 
@@ -249,15 +321,27 @@ class VoiceWorker:
         self.model_options = model_options
         self.import_error = import_error
         self.stopped = threading.Event()
-        self.inputs = queue.Queue(maxsize=2)
         self.sequence = 0
         self.block_size = engine._block_frame
         self.input_rate = engine._input_sr
         self.output_rate = engine._output_sr
         self.monitor_rate = engine._mon_sr
+        if self.input_rate == TARGET_SR:
+            queue_size = 2
+        else:
+            in_block = getattr(engine, "_input_block", None)
+            cb_frames = in_block if in_block else max(256, round(self.input_rate * 0.02))
+            block_sec = self.block_size / float(TARGET_SR)
+            cb_sec = cb_frames / float(self.input_rate)
+            queue_size = max(2, math.ceil(block_sec / cb_sec) * 2)
+        self.inputs = queue.Queue(maxsize=queue_size)
         self.output = engine._out_buf
         self.monitor = engine._mon_buf
         self.gate = engine._gate
+        self._in_resampler = _StreamResampler(self.input_rate, TARGET_SR, engine._resample)
+        self._out_resampler = _StreamResampler(TARGET_SR, self.output_rate, engine._resample)
+        self._mon_resampler = _StreamResampler(TARGET_SR, self.monitor_rate, engine._resample)
+        self._in_residual = np.empty(0, dtype=np.float32)
         self.last_metrics = 0.0
         self.vram_mb = 0.0
         self.thread = threading.Thread(target=self.run, daemon=True, name="easy-rvc-voice")
@@ -376,12 +460,21 @@ class VoiceWorker:
             "type": "model_progress", "stage": "failed", "message": detail,
         })
 
+    def _reset_resamplers(self) -> None:
+        self._in_resampler.reset()
+        self._in_residual = np.empty(0, dtype=np.float32)
+        self._out_resampler.reset()
+        self._mon_resampler.reset()
+
     def process_inputs(self, vc):
         engine = self.engine
         last_sequence = None
         last_rate = None
         rms_db, gated, perf_ms = -90.0, True, 0.0
         converter_active = False
+        voice_was_enabled = False
+        output_active = False
+        mon_active = False
         while not self.stopped.is_set():
             rate = engine.effective_index_rate
             if vc is not None and rate != last_rate:
@@ -395,57 +488,152 @@ class VoiceWorker:
             if self.stopped.is_set():
                 break
 
-            mono = data[:, 0] if data.shape[1] == 1 else data.mean(axis=1)
-            audio = engine._resample(mono, self.input_rate, TARGET_SR)
-            audio = audio[: self.block_size]
-            if audio.size < self.block_size:
-                audio = np.pad(audio, (0, self.block_size - audio.size))
-            audio_16k = engine._resample(audio, TARGET_SR, 16000)
-            allowed, rms_db = self.gate.check(audio_16k)
-            gated = not allowed
-            voice = None
-            if engine.voice_enabled and vc is not None:
-                if overflow or (last_sequence is not None and sequence != last_sequence + 1):
+            discontinuity = overflow or (last_sequence is not None and sequence != last_sequence + 1)
+            if discontinuity:
+                self._reset_resamplers()
+                output_active = False
+                mon_active = False
+                if vc is not None and (engine.voice_enabled or converter_active):
                     vc.reset()
-                start = time.perf_counter()
-                if allowed:
-                    voice, _ = vc.process_audio(
-                        audio, f0_up_key=engine.pitch, index_rate=rate, protect=0.33
-                    )
-                    perf_ms = (time.perf_counter() - start) * 1000
-                    if not np.isfinite(voice).all():
-                        raise RuntimeError("变声输出包含无效采样")
-                else:
-                    voice = vc.process_silence(self.block_size)
-                converter_active = True
-                self.vram_mb = _read_model_vram_mb()
-            else:
-                perf_ms = 0.0
-                if converter_active:
-                    vc.reset()
-                    converter_active = False
-                if engine.voice_enabled and self.model_options is None and allowed:
-                    voice = audio
-            last_sequence = sequence
 
-            # Avoid playing a late result after several newer blocks arrived.
-            if self.sequence - sequence > self.inputs.maxsize:
-                if converter_active:
-                    vc.reset()
+            mono = data[:, 0] if data.shape[1] == 1 else data.mean(axis=1)
+            if self.input_rate == TARGET_SR:
+                audio = np.asarray(mono, dtype=np.float32)[: self.block_size]
+                if audio.size < self.block_size:
+                    audio = np.pad(audio, (0, self.block_size - audio.size))
+                chunks = (audio,)
+            else:
+                resampled = self._in_resampler.process(mono)
+                if self._in_resampler.consume_discontinuity():
+                    self._in_residual = np.empty(0, dtype=np.float32)
+                    if vc is not None and (engine.voice_enabled or converter_active):
+                        vc.reset()
+                if self._in_residual.size:
+                    buf = np.concatenate((self._in_residual, resampled))
+                else:
+                    buf = resampled
+                chunks = []
+                offset = 0
+                while buf.size - offset >= self.block_size:
+                    chunks.append(buf[offset : offset + self.block_size])
+                    offset += self.block_size
+                self._in_residual = (
+                    buf[offset:].copy() if offset < buf.size else np.empty(0, dtype=np.float32)
+                )
+
+            last_sequence = sequence
+            if not chunks:
+                self.emit_metrics(rms_db, gated, perf_ms)
                 continue
-            if not self.stopped.is_set() and engine.voice_enabled and voice is not None:
-                self.output.write(engine._resample(voice, TARGET_SR, self.output_rate))
-                if engine.monitor_enabled and engine._mon_stream is not None:
-                    self.monitor.write(engine._resample(voice, TARGET_SR, self.monitor_rate))
+
+            for audio in chunks:
+                if self.stopped.is_set():
+                    break
+                audio_16k = engine._resample(audio, TARGET_SR, 16000)
+                allowed, rms_db = self.gate.check(audio_16k)
+                gated = not allowed
+                voice = None
+                if engine.voice_enabled and vc is not None:
+                    voice_was_enabled = True
+                    if allowed:
+                        start = time.perf_counter()
+                        voice, _ = vc.process_audio(
+                            audio, f0_up_key=engine.pitch, index_rate=rate, protect=0.33
+                        )
+                        perf_ms = (time.perf_counter() - start) * 1000
+                        if not np.isfinite(voice).all():
+                            raise RuntimeError("变声输出包含无效采样")
+                    else:
+                        had_tail = getattr(vc, "_tail_remaining", 0) > 0
+                        tail_audio = vc.process_silence(self.block_size)
+                        if had_tail:
+                            voice = tail_audio
+                    converter_active = True
+                    self.vram_mb = _read_model_vram_mb()
+                else:
+                    perf_ms = 0.0
+                    if converter_active:
+                        vc.reset()
+                        converter_active = False
+                        self._reset_resamplers()
+                        output_active = False
+                        mon_active = False
+                    if not engine.voice_enabled and voice_was_enabled:
+                        self._reset_resamplers()
+                        output_active = False
+                        mon_active = False
+                        voice_was_enabled = False
+                    if engine.voice_enabled and self.model_options is None:
+                        voice_was_enabled = True
+                        if allowed:
+                            voice = audio
+
+                # Avoid playing a late result after several newer blocks arrived.
+                if self.sequence - sequence > self.inputs.maxsize:
+                    if converter_active:
+                        vc.reset()
+                    if output_active:
+                        self._out_resampler.reset()
+                        output_active = False
+                    if mon_active:
+                        self._mon_resampler.reset()
+                        mon_active = False
+                    break
+                if not self.stopped.is_set() and engine.voice_enabled and voice is not None:
+                    self.output.write(self._out_resampler.process(voice))
+                    output_active = True
+                    if engine.monitor_enabled and engine._mon_stream is not None:
+                        self.monitor.write(self._mon_resampler.process(voice))
+                        mon_active = True
+                    elif mon_active:
+                        self._mon_resampler.reset()
+                        mon_active = False
+                elif not self.stopped.is_set() and engine.voice_enabled:
+                    if output_active:
+                        tail = self._out_resampler.flush()
+                        if tail.size:
+                            self.output.write(tail)
+                        output_active = False
+                    if mon_active:
+                        if engine.monitor_enabled and engine._mon_stream is not None:
+                            tail = self._mon_resampler.flush()
+                            if tail.size:
+                                self.monitor.write(tail)
+                        else:
+                            self._mon_resampler.reset()
+                        mon_active = False
+                else:
+                    if output_active:
+                        self._out_resampler.reset()
+                        output_active = False
+                    if mon_active:
+                        self._mon_resampler.reset()
+                        mon_active = False
             self.emit_metrics(rms_db, gated, perf_ms)
+
+    @staticmethod
+    def _is_stream_active(stream) -> bool:
+        if stream is None:
+            return False
+        try:
+            return bool(stream.active)
+        except Exception:
+            return False
 
     def emit_metrics(self, rms_db, gated, perf_ms):
         now = time.monotonic()
         if now - self.last_metrics < 0.05:
             return
         self.last_metrics = now
-        playback_id, path = self.engine.soundpad.playback_state()
-        self.engine.worker_event(self, {
+        engine = self.engine
+        playback_id, path = engine.soundpad.playback_state()
+        if path is not None:
+            if not self._is_stream_active(engine._mon_stream):
+                engine.soundpad.finish_track(monitor=True, playback_id=playback_id)
+            if engine._out_stream is not None and not self._is_stream_active(engine._out_stream):
+                engine.soundpad.finish_track(monitor=False, playback_id=playback_id)
+            playback_id, path = engine.soundpad.playback_state()
+        engine.worker_event(self, {
             "type": "metrics", "rms_db": round(rms_db, 1), "gated": gated,
             "latency_ms": round(perf_ms, 1), "model_vram_mb": self.vram_mb,
             "sfx_playing": path is not None, "sfx_path": path, "sfx_playback_id": playback_id,
@@ -481,6 +669,7 @@ class RealtimeAudioEngine:
         self._output_channels = 1
         self._mon_sr = TARGET_SR
         self._block_frame = int(TARGET_SR * 0.28)
+        self._input_block = self._block_frame
 
     @property
     def effective_index_rate(self):
@@ -510,7 +699,7 @@ class RealtimeAudioEngine:
         return np.interp(x_new, x_old, data).astype(np.float32)
 
     def start(self, cfg: dict) -> None:
-        self.stop()
+        self.stop(emit_state=False)
         self._request_id = cfg.get("request_id")
         if cfg.get("model_path"):
             self.stream_event({"type": "model_progress", "stage": "preparing"})
@@ -606,8 +795,13 @@ class RealtimeAudioEngine:
             except Exception as error:
                 import_error = error
 
+        self._input_block = (
+            self._block_frame
+            if self._input_sr == TARGET_SR
+            else max(256, round(self._input_sr * 0.02))
+        )
         if in_info is not None:
-            in_block = max(256, round(self._block_frame * self._input_sr / TARGET_SR))
+            in_block = self._input_block
             self._in_stream = sd.InputStream(
                 device=input_idx,
                 channels=min(2, int(in_info["max_input_channels"])),
@@ -653,7 +847,7 @@ class RealtimeAudioEngine:
                 log(f"自听设备打开失败：{error}")
 
         if self._out_stream is None and self._mon_stream is None:
-            self.stop()
+            self.stop(emit_state=False)
             raise RuntimeError("未找到可用的本地播放设备，请检查耳机或扬声器。")
 
         worker = VoiceWorker(self, model_options, import_error)
@@ -754,7 +948,7 @@ class RealtimeAudioEngine:
         if "sfx_monitor" in cfg:
             self.soundpad.monitor_enabled = bool(cfg["sfx_monitor"])
 
-    def stop(self, request_id=None) -> None:
+    def stop(self, request_id=None, *, emit_state=True) -> None:
         with self._state_lock:
             if request_id is not None:
                 self._request_id = request_id
@@ -773,15 +967,17 @@ class RealtimeAudioEngine:
         self.soundpad.stop()
         self._out_buf.clear()
         self._mon_buf.clear()
-        self.stream_event(
-            {
-                "type": "state",
-                "running": False,
-                "rvc_ready": False,
-                "model_vram_mb": 0.0,
-                "message": "音频引擎已停止",
-            }
-        )
+        if emit_state:
+            self.stream_event(
+                {
+                    "type": "state",
+                    "running": False,
+                    "rvc_ready": False,
+                    "stopped_ack": request_id is not None,
+                    "model_vram_mb": 0.0,
+                    "message": "音频引擎已停止",
+                }
+            )
 
 
 def detect_hardware() -> dict:
@@ -843,12 +1039,7 @@ def main() -> None:
                     engine.start(msg)
                 except Exception as err:
                     engine.stop()
-                    if msg.get("model_path"):
-                        engine.stream_event({
-                            "type": "model_progress", "stage": "failed", "message": str(err),
-                        })
-                    else:
-                        engine.stream_event({"type": "error", "message": str(err)})
+                    engine.stream_event({"type": "error", "message": str(err)})
             elif cmd == "update":
                 engine.update(msg)
             elif cmd == "stop":

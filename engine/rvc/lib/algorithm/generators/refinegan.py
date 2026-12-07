@@ -261,7 +261,7 @@ class SineGenerator(nn.Module):
             sine_waves = sine_waves * uv + noise
 
         # merge with grad
-        return self.merge(sine_waves)
+        return self.merge(sine_waves.to(dtype=self.merge[0].weight.dtype))
 
 
 class RefineGANGenerator(nn.Module):
@@ -383,26 +383,28 @@ class RefineGANGenerator(nn.Module):
     def forward(self, mel: torch.Tensor, f0: torch.Tensor, g: torch.Tensor = None):
         f0_size = mel.shape[-1]
         # change f0 helper to full size
-        f0 = F.interpolate(f0.unsqueeze(1), size=f0_size * self.upp, mode="linear")
+        f0 = F.interpolate(
+            f0.float().unsqueeze(1), size=f0_size * self.upp, mode="linear"
+        )
         # get f0 turned into sines harmonics
         har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
         # prepare for fusion to mel
-        x = self.pre_conv(har_source)
+        x = self.pre_conv(har_source.to(dtype=self.pre_conv.weight.dtype))
         # downsampled/upchanneled versions for each upscale
         downs = []
         for block, (old_size, new_size) in zip(self.downsample_blocks, self.df0):
             x = F.leaky_relu(x, self.leaky_relu_slope)
             downs.append(x)
-            # attempt to cancel spectral aliasing
+            # attempt to cancel spectral aliasing (Kaiser beta=14.77 overflows FP16 I0)
             x = torchaudio.functional.resample(
-                x.contiguous(),
+                x.contiguous().float(),
                 orig_freq=int(f0_size * old_size),
                 new_freq=int(f0_size * new_size),
                 lowpass_filter_width=64,
                 rolloff=0.9475937167399596,
                 resampling_method="sinc_interp_kaiser",
                 beta=14.769656459379492,
-            )
+            ).to(dtype=mel.dtype)
             x = block(x)
 
         # expanding spectrogram from 192 to 256 channels

@@ -168,7 +168,20 @@ impl EasyRvcApp {
                                     .text_color(sp.text_primary)
                                     .child(format!("{vol_pct}%")),
                             ),
-                    )
+                    ),
+            )
+            .children(
+                (self.soundpad_app.is_some()
+                    && self.soundpad_app_output == Some(SoundpadOutput::Mic))
+                .then(|| {
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(sp.text_secondary)
+                        .child(s.t(
+                            "「仅麦克风」模式下应用音频直通虚拟麦克风，请在目标应用内直接调节音量。",
+                            "In Microphone Only mode, app audio routes directly to the virtual mic. Adjust volume inside the target app.",
+                        ))
+                }),
             )
             .child(hairline(sp))
             .child(self.render_soundpad_app_source(s, sp, inner_w, cx));

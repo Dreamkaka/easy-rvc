@@ -1,10 +1,7 @@
-import os
-import re
-import unicodedata
-from pathlib import Path
-
 import logging
+import os
 import warnings
+from pathlib import Path
 
 # Remove this to see warnings about transformers models
 warnings.filterwarnings("ignore")
@@ -30,7 +27,7 @@ def get_hubert_model_class():
 
         if import_utils.is_torchvision_available():
             try:
-                import torchvision
+                import torchvision  # noqa: F401
             except (ImportError, OSError, RuntimeError) as error:
                 logging.getLogger(__name__).warning(
                     "Ignoring unavailable optional torchvision for HuBERT: %s", error
@@ -78,127 +75,6 @@ class HubertModelWithFinalProj(metaclass=_HubertModelMeta):
         return real_cls.from_pretrained(*args, **kwargs)
 
 
-def load_audio_16k(file):
-    import librosa
-
-    # this is used by f0 and feature extractions that load preprocessed 16k files, so there's no need to resample
-    try:
-        audio, sr = librosa.load(file, sr=16000)
-    except Exception as error:
-        raise RuntimeError(f"An error occurred loading the audio: {error}")
-
-    return audio.flatten()
-
-
-def load_audio(file, sample_rate):
-    import soundfile as sf
-
-    try:
-        file = file.strip(" ").strip('"').strip("\n").strip('"').strip(" ")
-        audio, sr = sf.read(file)
-        if len(audio.shape) > 1:
-            import librosa
-
-            audio = librosa.to_mono(audio.T)
-        if sr != sample_rate:
-            import librosa
-
-            audio = librosa.resample(
-                audio, orig_sr=sr, target_sr=sample_rate, res_type="soxr_vhq"
-            )
-    except Exception as error:
-        raise RuntimeError(f"An error occurred loading the audio: {error}")
-
-    return audio.flatten()
-
-
-def load_audio_ta(file, sample_rate):
-    import numpy as np
-    import soundfile as sf
-
-    try:
-        file = file.strip(" ").strip('"').strip("\n").strip('"').strip(" ")
-        audio, sr = sf.read(file)
-        audio = np.asarray(audio, dtype=np.float32)
-        if len(audio.shape) > 1:
-            import librosa
-
-            audio = librosa.to_mono(audio.T)
-        if sr != sample_rate:
-            import torch
-            import torchaudio
-
-            transform = torchaudio.transforms.Resample(
-                orig_freq=sr,
-                new_freq=sample_rate,
-                lowpass_filter_width=128,
-            )
-            audio = torch.from_numpy(audio).unsqueeze(0)
-            audio = transform(audio).squeeze(0).contiguous().numpy()
-
-    except Exception as error:
-        raise RuntimeError(f"An error occurred loading the audio: {error}")
-
-    return audio
-
-
-def load_audio_infer(
-    file,
-    sample_rate,
-    **kwargs,
-):
-    import numpy as np
-    import soundfile as sf
-
-    formant_shifting = kwargs.get("formant_shifting", False)
-    try:
-        file = file.strip(" ").strip('"').strip("\n").strip('"').strip(" ")
-        if not os.path.isfile(file):
-            raise FileNotFoundError(f"File not found: {file}")
-        audio, sr = sf.read(file)
-        if len(audio.shape) > 1:
-            import librosa
-
-            audio = librosa.to_mono(audio.T)
-        if (
-            kwargs.get("cleanup_mode", "off") != "off"
-            and kwargs.get("cleanup_stage", "input") == "input"
-        ):
-            from rvc.lib.tools.audio_cleanup import cleanup_audio
-
-            audio = cleanup_audio(
-                audio, sr, kwargs["cleanup_mode"], kwargs.get("cleanup_strength", 12)
-            )
-        if sr != sample_rate:
-            import librosa
-
-            audio = librosa.resample(
-                audio, orig_sr=sr, target_sr=sample_rate, res_type="soxr_vhq"
-            )
-        if formant_shifting:
-            formant_qfrency = kwargs.get("formant_qfrency", 1.0)
-            formant_timbre = kwargs.get("formant_timbre", 1.0)
-
-            from rvc.lib.tools.formant import FormantShifter
-
-            audio = FormantShifter(sample_rate).process_file(
-                audio,
-                quefrency=formant_qfrency,
-                timbre=formant_timbre,
-            )
-    except Exception as error:
-        raise RuntimeError(f"An error occurred loading the audio: {error}")
-    return np.array(audio).flatten()
-
-
-def format_title(title):
-    formatted_title = unicodedata.normalize("NFC", title)
-    formatted_title = re.sub(r"[\u2500-\u257F]+", "", formatted_title)
-    formatted_title = re.sub(r"[^\w\s.-]", "", formatted_title, flags=re.UNICODE)
-    formatted_title = re.sub(r"\s+", "_", formatted_title)
-    return formatted_title
-
-
 def load_embedding(
     embedder_model, custom_embedder=None, progress_cb=None, cancel_event=None
 ):
@@ -222,7 +98,12 @@ def load_embedding(
     }
     if embedder_model not in folders:
         raise ValueError(f"Unknown voice embedder: {embedder_model}")
-    bundled_folder = Path(__file__).resolve().parents[1] / "models" / "embedders" / folders[embedder_model]
+    bundled_folder = (
+        Path(__file__).resolve().parents[1]
+        / "models"
+        / "embedders"
+        / folders[embedder_model]
+    )
     bundled_ready = all(
         (bundled_folder / name).is_file() and (bundled_folder / name).stat().st_size > 0
         for name in ("config.json", "pytorch_model.bin")

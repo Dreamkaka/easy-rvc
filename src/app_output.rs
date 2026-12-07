@@ -111,8 +111,7 @@ pub fn capture_output_route(pid: u32, endpoint_id: &str) -> Result<AppOutputBack
     for (slot, role) in previous.iter_mut().zip(ROLES) {
         *slot = policy.get(pid, role)?;
     }
-    let device =
-        format!(r"\\?\SWD#MMDEVAPI#{endpoint_id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}");
+    let device = super::format_render_device_id(endpoint_id);
     Ok(AppOutputBackup {
         pid,
         executable,
@@ -127,14 +126,72 @@ pub fn apply_output_route(backup: &AppOutputBackup) -> Result<(), String> {
     }
     let _apartment = Apartment::enter();
     let policy = Policy::new()?;
+    let mut pre_call: [Option<String>; 3] = [None, None, None];
+    for (slot, role) in pre_call.iter_mut().zip(ROLES) {
+        *slot = policy.get(backup.pid, role)?;
+    }
+    let mut applied_count = 0usize;
     for role in ROLES {
-        policy.set(backup.pid, role, Some(&backup.device))?;
+        if let Err(err) = policy.set(backup.pid, role, Some(&backup.device)) {
+            let mut rollback_err: Option<String> = None;
+            for rollback_idx in 0..applied_count {
+                let rollback_role = ROLES[rollback_idx];
+                match policy.get(backup.pid, rollback_role) {
+                    Ok(current)
+                        if current
+                            .as_deref()
+                            .is_some_and(|d| d.eq_ignore_ascii_case(&backup.device)) =>
+                    {
+                        if let Err(rb_err) = policy.set(
+                            backup.pid,
+                            rollback_role,
+                            pre_call[rollback_idx].as_deref(),
+                        ) {
+                            rollback_err = Some(rb_err);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(rb_err) => {
+                        rollback_err = Some(rb_err);
+                    }
+                }
+            }
+            return match rollback_err {
+                Some(rb_err) => Err(format!("{err}。回滚部分已修改的音频角色失败：{rb_err}")),
+                None => Err(err),
+            };
+        }
+        applied_count += 1;
     }
     Ok(())
 }
 
+pub fn reapply_output_route(backup: &AppOutputBackup) -> Result<(), String> {
+    apply_output_route(backup)
+}
+
+pub fn is_routed_to(pid: u32, endpoint_id: &str) -> Result<bool, String> {
+    if !super::is_process_alive(pid) {
+        return Ok(false);
+    }
+    let expected = super::format_render_device_id(endpoint_id);
+    let _apartment = Apartment::enter();
+    let policy = Policy::new()?;
+    for role in ROLES {
+        let current = policy.get(pid, role)?;
+        if !current
+            .as_deref()
+            .is_some_and(|device| device.eq_ignore_ascii_case(&expected))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn matches_executable(pid: u32, executable: &str) -> bool {
-    process_path(pid).is_ok_and(|path| path.eq_ignore_ascii_case(executable))
+    super::is_process_alive(pid)
+        && process_path(pid).is_ok_and(|path| path.eq_ignore_ascii_case(executable))
 }
 
 fn replacement_pid(executable: &str) -> Option<u32> {

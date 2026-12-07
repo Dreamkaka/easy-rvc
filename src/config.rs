@@ -1,5 +1,5 @@
 use crate::app_audio::{self, AppOutputBackup};
-use crate::i18n::LanguageSetting;
+use crate::i18n::{LanguageSetting, Strings};
 use crate::scanner::SoundClip;
 use crate::ui::theme::ThemeMode;
 use crate::win_audio::{self, MicRouteBackup};
@@ -86,6 +86,91 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn soundpad_output_defaults_and_roundtrips_via_serde() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.soundpad_output, SoundpadOutput::Speakers);
+
+        for (mode, expected) in [
+            (SoundpadOutput::SpeakersAndMic, "\"speakers_and_mic\""),
+            (SoundpadOutput::Speakers, "\"speakers\""),
+            (SoundpadOutput::Mic, "\"mic\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: SoundpadOutput = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+        assert!(SoundpadOutput::SpeakersAndMic.sends_to_mic());
+        assert!(SoundpadOutput::SpeakersAndMic.plays_locally());
+        assert!(!SoundpadOutput::Speakers.sends_to_mic());
+        assert!(SoundpadOutput::Speakers.plays_locally());
+        assert!(SoundpadOutput::Mic.sends_to_mic());
+        assert!(!SoundpadOutput::Mic.plays_locally());
+    }
+
+    #[test]
+    fn switch_without_backup_only_clears_matching_process_and_endpoint() {
+        let backup = AppOutputBackup::new_for_test(
+            4242,
+            "C:\\Apps\\Music\\player.exe",
+            "{0.0.0.00000000}.{cable-id}",
+        );
+        // Same process + same rescued cable endpoint -> clear
+        assert!(should_clear_app_output_backup(
+            &backup,
+            4242,
+            "c:\\apps\\music\\PLAYER.EXE",
+            Some("{0.0.0.00000000}.{CABLE-ID}"),
+        ));
+        // Same process with no rescued endpoint filter -> clear
+        assert!(should_clear_app_output_backup(
+            &backup,
+            4242,
+            "C:\\Apps\\Music\\player.exe",
+            None,
+        ));
+        // PID reused by a different executable -> preserve backup!
+        assert!(!should_clear_app_output_backup(
+            &backup,
+            4242,
+            "C:\\Apps\\Other\\game.exe",
+            Some("{0.0.0.00000000}.{cable-id}"),
+        ));
+        assert!(!should_clear_app_output_backup(
+            &backup,
+            4242,
+            "C:\\Apps\\Other\\game.exe",
+            None,
+        ));
+        // Different PID -> preserve backup!
+        assert!(!should_clear_app_output_backup(
+            &backup,
+            9999,
+            "C:\\Apps\\Music\\player.exe",
+            Some("{0.0.0.00000000}.{cable-id}"),
+        ));
+        // Same process, different rescued endpoint -> preserve backup!
+        assert!(!should_clear_app_output_backup(
+            &backup,
+            4242,
+            "C:\\Apps\\Music\\player.exe",
+            Some("{0.0.0.00000000}.{other-endpoint}"),
+        ));
+    }
+}
+
+fn should_clear_app_output_backup(
+    backup: &AppOutputBackup,
+    pid: u32,
+    executable: &str,
+    rescued_from_endpoint: Option<&str>,
+) -> bool {
+    match rescued_from_endpoint {
+        Some(from) => backup.matches_target_process(pid, executable, from),
+        None => backup.matches_process(pid, executable),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +222,43 @@ pub enum CloseAction {
     Exit,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundpadOutput {
+    SpeakersAndMic,
+    #[default]
+    Speakers,
+    Mic,
+}
+
+impl SoundpadOutput {
+    pub const ALL: [Self; 3] = [Self::SpeakersAndMic, Self::Speakers, Self::Mic];
+
+    pub fn sends_to_mic(self) -> bool {
+        self != Self::Speakers
+    }
+
+    pub fn plays_locally(self) -> bool {
+        self != Self::Mic
+    }
+
+    pub fn label(self, s: Strings) -> &'static str {
+        match self {
+            Self::SpeakersAndMic => s.t("扬声器和麦克风", "Speakers and Microphone"),
+            Self::Speakers => s.t("仅扬声器", "Speakers Only"),
+            Self::Mic => s.t("仅麦克风", "Microphone Only"),
+        }
+    }
+
+    pub fn menu_label(self, s: Strings) -> &'static str {
+        match self {
+            Self::SpeakersAndMic => s.t("播放（扬声器和麦克风）", "Play on Speakers and Microphone"),
+            Self::Speakers => s.t("在扬声器上播放", "Play on Speakers"),
+            Self::Mic => s.t("在麦克风上播放", "Play on Microphone"),
+        }
+    }
+}
+
 /// Per-model settings persisted right inside the model's folder as `<model_stem>.easyrvc.json`
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -180,6 +302,8 @@ pub struct AppConfig {
     pub monitor_enabled: bool,
     pub sfx_volume: f32,
     pub sfx_monitor: bool,
+    #[serde(default)]
+    pub soundpad_output: SoundpadOutput,
     #[serde(default)]
     pub soundpad_hotkeys: [Option<String>; 9],
     pub preferred_input_device: Option<String>,
@@ -325,6 +449,7 @@ impl Default for AppConfig {
             monitor_enabled: false,
             sfx_volume: 0.85,
             sfx_monitor: true,
+            soundpad_output: SoundpadOutput::Speakers,
             soundpad_hotkeys: std::array::from_fn(|_| None),
             preferred_input_device: None,
             close_action: CloseAction::Ask,
@@ -417,6 +542,47 @@ impl AppConfig {
 
     pub fn has_app_output_backup(&self) -> bool {
         self.app_output_backup.is_some()
+    }
+
+    pub fn has_app_output_backup_for_process(&self, pid: u32, endpoint_id: &str) -> bool {
+        let Some(backup) = self.app_output_backup.as_ref() else {
+            return false;
+        };
+        let Ok(executable) = app_audio::process_executable(pid) else {
+            return false;
+        };
+        backup.matches_target_process(pid, &executable, endpoint_id)
+    }
+
+    pub fn reapply_app_output(&self) -> Result<(), String> {
+        let Some(backup) = self.app_output_backup.as_ref() else {
+            return Err("找不到应用输出恢复记录。".into());
+        };
+        app_audio::reapply_output_route(backup)
+    }
+
+    /// Switches an application's render endpoint without storing a restore backup,
+    /// clearing an existing backup ONLY when it belongs to the same process (and
+    /// rescued endpoint, if provided) so an unrelated exited app's backup is preserved.
+    pub fn switch_app_output_without_backup(
+        &mut self,
+        pid: u32,
+        endpoint: &str,
+        rescued_from_endpoint: Option<&str>,
+    ) -> Result<(), String> {
+        let route = app_audio::capture_output_route(pid, endpoint)?;
+        app_audio::apply_output_route(&route)?;
+        let should_clear = self.app_output_backup.as_ref().is_some_and(|backup| {
+            should_clear_app_output_backup(backup, pid, route.executable(), rescued_from_endpoint)
+        });
+        if should_clear {
+            let previous_backup = self.app_output_backup.take();
+            if let Err(error) = self.save_checked() {
+                self.app_output_backup = previous_backup;
+                return Err(format!("应用输出已切换，但无法更新恢复记录：{error}"));
+            }
+        }
+        Ok(())
     }
 
     pub fn restore_app_output(&mut self) -> Result<(), String> {

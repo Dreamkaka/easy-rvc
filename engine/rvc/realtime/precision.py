@@ -5,8 +5,8 @@ import os
 import torch
 
 
-def realtime_model_dtype(device, *, enabled=True, nvidia_opt_in=False):
-    """Use FP16 model weights on tested RDNA 4 devices."""
+def realtime_model_dtype(device, *, enabled=True):
+    """Use FP16 model weights by default on AMD RDNA 4 and NVIDIA Turing+ GPUs."""
     if (
         not enabled
         or torch.device(device).type != "cuda"
@@ -14,19 +14,25 @@ def realtime_model_dtype(device, *, enabled=True, nvidia_opt_in=False):
     ):
         return torch.float32
     properties = torch.cuda.get_device_properties(device)
+    name = properties.name.upper()
     rdna4 = getattr(properties, "gcnArchName", "").startswith("gfx120")
     nvidia = (
-        nvidia_opt_in and "NVIDIA" in properties.name.upper() and properties.major >= 7
+        "NVIDIA" in name
+        and "ZLUDA" not in name
+        and getattr(torch.version, "hip", None) is None
+        and properties.major >= 7
     )
     return torch.float16 if rdna4 or nvidia else torch.float32
 
 
 def enable_experimental_tf32(device, gpu_name):
+    """Enable TF32 matmul on NVIDIA Ampere+ GPUs unless explicitly disabled."""
+    name = (gpu_name or "").upper()
     if (
-        os.environ.get("APPLIO_EXPERIMENTAL_TF32") != "1"
+        os.environ.get("EASY_RVC_TF32") == "0"
         or not str(device).startswith("cuda")
-        or "NVIDIA" not in (gpu_name or "").upper()
-        or "ZLUDA" in (gpu_name or "").upper()
+        or "NVIDIA" not in name
+        or "ZLUDA" in name
         or getattr(torch.version, "hip", None)
         or torch.cuda.get_device_capability(device)[0] < 8
     ):
@@ -34,5 +40,5 @@ def enable_experimental_tf32(device, gpu_name):
     # Configure before model warmup/capture. This affects all CUDA matmul in
     # this process; it must not be toggled around asynchronous graph replay.
     torch.backends.cuda.matmul.allow_tf32 = True
-    print("[Experimental] NVIDIA TF32 matmul enabled for this realtime process.")
+    print("[Precision] NVIDIA TF32 matmul enabled for this realtime process.", flush=True)
     return True

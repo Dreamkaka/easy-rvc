@@ -46,7 +46,7 @@ class NoiseGateVAD:
                 sensitivity_mode=1,
                 sample_rate=self.sample_rate,
                 frame_duration_ms=30,
-                hangover_ms=260,
+                hangover_ms=0,
             )
             self._backend_name = "webrtcvad+periodicity"
             return
@@ -72,6 +72,11 @@ class NoiseGateVAD:
         voice_energy = float(spec[(freqs >= 85.0) & (freqs <= 3800.0)].sum())
         return (voice_energy / total) >= 0.62
 
+    def _adapt_vad_silence(self, audio_16k: np.ndarray) -> None:
+        if self._vad is None:
+            return
+        self._vad.observe_silence(audio_16k)
+
     def check(self, audio_16k: np.ndarray) -> tuple[bool, float]:
         """Return `(allow_audio, rms_db)`."""
         rms_db = compute_rms_db(audio_16k)
@@ -81,12 +86,14 @@ class NoiseGateVAD:
             if above_gate:
                 self._remaining = self.hangover_samples
                 return True, rms_db
+            self._adapt_vad_silence(audio_16k)
             if self._remaining > 0:
                 self._remaining = max(0, self._remaining - audio_16k.size)
                 return True, rms_db
             return False, rms_db
 
         if not above_gate:
+            self._adapt_vad_silence(audio_16k)
             if self._remaining > 0:
                 self._remaining = max(0, self._remaining - audio_16k.size)
                 return True, rms_db

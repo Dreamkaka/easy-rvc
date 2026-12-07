@@ -195,7 +195,7 @@ class IndexWrapper:
     def retrieve(self, query):
         if not query.numel():
             return None
-        features = query.cpu().contiguous().numpy()
+        features = query.float().cpu().contiguous().numpy()
         try:
             scores, ids, vectors = self.index.search_and_reconstruct(
                 features, min(8, self.index.ntotal)

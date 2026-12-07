@@ -3,7 +3,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 
-from rvc.lib.predictors.chunking import extract_pitch
 from librosa.filters import mel
 from typing import List
 
@@ -458,15 +457,12 @@ class RMVPE0Predictor:
             self.mel_extractor = CPUSpectralTransform(self.mel_extractor)
         self.model = model.to(device=device, dtype=model_dtype)
         cents_mapping = 20 * np.arange(N_CLASS) + 1997.3794084376191
-        self.cents_mapping = np.pad(cents_mapping, (4, 4))
+        self.cents_mapping = (
+            torch.from_numpy(np.pad(cents_mapping, (4, 4))).float().to(device)
+        )
 
     def mel2hidden(self, mel, chunk_size=32000):
-        """
-        Converts Mel-spectrogram features to hidden representation.
-
-        Args:
-            mel (torch.Tensor): Mel-spectrogram features.
-        """
+        """Converts Mel-spectrogram features to hidden representation."""
         with torch.no_grad():
             n_frames = mel.shape[-1]
             mel = F.pad(
@@ -505,6 +501,7 @@ class RMVPE0Predictor:
                         self.model_dtype = torch.float32
                         self.model = self.model.to(device="cpu", dtype=self.model_dtype)
                         self.mel_extractor = self.mel_extractor.to("cpu")
+                        self.cents_mapping = self.cents_mapping.to("cpu")
                         output_chunks = [c.cpu() for c in output_chunks]
                         out_chunk = self.model(mel_chunk.cpu())
                         output_chunks.append(out_chunk.cpu())
@@ -515,79 +512,36 @@ class RMVPE0Predictor:
         return hidden[:, :n_frames]
 
     def decode(self, hidden, thred=0.03):
-        """
-        Decodes hidden representation to F0.
-
-        Args:
-            hidden (np.ndarray): Hidden representation.
-            thred (float, optional): Threshold for salience. Defaults to 0.03.
-        """
+        """Decodes hidden representation tensor to F0 without host syncs."""
         cents_pred = self.to_local_average_cents(hidden, thred=thred)
-        f0 = 10 * (2 ** (cents_pred / 1200))
-        f0[f0 == 10] = 0
-        return f0
+        f0 = 10.0 * torch.exp2(cents_pred / 1200.0)
+        return torch.where(cents_pred > 0, f0, torch.zeros_like(f0))
 
     def infer_from_audio(self, audio, thred=0.03):
-        """Extract bounded windows before allocating spectrograms or GPU tensors."""
-        return extract_pitch(audio, lambda window: self._infer_window(window, thred))
-
-    @torch.inference_mode()
-    def _infer_window(self, audio, thred=0.03):
-        """
-        Infers F0 from audio.
-
-        Args:
-            audio (np.ndarray): Audio signal.
-            thred (float, optional): Threshold for salience. Defaults to 0.03.
-        """
-        try:
-            audio_t = torch.from_numpy(audio).float().to(self.device).unsqueeze(0)
-            mel = self.mel_extractor(audio_t, center=True)
-            del audio_t
-            hidden = self.mel2hidden(mel)
-            hidden = hidden.squeeze(0).cpu().numpy()
-            f0 = self.decode(hidden, thred=thred)
-            return f0
-        except Exception as e:
-            if str(self.device).startswith("cuda") and any(
-                k in str(e).lower() for k in ("miopen", "hiprtc", "statusunknown")
-            ):
-                print(
-                    f"[!] Warning: RMVPE GPU inference failed on {self.device} ({e}). "
-                    "Falling back to CPU for RMVPE. (On AMD Windows, install Visual Studio C++ Build Tools with 'Desktop development with C++' to enable GPU MIOpen kernels)."
-                )
-                self.device = "cpu"
-                self.model = self.model.to("cpu")
-                self.mel_extractor = self.mel_extractor.to("cpu")
-                audio_t = torch.from_numpy(audio).float().to("cpu").unsqueeze(0)
-                mel = self.mel_extractor(audio_t, center=True)
-                del audio_t
-                hidden = self.mel2hidden(mel)
-                hidden = hidden.squeeze(0).cpu().numpy()
-                f0 = self.decode(hidden, thred=thred)
-                return f0
-            raise e
+        """Tensor-native F0 inference suitable for realtime and CUDA/HIP graphs."""
+        if not torch.is_tensor(audio):
+            audio = torch.as_tensor(audio, dtype=torch.float32, device=self.device)
+        out_device = audio.device
+        audio_in = audio.to(device=self.device, dtype=torch.float32).unsqueeze(0)
+        mel = self.mel_extractor(audio_in, center=True)
+        hidden = self.mel2hidden(mel).squeeze(0).to(dtype=torch.float32)
+        f0 = self.decode(hidden, thred=thred)
+        return f0.to(device=out_device)
 
     def to_local_average_cents(self, salience, thred=0.05):
-        """
-        Converts salience to local average cents.
-
-        Args:
-            salience (np.ndarray): Salience values.
-            thred (float, optional): Threshold for salience. Defaults to 0.05.
-        """
-        center = np.argmax(salience, axis=1)
-        salience = np.pad(salience, ((0, 0), (4, 4)))
-        center += 4
-        offsets = np.arange(-4, 5)
+        """Converts salience tensor to local average cents on-device."""
+        center = torch.argmax(salience, dim=1)
+        salience = F.pad(salience, (4, 4))
+        center = center + 4
+        offsets = torch.arange(-4, 5, device=salience.device)
         idx = center[:, None] + offsets[None, :]
-        local_salience = salience[np.arange(salience.shape[0])[:, None], idx]
-        product_sum = np.sum(local_salience * self.cents_mapping[idx], axis=1)
-        weight_sum = np.sum(local_salience, axis=1)
+        rows = torch.arange(salience.shape[0], device=salience.device)[:, None]
+        local_salience = salience[rows, idx]
+        product_sum = (local_salience * self.cents_mapping[idx]).sum(dim=1)
+        weight_sum = local_salience.sum(dim=1)
         devided = product_sum / weight_sum
-        maxx = np.max(salience, axis=1)
-        devided[maxx <= thred] = 0
-        return devided
+        maxx = salience.max(dim=1).values
+        return torch.where(maxx <= thred, torch.zeros_like(devided), devided)
 
 
 class BiGRU(nn.Module):

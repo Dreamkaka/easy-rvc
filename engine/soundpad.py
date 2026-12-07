@@ -115,42 +115,93 @@ class SoundpadPlayer:
         self.volume: float = 0.85
         self.monitor_enabled: bool = True
 
+    def _cache_put(self, cache_key, arr: np.ndarray) -> None:
+        budget = 32 * 1024**2
+        if arr.nbytes > budget:
+            return
+        if cache_key in self._cache:
+            old = self._cache.pop(cache_key)
+            self._cache_bytes -= old.nbytes
+        while self._cache and (
+            self._cache_bytes + arr.nbytes > budget or len(self._cache) >= 32
+        ):
+            _, evicted = self._cache.popitem(last=False)
+            self._cache_bytes -= evicted.nbytes
+        self._cache[cache_key] = arr
+        self._cache_bytes += arr.nbytes
+
+    def _get_track(self, file_key, norm_path: str, dst_sr: int, base_audio=None):
+        dst_sr = int(dst_sr)
+        cache_key = (file_key, dst_sr)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            self._cache.move_to_end(cache_key)
+            return cached, base_audio
+        if base_audio is None:
+            base_key = (file_key, TARGET_SR)
+            base_audio = self._cache.get(base_key)
+            if base_audio is not None:
+                self._cache.move_to_end(base_key)
+            else:
+                base_audio = _decode_audio_48k_mono(norm_path)
+                self._cache_put(base_key, base_audio)
+        if dst_sr == TARGET_SR:
+            return base_audio, base_audio
+        resampled = np.asarray(_resample(base_audio, TARGET_SR, dst_sr), dtype=np.float32)
+        self._cache_put(cache_key, resampled)
+        return resampled, base_audio
+
     def play(self, file_path: str, output_sr=TARGET_SR, monitor_sr=None, playback_id=None, *, local_only=False) -> str:
         norm = os.path.abspath(file_path)
         stat = os.stat(norm)
         key = (norm, stat.st_size, stat.st_mtime_ns)
-        audio = self._cache.get(key)
-        if audio is None:
-            audio = _decode_audio_48k_mono(norm)
-            budget = 32 * 1024**2
-            if audio.nbytes <= budget:
-                while self._cache and (
-                    self._cache_bytes + audio.nbytes > budget or len(self._cache) >= 24
-                ):
-                    _, evicted = self._cache.popitem(last=False)
-                    self._cache_bytes -= evicted.nbytes
-                self._cache[key] = audio
-                self._cache_bytes += audio.nbytes
-        else:
-            self._cache.move_to_end(key)
-
-        output = None if local_only else _resample(audio, TARGET_SR, output_sr)
+        base_audio = None
+        output = None
+        if not local_only:
+            output, base_audio = self._get_track(key, norm, output_sr, base_audio)
         monitor = None
         if monitor_sr is not None:
-            monitor = output if output is not None and monitor_sr == output_sr else _resample(audio, TARGET_SR, monitor_sr)
+            if output is not None and int(monitor_sr) == int(output_sr):
+                monitor = output
+            else:
+                monitor, base_audio = self._get_track(key, norm, monitor_sr, base_audio)
+        elif output is None:
+            _, base_audio = self._get_track(key, norm, TARGET_SR, base_audio)
         with self._lock:
+            prev_source, self._app_source = self._app_source, None
             self._local_only = local_only
             self._tracks[:] = [output, monitor]
             self._cursors[:] = [0, 0]
             self._current_path = norm
             self._playback_id = playback_id
+        if prev_source is not None:
+            prev_source.close()
         return os.path.basename(norm)
 
     def use_app_audio(self, source, name, playback_id):
         with self._lock:
+            prev_source = self._app_source
             self._app_source = source
+            self._tracks[:] = [None, None]
+            self._cursors[:] = [0, 0]
+            self._local_only = False
             self._current_path = name
             self._playback_id = playback_id
+        if prev_source is not None and prev_source is not source:
+            prev_source.close()
+
+    def finish_track(self, *, monitor: bool, playback_id=None) -> None:
+        source = None
+        with self._lock:
+            if playback_id is not None and self._playback_id != playback_id:
+                return
+            track = int(bool(monitor))
+            self._tracks[track] = None
+            self._cursors[track] = 0
+            if not monitor:
+                source, self._app_source = self._app_source, None
+        if source is not None:
+            source.close()
 
     def stop(self) -> None:
         with self._lock:
@@ -174,7 +225,11 @@ class SoundpadPlayer:
     def playback_state(self):
         with self._lock:
             source = self._app_source
-            playing = source.active if source is not None else self._tracks[int(self._local_only)] is not None
+            playing = (
+                source.active
+                if source is not None
+                else any(track is not None for track in self._tracks)
+            )
             path = self._current_path if playing else None
             return self._playback_id, path
 

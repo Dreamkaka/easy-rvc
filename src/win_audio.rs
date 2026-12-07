@@ -315,10 +315,41 @@ mod win_impl {
                 return Err(format!("切换内部通道显隐失败 ({:?})", hr));
             }
             if visible {
-                // Wait for Audiosrv to publish the newly enabled endpoint.
-                std::thread::sleep(std::time::Duration::from_millis(320));
-                let current = role_defaults(&enumerator, eRender)?;
-                restore_roles(&policy, &previous, &current, &vb_render.id)?;
+                // Poll GetDevice().GetState() until Audiosrv publishes the newly enabled endpoint
+                // (up to 400ms), then always restore default render roles to protect user speakers.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+                let mut became_active = false;
+                loop {
+                    let state = enumerator
+                        .GetDevice(PCWSTR(wide.as_ptr()))
+                        .and_then(|d| d.GetState())
+                        .map(|s| s.0);
+                    if state == Ok(DEVICE_STATE_ACTIVE.0) {
+                        became_active = true;
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                let restore_result = role_defaults(&enumerator, eRender)
+                    .and_then(|current| restore_roles(&policy, &previous, &current, &vb_render.id));
+                if !became_active {
+                    let rollback_hr = policy.set_endpoint_visibility(PCWSTR(wide.as_ptr()), 0);
+                    let timeout_err = "虚拟声卡内部通道启用超时，请检查 Windows 声音设置后重试。";
+                    let mut message = timeout_err.to_owned();
+                    if let Err(restore_err) = restore_result {
+                        message.push(' ');
+                        message.push_str(&restore_err);
+                    }
+                    if rollback_hr.is_err() {
+                        message.push_str(&format!("（回滚隐藏失败: {:?}）", rollback_hr));
+                    }
+                    return Err(message);
+                }
+                restore_result?;
             }
             Ok(())
         }
@@ -570,7 +601,7 @@ mod win_impl {
     /// `IPolicyConfig::SetPropertyValue` (delegates directly to Windows Audio Service `Audiosrv`).
     pub fn apply_vbcable_friendly_names() -> Result<(usize, usize), (bool, String)> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com = ComApartment::enter();
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| (false, format!("无法初始化音频枚举器: {e}")))?;
@@ -583,8 +614,10 @@ mod win_impl {
             let mut need_admin = false;
             let mut last_err: Option<String> = None;
 
-            // Process Render endpoints (hide 16ch, rename main CABLE Input)
-            if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            // Process Render endpoints (include disabled so hidden CABLE Input is also renamed while idle)
+            let render_mask =
+                windows::Win32::Media::Audio::DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0);
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, render_mask) {
                 let count = collection.GetCount().unwrap_or(0);
                 for i in 0..count {
                     if let Ok(dev) = collection.Item(i) {
@@ -596,13 +629,15 @@ mod win_impl {
                         let pcw = PCWSTR(wide.as_ptr());
 
                         if is_vbcable_16ch(&name) {
-                            let hr = policy.set_endpoint_visibility(pcw, 0);
-                            if hr.is_ok() {
-                                hidden_count += 1;
-                            } else if hr.0 == 0x80070005u32 as i32 {
-                                need_admin = true;
-                            } else {
-                                last_err = Some(format!("隐藏 16ch 失败 ({:?})", hr));
+                            if dev.GetState().ok() == Some(DEVICE_STATE_ACTIVE) {
+                                let hr = policy.set_endpoint_visibility(pcw, 0);
+                                if hr.is_ok() {
+                                    hidden_count += 1;
+                                } else if hr.0 == 0x80070005u32 as i32 {
+                                    need_admin = true;
+                                } else {
+                                    last_err = Some(format!("隐藏 16ch 失败 ({:?})", hr));
+                                }
                             }
                         } else if is_vbcable_name(&name) {
                             let hr = set_device_desc_lpwstr(&policy, pcw, "Easy-RVC 内部通道-勿选");

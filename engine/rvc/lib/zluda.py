@@ -1,5 +1,7 @@
+import json
 import os
 import sys
+import tempfile
 import torch
 
 os.environ.setdefault("MIOPEN_FIND_MODE", "2")
@@ -11,13 +13,66 @@ os.environ.setdefault("AMD_COMGR_CACHE", "0")
 os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "0")
 
 
+def _startup_cache_path() -> str:
+    cache_dir = os.environ.get("EASY_RVC_CACHE_DIR", "").strip()
+    if not cache_dir:
+        cache_dir = os.path.join(tempfile.gettempdir(), "easy-rvc-cache")
+    return os.path.join(cache_dir, "rocm_startup_cache.json")
+
+
+def _load_startup_cache() -> dict:
+    path = _startup_cache_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_startup_cache(data: dict) -> None:
+    path = _startup_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _prepend_env_dirs(var_name: str, dirs) -> None:
+    for directory in dirs:
+        if not directory or not os.path.isdir(directory):
+            continue
+        current = os.environ.get(var_name, "")
+        if directory.lower() not in current.lower():
+            os.environ[var_name] = (
+                (directory + os.pathsep + current) if current else directory
+            )
+
+
 def setup_windows_msvc_env():
     """
     Configures MSVC and Windows SDK include and bin paths so hiprtc and MIOpen
     can find standard C++ headers (e.g. type_traits, ucrt) during runtime kernel JIT compilation.
+    Caches discovered paths to avoid spawning vswhere.exe on every launch.
     """
     if sys.platform != "win32":
         return
+
+    cache = _load_startup_cache()
+    cached_msvc = cache.get("msvc_env")
+    if isinstance(cached_msvc, dict):
+        cached_path = cached_msvc.get("path") or []
+        cached_inc = cached_msvc.get("include") or []
+        all_dirs = list(cached_path) + list(cached_inc)
+        if all_dirs and all(isinstance(d, str) and os.path.isdir(d) for d in all_dirs):
+            _prepend_env_dirs("PATH", cached_path)
+            _prepend_env_dirs("INCLUDE", cached_inc)
+            return
+
     import subprocess
 
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
@@ -48,6 +103,9 @@ def setup_windows_msvc_env():
     if not vs_path or not os.path.isdir(vs_path):
         return
 
+    discovered_path = []
+    discovered_inc = []
+
     # Add MSVC bin and include
     msvc_dir = os.path.join(vs_path, "VC", "Tools", "MSVC")
     if os.path.isdir(msvc_dir):
@@ -56,17 +114,10 @@ def setup_windows_msvc_env():
             ver_path = os.path.join(msvc_dir, v)
             bin_dir = os.path.join(ver_path, "bin", "Hostx64", "x64")
             inc_dir = os.path.join(ver_path, "include")
-            if (
-                os.path.isdir(bin_dir)
-                and bin_dir.lower() not in os.environ.get("PATH", "").lower()
-            ):
-                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+            if os.path.isdir(bin_dir):
+                discovered_path.append(bin_dir)
             if os.path.isdir(inc_dir):
-                current_inc = os.environ.get("INCLUDE", "")
-                if inc_dir.lower() not in current_inc.lower():
-                    os.environ["INCLUDE"] = (
-                        (inc_dir + os.pathsep + current_inc) if current_inc else inc_dir
-                    )
+                discovered_inc.append(inc_dir)
             break
 
     # Add Windows SDK include (ucrt, shared, um)
@@ -79,16 +130,16 @@ def setup_windows_msvc_env():
                 for sub in ("ucrt", "shared", "um"):
                     sub_path = os.path.join(sdk_v_path, sub)
                     if os.path.isdir(sub_path):
-                        current_inc = os.environ.get("INCLUDE", "")
-                        if sub_path.lower() not in current_inc.lower():
-                            os.environ["INCLUDE"] = (
-                                (sub_path + os.pathsep + current_inc)
-                                if current_inc
-                                else sub_path
-                            )
+                        discovered_inc.append(sub_path)
                 break
         except Exception:
             pass
+
+    if discovered_path or discovered_inc:
+        _prepend_env_dirs("PATH", discovered_path)
+        _prepend_env_dirs("INCLUDE", discovered_inc)
+        cache["msvc_env"] = {"path": discovered_path, "include": discovered_inc}
+        _save_startup_cache(cache)
 
 
 def is_amd_device() -> bool:
@@ -146,9 +197,7 @@ if torch.cuda.is_available() and torch.cuda.get_device_name().endswith("[ZLUDA]"
 #
 # A dilation-D convolution is exactly D independent undilated convolutions over the strided phases
 # x[..., i::D], which avoids the kernel entirely. Whether that wins is a property of the card and
-# the ROCm build rather than of the vendor, so it is measured once here at startup and the native
-# kernel keeps ties. Patching F.conv1d rather than the models means every dilated conv is covered,
-# including ones outside the ResBlocks.
+# the ROCm build rather than of the vendor, so it is measured once and cached on disk.
 if is_amd_device():
     import time
 
@@ -157,8 +206,6 @@ if is_amd_device():
     def _conv1d_phases(input, weight, bias, pad, dilation, groups):
         length = input.shape[-1]
         input = torch.nn.functional.pad(input, (pad, pad))
-        # phases must divide evenly; the remainder is padded off the end, so it only ever lands
-        # beyond `length` and is dropped by the final slice
         rem = (-input.shape[-1]) % dilation
         if rem:
             input = torch.nn.functional.pad(input, (0, rem))
@@ -180,12 +227,28 @@ if is_amd_device():
     def z_conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         first = lambda v: v[0] if isinstance(v, (tuple, list)) else v
         d, s, p = first(dilation), first(stride), first(padding)
-        # only the plain dilated case is rewritten; everything else falls through untouched
         if d == 1 or s != 1 or not isinstance(p, int) or not input.is_cuda:
             return _conv1d(input, weight, bias, stride, padding, dilation, groups)
         return _conv1d_phases(input, weight, bias, p, d, groups)
 
+    def _dilated_conv_cache_key() -> str:
+        props = torch.cuda.get_device_properties(0)
+        return "|".join(
+            (
+                str(torch.cuda.get_device_name(0)),
+                str(getattr(props, "gcnArchName", "")),
+                str(torch.__version__),
+                str(getattr(torch.version, "hip", None)),
+            )
+        )
+
     def _dilated_conv_is_slow():
+        key = _dilated_conv_cache_key()
+        cache = _load_startup_cache()
+        probe_cache = cache.get("dilated_conv_slow")
+        if isinstance(probe_cache, dict) and isinstance(probe_cache.get(key), bool):
+            return probe_cache[key]
+
         conv = torch.nn.Conv1d(192, 192, 3, dilation=3, padding=3).cuda().eval()
         x = torch.randn(4, 192, 4096, device="cuda")
 
@@ -202,8 +265,13 @@ if is_amd_device():
         with torch.no_grad():
             native = timed(lambda: _conv1d(x, conv.weight, conv.bias, 1, 3, 3, 1))
             phases = timed(lambda: _conv1d_phases(x, conv.weight, conv.bias, 3, 3, 1))
-        # a clear margin, so timing noise cannot pick the rewrite on a card whose kernel is fine
-        return phases * 1.5 < native
+        slow = bool(phases * 1.5 < native)
+        if not isinstance(probe_cache, dict):
+            probe_cache = {}
+        probe_cache[key] = slow
+        cache["dilated_conv_slow"] = probe_cache
+        _save_startup_cache(cache)
+        return slow
 
     try:
         if _dilated_conv_is_slow():

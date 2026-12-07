@@ -56,6 +56,51 @@ class VADProcessor:
         periodicity = correlation[self.lags] / np.maximum(denominator, 1e-12)
         return bool(periodicity.max() >= 0.8)
 
+    def _to_int16_frames(self, audio_chunk_float32):
+        if audio_chunk_float32.ndim > 1 and audio_chunk_float32.shape[1] == 1:
+            audio_chunk_float32 = audio_chunk_float32.flatten()
+        elif audio_chunk_float32.ndim > 1:
+            # If stereo, average to mono. This is a simple approach.
+            # For better results, ensure mono input from the source.
+            print("VAD Warning: Received stereo audio, averaging to mono.")
+            audio_chunk_float32 = np.mean(audio_chunk_float32, axis=1)
+
+        if audio_chunk_float32.size == 0:
+            return audio_chunk_float32, np.empty(0, dtype=np.int16)
+
+        # Convert float32 audio to int16 PCM
+        # WebRTC VAD expects 16-bit linear PCM audio.
+        if np.max(np.abs(audio_chunk_float32)) > 1.0:
+            audio_chunk_float32 = np.clip(audio_chunk_float32, -1.0, 1.0)
+
+        audio_chunk_int16 = (audio_chunk_float32 * 32767).astype(np.int16)
+
+        # Analyze the last partial frame as well, so word endings are retained.
+        padding_size = (-len(audio_chunk_int16)) % self.frame_length
+        if padding_size:
+            audio_chunk_int16 = np.pad(audio_chunk_int16, (0, padding_size))
+        return audio_chunk_float32, audio_chunk_int16
+
+    def observe_silence(self, audio_chunk_float32) -> None:
+        """Advance native WebRTC VAD state on below-threshold silence without triggering speech."""
+        self.remaining_samples = 0
+        audio_chunk_float32, audio_chunk_int16 = self._to_int16_frames(audio_chunk_float32)
+        if audio_chunk_float32.size == 0:
+            return
+        num_frames = len(audio_chunk_int16) // self.frame_length
+        try:
+            for i in range(num_frames):
+                start = i * self.frame_length
+                end = start + self.frame_length
+                frame = audio_chunk_int16[start:end]
+                self.vad.is_speech(frame.tobytes(), self.sample_rate)
+        except Exception as e:
+            print(
+                f"VAD processing error: {e}. Chunk length: {len(audio_chunk_int16)}, Frame length: {self.frame_length}"
+            )
+        rms = float(np.sqrt(np.mean(np.square(audio_chunk_float32, dtype=np.float32))))
+        self.noise_rms = 0.95 * self.noise_rms + 0.05 * min(rms, 0.01)
+
     def is_speech(self, audio_chunk_float32):
         """
         Detects if the given audio chunk contains speech.
@@ -68,31 +113,10 @@ class VADProcessor:
             bool: True if speech is detected in the chunk, False otherwise.
         """
 
-        if audio_chunk_float32.ndim > 1 and audio_chunk_float32.shape[1] == 1:
-            audio_chunk_float32 = audio_chunk_float32.flatten()
-        elif audio_chunk_float32.ndim > 1:
-            # If stereo, average to mono. This is a simple approach.
-            # For better results, ensure mono input from the source.
-            print("VAD Warning: Received stereo audio, averaging to mono.")
-            audio_chunk_float32 = np.mean(audio_chunk_float32, axis=1)
-
+        audio_chunk_float32, audio_chunk_int16 = self._to_int16_frames(audio_chunk_float32)
         if audio_chunk_float32.size == 0:
             return False
         chunk_samples = len(audio_chunk_float32)
-        # Convert float32 audio to int16 PCM
-        # WebRTC VAD expects 16-bit linear PCM audio.
-        if np.max(np.abs(audio_chunk_float32)) > 1.0:
-            # print(
-            #     f"VAD Warning: Input audio chunk has values outside [-1.0, 1.0]: min={np.min(audio_chunk_float32)}, max={np.max(audio_chunk_float32)}. Clipping."
-            # )
-            audio_chunk_float32 = np.clip(audio_chunk_float32, -1.0, 1.0)
-
-        audio_chunk_int16 = (audio_chunk_float32 * 32767).astype(np.int16)
-
-        # Analyze the last partial frame as well, so word endings are retained.
-        padding_size = (-len(audio_chunk_int16)) % self.frame_length
-        if padding_size:
-            audio_chunk_int16 = np.pad(audio_chunk_int16, (0, padding_size))
         num_frames = len(audio_chunk_int16) // self.frame_length
         try:
             for i in range(num_frames):

@@ -153,8 +153,8 @@ class HiFiGANNSFGenerator(torch.nn.Module):
     def forward(
         self, x: torch.Tensor, f0: torch.Tensor, g: Optional[torch.Tensor] = None
     ):
-        har_source, _, _ = self.m_source(f0, self.upp)
-        har_source = har_source.transpose(1, 2)
+        har_source, _, _ = self.m_source(f0.float(), self.upp)
+        har_source = har_source.transpose(1, 2).to(dtype=x.dtype)
         # new tensor
         x = self.conv_pre(x)
 

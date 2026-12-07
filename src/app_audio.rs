@@ -18,12 +18,50 @@ pub struct AppOutputBackup {
     previous: [Option<String>; 3],
 }
 
+pub(crate) fn format_render_device_id(endpoint_id: &str) -> String {
+    format!(
+        r"\\?\SWD#MMDEVAPI#{endpoint_id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}"
+    )
+}
+
+impl AppOutputBackup {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        pid: u32,
+        executable: impl Into<String>,
+        endpoint_id: &str,
+    ) -> Self {
+        Self {
+            pid,
+            executable: executable.into(),
+            device: format_render_device_id(endpoint_id),
+            previous: [None, None, None],
+        }
+    }
+
+    pub fn executable(&self) -> &str {
+        &self.executable
+    }
+
+    pub fn matches_process(&self, pid: u32, executable: &str) -> bool {
+        self.pid == pid && self.executable.eq_ignore_ascii_case(executable)
+    }
+
+    pub fn matches_target_process(&self, pid: u32, executable: &str, endpoint_id: &str) -> bool {
+        self.matches_process(pid, executable)
+            && self.device.eq_ignore_ascii_case(&format_render_device_id(endpoint_id))
+    }
+}
+
 #[cfg(windows)]
 #[path = "app_output.rs"]
 mod app_output;
 
 #[cfg(windows)]
-pub use app_output::{apply_output_route, capture_output_route, restore_output_route};
+pub use app_output::{
+    apply_output_route, capture_output_route, is_routed_to, reapply_output_route,
+    restore_output_route,
+};
 
 #[cfg(not(windows))]
 pub fn capture_output_route(_: u32, _: &str) -> Result<AppOutputBackup, String> {
@@ -32,6 +70,16 @@ pub fn capture_output_route(_: u32, _: &str) -> Result<AppOutputBackup, String> 
 
 #[cfg(not(windows))]
 pub fn apply_output_route(_: &AppOutputBackup) -> Result<(), String> {
+    Err("Application output routing is supported on Windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn reapply_output_route(_: &AppOutputBackup) -> Result<(), String> {
+    Err("Application output routing is supported on Windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn is_routed_to(_: u32, _: &str) -> Result<bool, String> {
     Err("Application output routing is supported on Windows only".into())
 }
 
@@ -48,8 +96,11 @@ mod windows_capture {
     use std::mem::{size_of, ManuallyDrop};
     use std::path::Path;
     use std::sync::mpsc;
-    use std::time::Duration;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{
+        CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
     use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
@@ -77,8 +128,9 @@ mod windows_capture {
         CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, OpenProcess, QueryFullProcessImageNameW, WaitForMultipleObjects,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        CreateEventW, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+        WaitForMultipleObjects, WaitForSingleObject, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows::Win32::System::Variant::VT_BLOB;
     use windows_core::{implement, Interface, Ref, HRESULT, PCWSTR, PWSTR};
@@ -163,6 +215,32 @@ mod windows_capture {
             QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length)?;
         }
         Ok(String::from_utf16_lossy(&path[..length as usize]))
+    }
+
+    pub(super) fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            if let Ok(sync_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let handle = Handle(sync_handle);
+                return WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT;
+            }
+            let Ok(query_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let handle = Handle(query_handle);
+            let mut exit_code = 0u32;
+            GetExitCodeProcess(handle.0, &mut exit_code).is_ok()
+                && exit_code == STILL_ACTIVE.0 as u32
+        }
+    }
+
+    fn map_capture_error(err: windows_core::Error) -> Box<dyn std::error::Error> {
+        if err.code() == E_ACCESSDENIED {
+            return "目标应用以管理员权限运行，无法捕获其音频，请以管理员身份运行 Easy-RVC 后重试".into();
+        }
+        err.into()
     }
 
     fn friendly_process_name(path: &str) -> String {
@@ -300,12 +378,15 @@ mod windows_capture {
             &IAudioClient::IID,
             Some(&*properties),
             &handler,
-        )?;
+        )
+        .map_err(map_capture_error)?;
         ready.recv_timeout(Duration::from_secs(5))?;
         let mut status = HRESULT(0);
         let mut interface = None;
-        operation.GetActivateResult(&mut status, &mut interface)?;
-        status.ok()?;
+        operation
+            .GetActivateResult(&mut status, &mut interface)
+            .map_err(map_capture_error)?;
+        status.ok().map_err(map_capture_error)?;
         Ok(interface.ok_or("Windows did not return an audio client")?.cast()?)
     }
 
@@ -315,7 +396,10 @@ mod windows_capture {
         }
         let _com = ComApartment::enter();
         unsafe {
-            let target = Handle(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
+            let target = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok().map(Handle);
+            if target.is_none() && !is_process_alive(pid) {
+                return Err("目标应用已退出".into());
+            }
             let parent = Handle(OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid)?);
             let ready = Handle(CreateEventW(None, false, false, PCWSTR::null())?);
             let format = WAVEFORMATEX {
@@ -328,15 +412,19 @@ mod windows_capture {
                 cbSize: 0,
             };
             let client = activate(pid)?;
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                0,
-                0,
-                &format,
-                None,
-            )?;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    0,
+                    0,
+                    &format,
+                    None,
+                )
+                .map_err(map_capture_error)?;
             client.SetEventHandle(ready.0)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
@@ -344,16 +432,40 @@ mod windows_capture {
             output.write_all(b"ERVCPCM1")?;
             output.flush()?;
             let mut packet = Vec::new();
+            let mut last_alive_check = Instant::now();
             loop {
-                let event = WaitForMultipleObjects(&[parent.0, target.0, ready.0], false, 1000);
-                if event == WAIT_OBJECT_0 || event.0 == WAIT_OBJECT_0.0 + 1 {
-                    break;
-                }
-                if event == WAIT_TIMEOUT {
-                    continue;
-                }
-                if event.0 != WAIT_OBJECT_0.0 + 2 {
-                    return Err(windows_core::Error::from_win32().into());
+                if let Some(target_handle) = target.as_ref() {
+                    let event = WaitForMultipleObjects(&[parent.0, target_handle.0, ready.0], false, 1000);
+                    if event == WAIT_OBJECT_0 || event.0 == WAIT_OBJECT_0.0 + 1 {
+                        break;
+                    }
+                    if event == WAIT_TIMEOUT {
+                        continue;
+                    }
+                    if event.0 != WAIT_OBJECT_0.0 + 2 {
+                        return Err(windows_core::Error::from_win32().into());
+                    }
+                } else {
+                    let event = WaitForMultipleObjects(&[parent.0, ready.0], false, 1000);
+                    if event == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if event == WAIT_TIMEOUT {
+                        if !is_process_alive(pid) {
+                            break;
+                        }
+                        last_alive_check = Instant::now();
+                        continue;
+                    }
+                    if event.0 != WAIT_OBJECT_0.0 + 1 {
+                        return Err(windows_core::Error::from_win32().into());
+                    }
+                    if last_alive_check.elapsed() >= Duration::from_secs(1) {
+                        last_alive_check = Instant::now();
+                        if !is_process_alive(pid) {
+                            break;
+                        }
+                    }
                 }
                 while capture.GetNextPacketSize()? != 0 {
                     let mut data = std::ptr::null_mut();
@@ -390,11 +502,26 @@ pub fn audio_apps(engine_pid: Option<u32>) -> Result<Vec<AudioApp>, String> {
 
 pub fn is_process_alive(pid: u32) -> bool {
     #[cfg(windows)]
-    return windows_capture::process_path(pid).is_ok();
+    return windows_capture::is_process_alive(pid);
     #[cfg(not(windows))]
     {
         let _ = pid;
         false
+    }
+}
+
+pub fn process_executable(pid: u32) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if !windows_capture::is_process_alive(pid) {
+            return Err("目标应用已退出".into());
+        }
+        windows_capture::process_path(pid).map_err(|error| error.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Err("应用音源仅支持 Windows".into())
     }
 }
 
@@ -405,5 +532,54 @@ pub fn capture(pid: u32, parent_pid: u32) -> Result<(), String> {
     {
         let _ = (pid, parent_pid);
         Err("应用音源仅支持 Windows".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_output_backup_matches_target_process_and_rejects_pid_reuse() {
+        let backup = AppOutputBackup {
+            pid: 1234,
+            executable: "C:\\Program Files\\App\\app.exe".into(),
+            device: r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{abc-123}#{e6327cad-dcec-4949-ae8a-991e976a79d2}".into(),
+            previous: [None, None, None],
+        };
+        // Matches same PID + case-insensitive executable path + case-insensitive endpoint ID
+        assert!(backup.matches_process(1234, "c:\\program files\\app\\APP.EXE"));
+        assert!(backup.matches_target_process(
+            1234,
+            "c:\\program files\\app\\APP.EXE",
+            "{0.0.0.00000000}.{ABC-123}"
+        ));
+        // Rejects wrong PID
+        assert!(!backup.matches_process(9999, "C:\\Program Files\\App\\app.exe"));
+        assert!(!backup.matches_target_process(
+            9999,
+            "C:\\Program Files\\App\\app.exe",
+            "{0.0.0.00000000}.{abc-123}"
+        ));
+        // Rejects PID reuse with a different executable path
+        assert!(!backup.matches_process(1234, "C:\\Windows\\System32\\other.exe"));
+        assert!(!backup.matches_target_process(
+            1234,
+            "C:\\Windows\\System32\\other.exe",
+            "{0.0.0.00000000}.{abc-123}"
+        ));
+        // Rejects wrong endpoint ID
+        assert!(!backup.matches_target_process(
+            1234,
+            "C:\\Program Files\\App\\app.exe",
+            "{0.0.0.00000000}.{other}"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_process_alive_distinguishes_current_and_invalid_pids() {
+        assert!(is_process_alive(std::process::id()));
+        assert!(!is_process_alive(0));
     }
 }
