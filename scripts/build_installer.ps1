@@ -38,7 +38,7 @@ try {
         Write-Host "[Installer] 未检测到 Inno Setup 6 (ISCC.exe)。" -ForegroundColor Yellow
         Write-Host "请先执行一次安装命令：" -ForegroundColor White
         Write-Host "  winget install JRSoftware.InnoSetup" -ForegroundColor Green
-        Write-Host "安装完成后再重新运行 .\scripts\build_installer.ps1 即可生成 dist\Easy-RVC-Setup-0.1.0.exe。"
+        Write-Host "安装完成后再重新运行 .\scripts\build_installer.ps1 即可生成 dist\Easy-RVC-Setup-<version>.exe。"
         exit 1
     }
 

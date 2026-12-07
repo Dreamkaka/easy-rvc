@@ -24,7 +24,7 @@
     - **NVIDIA 显卡**：现代 RTX / GTX 16 使用 CUDA 12.8，老款 GTX 10 / 9 使用 CUDA 12.6（PyTorch 2.7.1）。
     - **支持的 AMD 显卡**：按型号匹配 Windows ROCm 7 架构。驱动或 GPU 测试失败时，可以检查驱动后重试，或选择 CPU。
     - **老款 AMD、Intel 核显或无独显**：向导默认使用 CPU。已有的手动环境可以通过启动检查后继续使用。
-- **一键打包标准单文件安装程序 `Easy-RVC-Setup-0.1.0.exe`**：
+- **一键打包标准单文件安装程序 `Easy-RVC-Setup-<version>.exe`**：
   ```powershell
   # 若本机未装 Inno Setup 6，先执行一次：winget install JRSoftware.InnoSetup
   .\scripts\build_installer.ps1
