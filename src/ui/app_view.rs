@@ -34,7 +34,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -54,16 +54,58 @@ pub(super) fn model_load_label(state: ModelLoadState, s: Strings) -> &'static st
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoundpadOutput {
+    SpeakersAndMic,
+    Speakers,
+    Mic,
+}
+
+impl SoundpadOutput {
+    pub const ALL: [Self; 3] = [Self::SpeakersAndMic, Self::Speakers, Self::Mic];
+
+    pub fn sends_to_mic(self) -> bool {
+        self != Self::Speakers
+    }
+
+    fn plays_locally(self) -> bool {
+        self != Self::Mic
+    }
+
+    pub fn label(self, s: Strings) -> &'static str {
+        match self {
+            Self::SpeakersAndMic => s.t("扬声器和麦克风", "Speakers and Microphone"),
+            Self::Speakers => s.t("仅扬声器", "Speakers Only"),
+            Self::Mic => s.t("仅麦克风", "Microphone Only"),
+        }
+    }
+
+    pub fn menu_label(self, s: Strings) -> &'static str {
+        match self {
+            Self::SpeakersAndMic => s.t("播放（扬声器和麦克风）", "Play on Speakers and Microphone"),
+            Self::Speakers => s.t("在扬声器上播放", "Play on Speakers"),
+            Self::Mic => s.t("在麦克风上播放", "Play on Microphone"),
+        }
+    }
+}
+
+#[derive(Clone)]
 enum SoundpadSource {
     File(String),
     App(AudioApp),
+}
+
+#[derive(Clone)]
+struct SoundpadPlayback {
+    source: SoundpadSource,
+    output: SoundpadOutput,
 }
 
 struct PendingAudioStart {
     request_id: u64,
     cable_capture_id: Option<String>,
     wait_for_model: bool,
-    soundpad_source: Option<SoundpadSource>,
+    soundpad_source: Option<SoundpadPlayback>,
 }
 
 impl PendingAudioStart {
@@ -109,7 +151,10 @@ pub struct EasyRvcApp {
     pub sounds: Vec<SoundClip>,
     pub soundpad_apps: Option<Vec<AudioApp>>,
     pub soundpad_app: Option<AudioApp>,
-    pub soundpad_to_virtual: bool,
+    pub soundpad_output: SoundpadOutput,
+    pub soundpad_app_output: Option<SoundpadOutput>,
+    standalone_soundpad_mic: bool,
+    next_app_output_check: Instant,
     pub audio_env: AudioEnvironment,
     pub engine: Arc<EngineBridge>,
     pub telemetry: EngineTelemetry,
@@ -164,7 +209,8 @@ pub struct EasyRvcApp {
 impl EasyRvcApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut config = AppConfig::load();
-        let recovery_error = config.restore_recording_route().err();
+        let app_recovery = config.restore_app_output().err();
+        let recovery_error = config.restore_recording_route().err().or(app_recovery);
         let models = scan_models(Path::new(&config.models_dir));
         let sounds = scan_sounds(Path::new(&config.soundpad_dir));
         let mut config_dirty = config.sync_soundpad_hotkeys(&sounds);
@@ -329,7 +375,10 @@ impl EasyRvcApp {
             sounds,
             soundpad_apps: None,
             soundpad_app: None,
-            soundpad_to_virtual: false,
+            soundpad_output: SoundpadOutput::Speakers,
+            soundpad_app_output: None,
+            standalone_soundpad_mic: false,
+            next_app_output_check: Instant::now(),
             audio_env,
             engine,
             telemetry: EngineTelemetry::default(),
@@ -427,6 +476,7 @@ impl EasyRvcApp {
             }
         }
 
+        self.check_direct_app_output(cx);
         let snap = self.engine.snapshot();
         let model_changed = snap.model_load != self.telemetry.model_load
             || snap.model_error != self.telemetry.model_error
@@ -547,6 +597,10 @@ impl EasyRvcApp {
             self.pending_audio_start = None;
             self.pending_soundpad_route = None;
             self.soundpad_app = None;
+            self.soundpad_app_output = None;
+            if let Err(error) = self.config.restore_app_output() {
+                self.banner_notice = Some((error, true));
+            }
             if !disconnected {
                 self.engine.stop_failed_stream();
             }
@@ -563,6 +617,10 @@ impl EasyRvcApp {
         if sound_finished && self.pending_audio_start.is_none() {
             self.pending_soundpad_route = None;
             self.soundpad_app = None;
+            self.soundpad_app_output = None;
+            if let Err(error) = self.config.restore_app_output() {
+                self.banner_notice = Some((error, true));
+            }
             if !self.enabled {
                 if let Err(error) = self.cleanup_audio_and_restore_mic() {
                     self.banner_notice = Some((error, true));
@@ -920,14 +978,6 @@ impl EasyRvcApp {
             self.config.save();
         }
         self.engine.update_live(json!({ "sfx_volume": clamped }));
-        cx.notify();
-    }
-
-    pub fn set_sfx_monitor(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.config.sfx_monitor = enabled;
-        self.config.save();
-        self.engine
-            .update_live(json!({ "sfx_monitor": self.config.sfx_monitor }));
         cx.notify();
     }
 
@@ -1406,6 +1456,16 @@ impl EasyRvcApp {
     }
 
     fn start_voice_pipeline(&mut self, enable_rvc: bool, cx: &mut Context<Self>) {
+        let playback = self.pending_audio_start.as_ref()
+            .and_then(|start| start.soundpad_source.clone())
+            .or_else(|| self.soundpad_app.clone().zip(self.soundpad_app_output)
+                .map(|(app, output)| SoundpadPlayback { source: SoundpadSource::App(app), output }));
+        self.start_audio_pipeline(enable_rvc, playback, cx);
+    }
+
+    fn start_audio_pipeline(
+        &mut self, enable_rvc: bool, playback: Option<SoundpadPlayback>, cx: &mut Context<Self>,
+    ) {
         let s = self.strings();
         if enable_rvc && self.selected_model().is_none() {
             self.banner_notice = Some((
@@ -1421,7 +1481,7 @@ impl EasyRvcApp {
         }
         self.audio_env = inspect_audio_environment();
 
-        let use_virtual_output = enable_rvc || self.soundpad_to_virtual;
+        let use_virtual_output = enable_rvc || playback.as_ref().is_some_and(|playback| playback.output.sends_to_mic());
         let vb_render = self.audio_env.vbcable_render.clone().filter(|_| use_virtual_output);
         let vb_capture = self.audio_env.vbcable_capture.clone().filter(|_| use_virtual_output);
         if use_virtual_output && vb_render.is_none() {
@@ -1546,17 +1606,28 @@ impl EasyRvcApp {
             request_id,
             cable_capture_id: vb_capture.map(|device| device.id),
             wait_for_model,
-            soundpad_source: self.soundpad_app.clone().map(SoundpadSource::App),
+            soundpad_source: playback,
         });
+        self.standalone_soundpad_mic = use_virtual_output;
         self.enabled = enable_rvc;
         cx.notify();
     }
 
     pub fn play_soundpad_clip(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.play_soundpad_source(SoundpadSource::File(path.to_owned()), cx);
+        self.play_soundpad_clip_to(path, self.soundpad_output, cx);
+    }
+
+    pub fn play_soundpad_clip_to(&mut self, path: &str, output: SoundpadOutput, cx: &mut Context<Self>) {
+        let source = SoundpadSource::File(path.to_owned());
+        self.play_soundpad_source(SoundpadPlayback { source, output }, cx);
     }
 
     pub fn refresh_soundpad_apps(&mut self, cx: &mut Context<Self>) {
+        if self.soundpad_app.is_none() {
+            if let Err(error) = self.config.restore_app_output() {
+                self.banner_notice = Some((error, true));
+            }
+        }
         match app_audio::audio_apps(self.engine.snapshot().audio_process_id()) {
             Ok(apps) => self.soundpad_apps = Some(apps),
             Err(error) => self.banner_notice = Some((error, true)),
@@ -1565,41 +1636,51 @@ impl EasyRvcApp {
     }
 
     pub fn play_soundpad_app(&mut self, app: AudioApp, cx: &mut Context<Self>) {
-        self.soundpad_apps = None;
-        self.play_soundpad_source(SoundpadSource::App(app), cx);
+        self.play_soundpad_app_to(app, self.soundpad_output, cx);
     }
 
-    pub fn set_soundpad_output(&mut self, to_virtual: bool, cx: &mut Context<Self>) {
-        if self.soundpad_to_virtual != to_virtual {
+    pub fn play_soundpad_app_to(&mut self, app: AudioApp, output: SoundpadOutput, cx: &mut Context<Self>) {
+        self.soundpad_apps = None;
+        self.play_soundpad_source(SoundpadPlayback { source: SoundpadSource::App(app), output }, cx);
+    }
+
+    pub fn set_soundpad_output(&mut self, output: SoundpadOutput, cx: &mut Context<Self>) {
+        if self.soundpad_output != output {
             self.stop_soundpad(cx);
-            self.soundpad_to_virtual = to_virtual;
-            self.soundpad_apps = None;
+            self.soundpad_output = output;
             cx.notify();
         }
     }
 
-    fn play_soundpad_source(&mut self, source: SoundpadSource, cx: &mut Context<Self>) {
-        if self.pending_audio_start.is_none() && !self.engine.snapshot().running && !self.enabled {
-            self.start_voice_pipeline(false, cx);
+    fn play_soundpad_source(&mut self, playback: SoundpadPlayback, cx: &mut Context<Self>) {
+        if matches!(&playback.source, SoundpadSource::App(_)) && playback.output == SoundpadOutput::Speakers {
+            self.stop_soundpad(cx);
+            self.send_soundpad_source(playback);
+            cx.notify();
+            return;
+        }
+
+        let needs_mic = playback.output.sends_to_mic();
+        let running = self.engine.snapshot().running;
+        if !self.enabled && ((!running && self.pending_audio_start.is_none())
+            || self.standalone_soundpad_mic != needs_mic)
+        {
+            self.stop_soundpad(cx);
+            self.start_audio_pipeline(false, Some(playback), cx);
+            return;
         }
         if let Some(start) = &mut self.pending_audio_start {
-            self.soundpad_app = match &source {
-                SoundpadSource::App(app) => Some(app.clone()),
-                SoundpadSource::File(_) => None,
-            };
-            start.soundpad_source = Some(source);
+            start.soundpad_source = Some(playback);
             cx.notify();
             return;
         }
-        if !self.engine.snapshot().running {
+        if !running {
             return;
         }
-        if self.soundpad_to_virtual && !self.enabled && self.config.mic_route_backup.is_none() {
-            if let Some(cable) = self.audio_env.vbcable_capture.as_ref() {
-                self.pending_soundpad_route = Some(cable.id.clone());
-            }
+        if needs_mic && !self.enabled && self.config.mic_route_backup.is_none() {
+            self.pending_soundpad_route = self.audio_env.vbcable_capture.as_ref().map(|cable| cable.id.clone());
         }
-        if !self.send_soundpad_source(source) {
+        if !self.send_soundpad_source(playback) {
             self.pending_soundpad_route = None;
             if !self.enabled {
                 let _ = self.cleanup_audio_and_restore_mic();
@@ -1608,44 +1689,126 @@ impl EasyRvcApp {
         cx.notify();
     }
 
-    fn send_soundpad_source(&mut self, source: SoundpadSource) -> bool {
-        let result = match source {
-            SoundpadSource::File(path) => {
-                self.soundpad_app = None;
-                self.engine.play_sfx(&path, !self.soundpad_to_virtual)
+    fn send_soundpad_source(&mut self, playback: SoundpadPlayback) -> bool {
+        let was_active = self.soundpad_app.take().is_some();
+        self.soundpad_app_output = None;
+        if let Err(error) = self.config.restore_app_output() {
+            if was_active && self.config.has_app_output_backup() {
+                self.banner_notice = Some((error, true));
+                return false;
             }
-            SoundpadSource::App(app) => {
-                let result = self.engine.play_app_audio(&app);
-                self.soundpad_app = Some(app);
-                result
-            }
+        }
+        let output = playback.output;
+        let result = match playback.source {
+            SoundpadSource::File(path) => self.engine.play_sfx(&path, !output.sends_to_mic(), output.plays_locally()),
+            SoundpadSource::App(app) => self.connect_soundpad_app(app, output),
         };
-        if let Err(err) = result {
-            self.soundpad_app = None;
-            self.banner_notice = Some((
-                if self.strings().is_zh() {
-                    format!("播放失败：{err}")
-                } else {
-                    format!("Playback error: {err}")
-                },
-                true,
-            ));
+        if let Err(error) = result {
+            let error = match self.config.restore_app_output() {
+                Ok(()) => error,
+                Err(restore_error) => format!("{error}。{restore_error}"),
+            };
+            self.banner_notice = Some((error, true));
             return false;
         }
         true
     }
 
+    fn check_direct_app_output(&mut self, cx: &mut Context<Self>) {
+        if Instant::now() < self.next_app_output_check {
+            return;
+        }
+        let Some((app, mode)) = self.soundpad_app.as_ref().zip(self.soundpad_app_output) else {
+            if self.config.has_app_output_backup() {
+                self.next_app_output_check = Instant::now() + Duration::from_secs(5);
+                let _ = self.config.restore_app_output();
+            }
+            return;
+        };
+        if mode == SoundpadOutput::SpeakersAndMic {
+            return;
+        }
+        self.next_app_output_check = Instant::now() + Duration::from_secs(1);
+        let pid = app.pid;
+        if !app_audio::is_process_alive(pid) {
+            self.stop_soundpad(cx);
+            return;
+        }
+        if mode == SoundpadOutput::Mic {
+            let Some(cable) = self.audio_env.vbcable_render.as_ref() else { return };
+            if let Ok(apps) = app_audio::audio_apps(self.engine.snapshot().audio_process_id()) {
+                let still_audible = apps.into_iter().find(|app| app.pid == pid).is_some_and(|app| {
+                    app.audible_output_ids.iter().any(|id| id != &cable.id)
+                });
+                if still_audible {
+                    self.stop_soundpad(cx);
+                    let s = self.strings();
+                    self.banner_notice = Some((s.t(
+                        "应用仍在扬声器上播放。请在应用内重新选择输出设备后再试。",
+                        "The app kept playing on its speakers. Re-select its output device in the app and try again.",
+                    ).into(), true));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn connect_soundpad_app(&mut self, app: AudioApp, output: SoundpadOutput) -> Result<(), String> {
+        if output == SoundpadOutput::Mic {
+            self.engine.stop_sfx();
+            let cable = self.audio_env.vbcable_render.as_ref().ok_or("找不到虚拟声卡的播放设备。")?;
+            let already_routed = app_audio::audio_apps(self.engine.snapshot().audio_process_id())?
+                .into_iter().find(|current| current.pid == app.pid).is_some_and(|current| {
+                    !current.output_ids.is_empty() && current.output_ids.iter().all(|id| id == &cable.id)
+                });
+            if !already_routed {
+                self.config.redirect_app_output(app.pid, &cable.id)?;
+            }
+            if let Some(cable_capture_id) = self.pending_soundpad_route.take() {
+                if !self.enabled && self.config.mic_route_backup.is_none() {
+                    self.route_microphone(cable_capture_id)?;
+                }
+            }
+        } else {
+            // An application already assigned to our cable needs a physical output
+            // before its original audio can be heard, or before we capture a copy.
+            let mut app_on_cable = false;
+            if let Some(cable) = self.audio_env.vbcable_render.as_ref() {
+                if app.output_ids.contains(&cable.id) {
+                    app_on_cable = app_audio::audio_apps(self.engine.snapshot().audio_process_id())?
+                        .into_iter().find(|current| current.pid == app.pid)
+                        .is_some_and(|current| current.output_ids.contains(&cable.id));
+                }
+            }
+            if app_on_cable {
+                let speaker = self.audio_env.default_physical_speaker().ok_or("找不到本机扬声器。")?;
+                self.config.redirect_app_output(app.pid, &speaker.id)?;
+            }
+            if output == SoundpadOutput::SpeakersAndMic {
+                self.engine.play_app_audio(&app)?;
+            }
+        }
+        self.soundpad_app = Some(app);
+        self.soundpad_app_output = Some(output);
+        self.next_app_output_check = Instant::now() + Duration::from_secs(2);
+        Ok(())
+    }
+
     pub fn stop_soundpad(&mut self, cx: &mut Context<Self>) {
         self.pending_soundpad_route = None;
-        self.soundpad_app = None;
+        let had_app = self.soundpad_app.take().is_some();
+        self.soundpad_app_output = None;
         if self.enabled {
             if let Some(start) = &mut self.pending_audio_start {
                 start.soundpad_source = None;
             }
-            if self.engine.snapshot().running {
-                self.engine.stop_sfx();
+            self.engine.stop_sfx();
+            if let Err(error) = self.config.restore_app_output() {
+                self.banner_notice = Some((error, true));
             }
-        } else if self.pending_audio_start.is_some() || self.engine.snapshot().running {
+        } else if had_app || self.pending_audio_start.is_some() || self.engine.snapshot().running
+            || self.config.mic_route_backup.is_some() || self.config.has_app_output_backup()
+        {
             if let Err(error) = self.cleanup_audio_and_restore_mic() {
                 self.banner_notice = Some((error, true));
             }
@@ -1657,11 +1820,13 @@ impl EasyRvcApp {
         self.pending_audio_start = None;
         self.pending_soundpad_route = None;
         self.soundpad_app = None;
+        self.soundpad_app_output = None;
         self.engine.stop_stream();
         self.mic_route_active = false;
-        let restore = self.config.restore_recording_route();
+        let app_restore = self.config.restore_app_output();
+        let mic_restore = self.config.restore_recording_route();
         let _ = set_vbcable_render_visible(false);
-        restore
+        app_restore.and(mic_restore)
     }
 
     pub fn open_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {

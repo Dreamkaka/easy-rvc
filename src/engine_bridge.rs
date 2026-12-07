@@ -551,6 +551,7 @@ impl EngineBridge {
         let request_id = {
             let mut t = self.telemetry.lock().map_err(|_| "IPC 锁异常".to_string())?;
             t.request_id += 1;
+            t.sfx_playback_id += 1;
             t.last_error = None;
             t.running = false;
             t.starting = true;
@@ -616,8 +617,10 @@ impl EngineBridge {
         let _ = self.send(Value::Object(map));
     }
 
-    pub fn play_sfx(&self, path: &str, local_only: bool) -> Result<(), String> {
-        self.play_soundpad(json!({"cmd": "play_sfx", "path": path, "local_only": local_only}))
+    pub fn play_sfx(&self, path: &str, local_only: bool, monitor: bool) -> Result<(), String> {
+        self.play_soundpad(json!({
+            "cmd": "play_sfx", "path": path, "local_only": local_only, "monitor": monitor,
+        }))
     }
 
     pub fn play_app_audio(&self, app: &AudioApp) -> Result<(), String> {
@@ -650,7 +653,17 @@ impl EngineBridge {
     }
 
     pub fn stop_sfx(&self) {
-        let _ = self.send(json!({ "cmd": "stop_sfx" }));
+        if let Ok(mut telemetry) = self.telemetry.lock() {
+            telemetry.sfx_playback_id += 1;
+            telemetry.sfx_playing = false;
+            telemetry.sfx_path = None;
+            telemetry.sfx_finished = false;
+        }
+        if let Ok(mut handle) = self.handle.lock() {
+            if let Some(handle) = handle.as_mut() {
+                let _ = Self::write_command(handle, json!({ "cmd": "stop_sfx" }));
+            }
+        }
     }
 
     pub fn stop_stream(&self) {
@@ -674,6 +687,7 @@ impl EngineBridge {
         let request_id = {
             let Ok(mut t) = self.telemetry.lock() else { return };
             t.request_id += 1;
+            t.sfx_playback_id += 1;
             t.running = false;
             t.starting = false;
             t.input_device = None;

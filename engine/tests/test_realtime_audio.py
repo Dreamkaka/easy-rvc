@@ -122,6 +122,27 @@ class RealtimeAudioTests(unittest.TestCase):
             engine._on_monitor(local, len(local), None, None)
             self.assertEqual(engine.soundpad.playback_state(), (3, None))
 
+    def test_clip_routing_can_switch_between_all_three_outputs(self):
+        engine = server.RealtimeAudioEngine()
+        engine.running = True
+        engine._out_stream = object()
+        engine._mon_stream = object()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.wav"
+            sf.write(path, np.full(480, 0.2), 48_000, subtype="FLOAT")
+            for local_only, monitor, expected_mic, expected_speakers in (
+                (False, False, 0.17, 0.0),
+                (False, True, 0.17, 0.17),
+                (True, True, 0.0, 0.17),
+            ):
+                with self.subTest(local_only=local_only, monitor=monitor):
+                    engine.play_sfx(path, local_only=local_only, monitor=monitor)
+                    output = np.empty((480, 2), dtype=np.float32)
+                    engine._on_output(output, len(output), None, None)
+                    np.testing.assert_allclose(output, expected_mic)
+                    engine._on_monitor(output, len(output), None, None)
+                    np.testing.assert_allclose(output, expected_speakers)
+
     def test_corrupt_and_empty_wav_fail_fast(self):
         import time
 

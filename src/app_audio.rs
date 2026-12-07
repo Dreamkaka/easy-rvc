@@ -1,9 +1,43 @@
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioApp {
     pub pid: u32,
     pub name: String,
     pub detail: Option<String>,
     pub playing: bool,
+    pub output_ids: Vec<String>,
+    pub audible_output_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppOutputBackup {
+    pid: u32,
+    executable: String,
+    device: String,
+    previous: [Option<String>; 3],
+}
+
+#[cfg(windows)]
+#[path = "app_output.rs"]
+mod app_output;
+
+#[cfg(windows)]
+pub use app_output::{apply_output_route, capture_output_route, restore_output_route};
+
+#[cfg(not(windows))]
+pub fn capture_output_route(_: u32, _: &str) -> Result<AppOutputBackup, String> {
+    Err("Application output routing is supported on Windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn apply_output_route(_: &AppOutputBackup) -> Result<(), String> {
+    Err("Application output routing is supported on Windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn restore_output_route(_: &AppOutputBackup) -> Result<(), String> {
+    Err("Application output routing is supported on Windows only".into())
 }
 
 #[cfg(windows)]
@@ -39,7 +73,7 @@ mod windows_capture {
         PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, BLOB,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl, BLOB,
         CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Threading::{
@@ -121,16 +155,19 @@ mod windows_capture {
         }
     }
 
-    fn process_name(pid: u32) -> windows_core::Result<String> {
+    pub(super) fn process_path(pid: u32) -> windows_core::Result<String> {
         let handle = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
         let mut path = vec![0_u16; 32768];
         let mut length = path.len() as u32;
         unsafe {
             QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length)?;
         }
-        let path = String::from_utf16_lossy(&path[..length as usize]);
-        let name = Path::new(&path).file_stem().and_then(|name| name.to_str()).unwrap_or(&path);
-        Ok(match name.to_ascii_lowercase().as_str() {
+        Ok(String::from_utf16_lossy(&path[..length as usize]))
+    }
+
+    fn friendly_process_name(path: &str) -> String {
+        let name = Path::new(path).file_stem().and_then(|name| name.to_str()).unwrap_or(path);
+        match name.to_ascii_lowercase().as_str() {
             "cloudmusic" => "网易云音乐".into(),
             "qqmusic" => "QQ 音乐".into(),
             "kugou" | "kugoumusic" => "酷狗音乐".into(),
@@ -162,7 +199,7 @@ mod windows_capture {
             "telegram" => "Telegram".into(),
             "obs64" => "OBS Studio".into(),
             _ => name.to_owned(),
-        })
+        }
     }
 
     pub fn audio_apps(engine_pid: Option<u32>) -> windows_core::Result<Vec<AudioApp>> {
@@ -174,6 +211,10 @@ mod windows_capture {
             let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
             for index in 0..devices.GetCount()? {
                 let Ok(device) = devices.Item(index) else { continue };
+                let Ok(raw_id) = device.GetId() else { continue };
+                let id = raw_id.to_string();
+                CoTaskMemFree(Some(raw_id.0.cast()));
+                let Ok(id) = id else { continue };
                 let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
                 let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
                 for index in 0..sessions.GetCount().unwrap_or(0) {
@@ -191,11 +232,22 @@ mod windows_capture {
                         .is_some_and(|peak| peak > 0.0001);
                     if let Some(app) = apps.get_mut(&pid) {
                         app.playing |= playing;
-                    } else if let Ok(name) = process_name(pid) {
+                        if playing && !app.audible_output_ids.contains(&id) {
+                            app.audible_output_ids.push(id.clone());
+                        }
+                        if !app.output_ids.contains(&id) {
+                            app.output_ids.push(id.clone());
+                        }
+                    } else if let Ok(path) = process_path(pid) {
+                        let name = friendly_process_name(&path);
                         let detail = window_titles
                             .get(&pid)
                             .and_then(|title| clean_window_detail(&name, title));
-                        apps.insert(pid, AudioApp { pid, name, detail, playing });
+                        apps.insert(pid, AudioApp {
+                            pid, name, detail, playing,
+                            output_ids: vec![id.clone()],
+                            audible_output_ids: if playing { vec![id.clone()] } else { Vec::new() },
+                        });
                     }
                 }
             }
@@ -333,6 +385,16 @@ pub fn audio_apps(engine_pid: Option<u32>) -> Result<Vec<AudioApp>, String> {
     {
         let _ = engine_pid;
         Err("应用音源仅支持 Windows".into())
+    }
+}
+
+pub fn is_process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    return windows_capture::process_path(pid).is_ok();
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
     }
 }
 

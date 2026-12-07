@@ -699,12 +699,16 @@ class RealtimeAudioEngine:
     def _on_monitor(self, outdata, frames, time_info, status):
         self._render(outdata, monitor=True)
 
-    def play_sfx(self, path, playback_id=None, *, local_only=False):
+    def play_sfx(self, path, playback_id=None, *, local_only=False, monitor=None):
         if not self.running:
             raise RuntimeError("音频输出未启动，无法播放音效。")
         self.soundpad.stop()
         monitor_rate = self._mon_sr if self._mon_stream is not None else None
-        if local_only and monitor_rate is None:
+        if monitor is not None:
+            self.soundpad.monitor_enabled = monitor
+            if not monitor:
+                monitor_rate = None
+        if (local_only or monitor is True) and monitor_rate is None:
             raise RuntimeError("本地试听设备不可用，请检查耳机或扬声器。")
         if not local_only and self._out_stream is None:
             raise RuntimeError("虚拟麦克风输出未启动。")
@@ -858,7 +862,11 @@ def main() -> None:
                         path = name
                     else:
                         path = msg["path"]
-                        name = engine.play_sfx(path, playback_id, local_only=bool(msg.get("local_only", False)))
+                        name = engine.play_sfx(
+                            path, playback_id,
+                            local_only=bool(msg.get("local_only", False)),
+                            monitor=msg.get("monitor"),
+                        )
                     engine.stream_event({
                         "type": "sfx_started", "name": name, "path": path,
                         "sfx_playback_id": playback_id,

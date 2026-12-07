@@ -1,3 +1,4 @@
+use crate::app_audio::{self, AppOutputBackup};
 use crate::i18n::LanguageSetting;
 use crate::scanner::SoundClip;
 use crate::ui::theme::ThemeMode;
@@ -187,6 +188,8 @@ pub struct AppConfig {
     saved_original_mic_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic_route_backup: Option<MicRouteBackup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_output_backup: Option<AppOutputBackup>,
     pub theme_mode: ThemeMode,
     pub language: LanguageSetting,
 }
@@ -327,6 +330,7 @@ impl Default for AppConfig {
             close_action: CloseAction::Ask,
             saved_original_mic_id: None,
             mic_route_backup: None,
+            app_output_backup: None,
             theme_mode: ThemeMode::System,
             language: LanguageSetting::Auto,
         }
@@ -392,6 +396,38 @@ impl AppConfig {
 
     pub fn save_checked(&self) -> io::Result<()> {
         write_json(&Self::config_file_path(), self)
+    }
+
+    pub fn redirect_app_output(&mut self, pid: u32, endpoint: &str) -> Result<(), String> {
+        self.restore_app_output()?;
+        let backup = app_audio::capture_output_route(pid, endpoint)?;
+        self.app_output_backup = Some(backup.clone());
+        if let Err(error) = self.save_checked() {
+            self.app_output_backup = None;
+            return Err(format!("无法保存应用输出恢复记录：{error}"));
+        }
+        if let Err(error) = app_audio::apply_output_route(&backup) {
+            return match self.restore_app_output() {
+                Ok(()) => Err(error),
+                Err(restore_error) => Err(format!("{error}。{restore_error}")),
+            };
+        }
+        Ok(())
+    }
+
+    pub fn has_app_output_backup(&self) -> bool {
+        self.app_output_backup.is_some()
+    }
+
+    pub fn restore_app_output(&mut self) -> Result<(), String> {
+        let Some(backup) = self.app_output_backup.as_ref() else { return Ok(()) };
+        app_audio::restore_output_route(backup)?;
+        let restored = self.app_output_backup.take();
+        if let Err(error) = self.save_checked() {
+            self.app_output_backup = restored;
+            return Err(format!("应用输出已恢复，但无法更新恢复记录：{error}"));
+        }
+        Ok(())
     }
 
     pub fn restore_recording_route(&mut self) -> Result<(), String> {

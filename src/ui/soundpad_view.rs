@@ -1,17 +1,32 @@
 use crate::i18n::Strings;
-use crate::ui::app_view::{ActiveTab, EasyRvcApp};
+use crate::ui::app_view::{ActiveTab, EasyRvcApp, SoundpadOutput};
 use crate::ui::spectrum::{
     ActionTone, PillTone, Spectrum, StatusTone, action_button, button_semantics, hairline,
-    icon_button, kbd_chip, pill_button, segmented_picker, spectrum_slider, spectrum_switch,
+    icon_button, kbd_chip, pill_button, segmented_picker, spectrum_slider,
     status_badge, surface_card,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
+
+fn playback_menu(
+    menu: PopupMenu,
+    s: Strings,
+    play: impl Fn(SoundpadOutput, &mut App) + 'static,
+) -> PopupMenu {
+    let play = std::rc::Rc::new(play);
+    SoundpadOutput::ALL.into_iter().fold(menu, |menu, output| {
+        let play = play.clone();
+        menu.item(PopupMenuItem::new(output.menu_label(s)).on_click(move |_, _, cx| {
+            play(output, cx);
+        }))
+    })
+}
 
 impl EasyRvcApp {
     pub fn render_soundpad_tab(
@@ -91,20 +106,22 @@ impl EasyRvcApp {
         let controls = surface_card(sp)
             .gap(px(14.0))
             .child(
-                h_flex().gap(px(12.0)).items_center()
-                    .child(div().text_size(px(12.0)).text_color(sp.text_secondary)
-                        .child(s.t("播放到", "Play to")))
+                h_flex()
+                    .gap(px(12.0))
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div().text_size(px(12.0)).text_color(sp.text_secondary)
+                            .child(s.t("播放到", "Play to")),
+                    )
                     .child(segmented_picker(
                         "soundpad-output", sp,
-                        vec![
-                            SharedString::from(s.t("仅本地试听", "This PC Only")),
-                            SharedString::from(s.t("虚拟麦克风", "Virtual Microphone")),
-                        ],
-                        Some(usize::from(self.soundpad_to_virtual)), true,
-                        cx.listener(|this, index: &usize, _, cx| this.set_soundpad_output(*index == 1, cx)),
+                        SoundpadOutput::ALL.into_iter().map(|output| SharedString::from(output.label(s))).collect(),
+                        SoundpadOutput::ALL.iter().position(|output| *output == self.soundpad_output), true,
+                        cx.listener(|this, index: &usize, _, cx| this.set_soundpad_output(SoundpadOutput::ALL[*index], cx)),
                     )),
             )
-            .children((self.soundpad_to_virtual && !self.enabled).then(|| {
+            .children((self.soundpad_output.sends_to_mic() && !self.enabled).then(|| {
                 div().text_size(px(12.0)).text_color(sp.text_secondary).child(s.t(
                     "单独播放音效时会临时切换 Windows 默认麦克风，只发送音效。",
                     "Playing a sound on its own temporarily switches the Windows default microphone and sends only the sound.",
@@ -152,21 +169,9 @@ impl EasyRvcApp {
                                     .child(format!("{vol_pct}%")),
                             ),
                     )
-                    .children(self.soundpad_to_virtual.then(|| spectrum_switch(
-                        "sfx-self-monitor",
-                        sp,
-                        self.config.sfx_monitor,
-                        s.t("同时在本机播放", "Also Play on This PC"),
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.set_sfx_monitor(*checked, cx);
-                        }),
-                    ))),
             )
-            .children(self.soundpad_to_virtual.then(|| hairline(sp)))
-            .children(
-                self.soundpad_to_virtual
-                    .then(|| self.render_soundpad_app_source(s, sp, inner_w, cx)),
-            );
+            .child(hairline(sp))
+            .child(self.render_soundpad_app_source(s, sp, inner_w, cx));
 
         let cols = if inner_w >= 1100.0 {
             5
@@ -236,6 +241,8 @@ impl EasyRvcApp {
                 let mut row = h_flex().w_full().gap(px(10.0));
                 for &(idx, clip) in chunk {
                     let clip_path = clip.path.to_string_lossy().to_string();
+                    let menu_path = clip_path.clone();
+                    let app_view = cx.entity().downgrade();
                     let hotkey_slot = self.config.soundpad_hotkey_slot(&clip_path);
                     let playing = self.telemetry.sfx_playing
                         && !active_sfx.is_empty()
@@ -342,7 +349,13 @@ impl EasyRvcApp {
                                 })),
                         );
 
-                    row = row.child(card);
+                    row = row.child(card.context_menu(move |menu, _, _| {
+                        let app_view = app_view.clone();
+                        let path = menu_path.clone();
+                        playback_menu(menu, s, move |output, cx| {
+                            let _ = app_view.update(cx, |this, cx| this.play_soundpad_clip_to(&path, output, cx));
+                        })
+                    }));
                 }
                 for _ in chunk.len()..cols {
                     row = row.child(div().flex_1().min_w_0());
@@ -384,6 +397,10 @@ impl EasyRvcApp {
     ) -> impl IntoElement {
         let active_pid = self.soundpad_app.as_ref().map(|a| a.pid);
         let list_open = self.soundpad_apps.is_some();
+        let app_connected = self.soundpad_app.as_ref().is_some_and(|app| {
+            self.soundpad_app_output != Some(SoundpadOutput::SpeakersAndMic)
+                || (self.telemetry.sfx_playing && self.telemetry.sfx_path.as_deref() == Some(app.name.as_str()))
+        });
 
         let app_cols: usize = if inner_w >= 860.0 {
             3
@@ -417,7 +434,7 @@ impl EasyRvcApp {
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(sp.text_primary)
-                                    .child(s.t("发送应用声音", "Send App Audio")),
+                                    .child(s.t("应用音源", "App Audio")),
                             )
                             .children(self.soundpad_apps.as_ref().map(|apps| {
                                 status_badge(
@@ -432,12 +449,9 @@ impl EasyRvcApp {
                                 )
                             }))
                             .children(self.soundpad_app.as_ref().map(|app| {
-                                let connected = self.telemetry.sfx_playing
-                                    && self.telemetry.sfx_path.as_deref()
-                                        == Some(app.name.as_str());
                                 status_badge(
                                     sp,
-                                    if connected {
+                                    if app_connected {
                                         StatusTone::Positive
                                     } else {
                                         StatusTone::Accent
@@ -446,7 +460,7 @@ impl EasyRvcApp {
                                     format!(
                                         "{} · {}",
                                         app.name,
-                                        if connected {
+                                        if app_connected {
                                             s.t("已接入", "Connected")
                                         } else {
                                             s.t("正在接入", "Connecting")
@@ -499,20 +513,21 @@ impl EasyRvcApp {
             // Compact active-app banner when connected and picker is collapsed
             .children((!list_open).then(|| {
                 self.soundpad_app.as_ref().map(|app| {
-                    let connected = self.telemetry.sfx_playing
-                        && self.telemetry.sfx_path.as_deref() == Some(app.name.as_str());
-                    let tint_bg = if connected {
+                    let menu_app = app.clone();
+                    let app_view = cx.entity().downgrade();
+                    let tint_bg = if app_connected {
                         sp.positive_soft
                     } else {
                         sp.accent_soft
                     };
-                    let tint_fg = if connected {
+                    let tint_fg = if app_connected {
                         sp.positive
                     } else {
                         sp.accent_text
                     };
 
                     h_flex()
+                        .id(("soundpad-active-app", app.pid as usize))
                         .w_full()
                         .px(px(12.0))
                         .py(px(10.0))
@@ -560,11 +575,8 @@ impl EasyRvcApp {
                                             div()
                                                 .text_size(px(11.0))
                                                 .text_color(tint_fg)
-                                                .child(if connected {
-                                                    s.t(
-                                                        "正在将该应用声音混入虚拟麦克风",
-                                                        "Streaming app audio to virtual microphone",
-                                                    )
+                                                .child(if app_connected {
+                                                    self.soundpad_app_output.unwrap_or(self.soundpad_output).label(s)
                                                 } else {
                                                     s.t("正在建立应用音频捕获...", "Connecting audio loopback...")
                                                 }),
@@ -582,6 +594,13 @@ impl EasyRvcApp {
                                 this.stop_soundpad(cx);
                             }),
                         ))
+                        .context_menu(move |menu, _, _| {
+                            let app_view = app_view.clone();
+                            let app = menu_app.clone();
+                            playback_menu(menu, s, move |output, cx| {
+                                let _ = app_view.update(cx, |this, cx| this.play_soundpad_app_to(app.clone(), output, cx));
+                            })
+                        })
                 })
             }).flatten())
             // Adaptive multi-column Spectrum 2 App Card Grid
@@ -634,7 +653,7 @@ impl EasyRvcApp {
                         } else if let Some(detail) = &app.detail {
                             detail.clone()
                         } else if playing {
-                            s.t("正在出声 · 点击发送到虚拟麦", "Playing · Click to send").to_string()
+                            s.t("正在出声 · 点击选择", "Playing · Click to select").to_string()
                         } else {
                             s.t("静音待机 · 点击预设接入", "Idle · Click to route").to_string()
                         };
@@ -682,6 +701,8 @@ impl EasyRvcApp {
                         };
 
                         let app_clone = app.clone();
+                        let menu_app = app.clone();
+                        let app_view = cx.entity().downgrade();
                         let card = h_flex()
                             .id(("soundpad-app", pid as usize))
                             .flex_1()
@@ -763,7 +784,13 @@ impl EasyRvcApp {
                                 )
                             }));
 
-                        row = row.child(card);
+                        row = row.child(card.context_menu(move |menu, _, _| {
+                            let app_view = app_view.clone();
+                            let app = menu_app.clone();
+                            playback_menu(menu, s, move |output, cx| {
+                                let _ = app_view.update(cx, |this, cx| this.play_soundpad_app_to(app.clone(), output, cx));
+                            })
+                        }));
                     }
                     for _ in chunk.len()..app_cols {
                         row = row.child(div().flex_1().min_w_0());
