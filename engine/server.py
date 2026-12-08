@@ -997,26 +997,22 @@ def check_runtime(backend: str) -> None:
     gpu_available = torch.cuda.is_available()
     cuda_build = getattr(torch.version, "cuda", None)
     rocm_build = getattr(torch.version, "hip", None)
-    gpu_required = backend in ("cuda", "rocm") or (
-        backend == "auto" and (cuda_build or rocm_build)
-    )
-    if gpu_required and not gpu_available:
-        raise RuntimeError("PyTorch cannot use the selected GPU. Check the driver or switch to CPU.")
+    if not gpu_available:
+        raise RuntimeError(
+            "PyTorch cannot access a supported GPU. Please check your NVIDIA or AMD GPU driver."
+        )
     if backend == "cuda" and (not cuda_build or rocm_build):
         raise RuntimeError("The installed PyTorch is not an NVIDIA CUDA build.")
     if backend == "rocm" and not rocm_build:
         raise RuntimeError("The installed PyTorch is not an AMD ROCm build.")
 
-    if backend == "cpu" and (cuda_build or rocm_build):
-        raise RuntimeError("The installed PyTorch is not a CPU-only build.")
-
-    device = "cuda" if gpu_available else "cpu"
+    device = "cuda"
     signal = torch.ones((1, 1, 32), device=device)
     kernel = torch.ones((1, 1, 3), device=device)
     result = torch.nn.functional.conv1d(signal, kernel).mean().item()
     if not math.isclose(result, 3.0, rel_tol=1e-5):
         raise RuntimeError(f"Inference self-test returned an unexpected result: {result}")
-    name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
+    name = torch.cuda.get_device_name(0)
     print(f"Runtime verified: PyTorch {torch.__version__} · {name}", file=_REAL_STDOUT, flush=True)
 
 

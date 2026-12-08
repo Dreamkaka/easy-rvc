@@ -26,8 +26,6 @@ pub enum RuntimeBackend {
     CudaLegacy,
     /// AMD RDNA 4 (RX 9000) / RDNA 3 (RX 7000) / RDNA 3.5 (AI Max) -> native Windows ROCm 7
     Rocm,
-    /// Universal CPU fallback (Intel iGPU / older AMD / no discrete GPU)
-    Cpu,
 }
 
 impl RuntimeBackend {
@@ -36,7 +34,6 @@ impl RuntimeBackend {
             Self::Cuda => "NVIDIA CUDA 12.8",
             Self::CudaLegacy => "NVIDIA CUDA 12.6 (老卡)",
             Self::Rocm => "AMD ROCm 7 (原生)",
-            Self::Cpu => "CPU 通用模式",
         }
     }
 
@@ -45,7 +42,6 @@ impl RuntimeBackend {
             Self::Cuda => "NVIDIA CUDA 12.8",
             Self::CudaLegacy => "NVIDIA CUDA 12.6 (Legacy)",
             Self::Rocm => "AMD ROCm 7 (Native)",
-            Self::Cpu => "CPU Universal",
         }
     }
 }
@@ -53,7 +49,7 @@ impl RuntimeBackend {
 #[derive(Debug, Clone)]
 pub struct DetectedGpuPlan {
     pub primary_gpu: String,
-    pub recommended: RuntimeBackend,
+    pub recommended: Option<RuntimeBackend>,
     pub rocm_gfx: Option<&'static str>,
     pub is_legacy_amd: bool,
 }
@@ -61,13 +57,11 @@ pub struct DetectedGpuPlan {
 impl DetectedGpuPlan {
     pub fn backend_choices(&self) -> &'static [RuntimeBackend] {
         match self.recommended {
-            RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy => &[
-                RuntimeBackend::Cuda,
-                RuntimeBackend::CudaLegacy,
-                RuntimeBackend::Cpu,
-            ],
-            RuntimeBackend::Rocm => &[RuntimeBackend::Rocm, RuntimeBackend::Cpu],
-            RuntimeBackend::Cpu => &[RuntimeBackend::Cpu],
+            Some(RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy) => {
+                &[RuntimeBackend::Cuda, RuntimeBackend::CudaLegacy]
+            }
+            Some(RuntimeBackend::Rocm) => &[RuntimeBackend::Rocm],
+            None => &[],
         }
     }
 }
@@ -235,7 +229,6 @@ const GIB: u64 = 1024 * 1024 * 1024;
 impl RuntimeBackend {
     pub fn required_gib(self) -> u64 {
         match self {
-            Self::Cpu => 4,
             Self::Cuda | Self::CudaLegacy => 10,
             Self::Rocm => 14,
         }
@@ -318,6 +311,22 @@ fn enumerate_hardware_gpus() -> Vec<String> {
 
 pub fn resolve_amd_rocm_gfx(gpu_name: &str) -> Option<&'static str> {
     let u = gpu_name.to_uppercase();
+
+    // 1. Explicit gfx target embedded in adapter / diagnostic strings
+    for known in ["GFX1201", "GFX1200", "GFX1151", "GFX1100", "GFX1101", "GFX1102"] {
+        if u.contains(known) {
+            return Some(match known {
+                "GFX1201" => "gfx1201",
+                "GFX1200" => "gfx1200",
+                "GFX1151" => "gfx1151",
+                "GFX1100" => "gfx1100",
+                "GFX1101" => "gfx1101",
+                _ => "gfx1102",
+            });
+        }
+    }
+
+    // 2. Exact known SKUs for optimal architecture wheel selection
     if u.contains("9070") || u.contains("R9700") {
         Some("gfx1201")
     } else if u.contains("9060") {
@@ -334,9 +343,32 @@ pub fn resolve_amd_rocm_gfx(gpu_name: &str) -> Option<&'static str> {
         Some("gfx1102")
     } else if u.contains("8060S") || u.contains("8050S") || u.contains("AI MAX") {
         Some("gfx1151")
+    } else if is_amd_series(&u, &["RX 9", "PRO W9", "RADEON AI PRO R9"]) {
+        // 3. Architecture-family fallback for newer RDNA 4 SKUs
+        Some("gfx1201")
+    } else if is_amd_series(&u, &["RX 7", "PRO W7"]) {
+        // 4. Architecture-family fallback for other RDNA 3 SKUs
+        Some("gfx1100")
+    } else if is_amd_series(&u, &["RADEON 80"]) {
+        // 5. Architecture-family fallback for Strix Halo / RDNA 3.5 APUs
+        Some("gfx1151")
     } else {
         None
     }
+}
+
+fn is_amd_series(upper_gpu_name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        if let Some(pos) = upper_gpu_name.find(prefix) {
+            let after = &upper_gpu_name[pos + prefix.len()..];
+            after
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit())
+        } else {
+            false
+        }
+    })
 }
 
 fn is_legacy_nvidia(gpu_name: &str) -> bool {
@@ -358,8 +390,8 @@ fn is_legacy_discrete_amd(gpu_name: &str) -> bool {
 pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
     if gpus.is_empty() {
         return DetectedGpuPlan {
-            primary_gpu: "未检测到独立显卡".into(),
-            recommended: RuntimeBackend::Cpu,
+            primary_gpu: "未检测到受支持的独立显卡".into(),
+            recommended: None,
             rocm_gfx: None,
             is_legacy_amd: false,
         };
@@ -377,7 +409,7 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
         };
         return DetectedGpuPlan {
             primary_gpu: nv.clone(),
-            recommended,
+            recommended: Some(recommended),
             rocm_gfx: None,
             is_legacy_amd: false,
         };
@@ -396,7 +428,7 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
         if let Some(gfx) = resolve_amd_rocm_gfx(amd) {
             return DetectedGpuPlan {
                 primary_gpu: (*amd).clone(),
-                recommended: RuntimeBackend::Rocm,
+                recommended: Some(RuntimeBackend::Rocm),
                 rocm_gfx: Some(gfx),
                 is_legacy_amd: false,
             };
@@ -407,16 +439,16 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
     if let Some(old_amd) = amd_gpus.iter().find(|g| is_legacy_discrete_amd(g)) {
         return DetectedGpuPlan {
             primary_gpu: (*old_amd).clone(),
-            recommended: RuntimeBackend::Cpu,
+            recommended: None,
             rocm_gfx: None,
             is_legacy_amd: true,
         };
     }
 
-    // 4. Integrated AMD / Intel / other -> CPU fallback
+    // 4. Integrated AMD / Intel / other -> no supported realtime GPU backend
     DetectedGpuPlan {
         primary_gpu: gpus[0].clone(),
-        recommended: RuntimeBackend::Cpu,
+        recommended: None,
         rocm_gfx: None,
         is_legacy_amd: false,
     }
@@ -582,7 +614,6 @@ pub fn verify_runtime(
     let backend = match backend {
         Some(RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy) => "cuda",
         Some(RuntimeBackend::Rocm) => "rocm",
-        Some(RuntimeBackend::Cpu) => "cpu",
         None => "auto",
     };
     let mut command = Command::new(python);
@@ -769,24 +800,6 @@ fn run_install_pipeline(
                 cancel,
             )?;
         }
-        RuntimeBackend::Cpu => {
-            run_hidden_command(
-                &uv,
-                &[
-                    "pip",
-                    "install",
-                    "--python",
-                    &venv_py_str,
-                    "--index-url",
-                    "https://download.pytorch.org/whl/cpu",
-                    "torch",
-                    "torchaudio",
-                ],
-                &uv_envs,
-                state,
-                cancel,
-            )?;
-        }
     }
 
     update_status(state, SetupPhase::InstallingDeps);
@@ -876,30 +889,45 @@ mod tests {
     }
 
     #[test]
-    fn classifies_modern_and_legacy_nvidia_amd_and_cpu() {
+    fn classifies_modern_and_legacy_nvidia_amd_and_unsupported_gpus() {
         let nv = classify_gpus(&[
             "Intel(R) UHD Graphics 770".into(),
             "NVIDIA GeForce RTX 4070 SUPER".into(),
         ]);
-        assert_eq!(nv.recommended, RuntimeBackend::Cuda);
+        assert_eq!(nv.recommended, Some(RuntimeBackend::Cuda));
         assert!(nv.primary_gpu.contains("4070"));
+        assert_eq!(
+            nv.backend_choices(),
+            &[RuntimeBackend::Cuda, RuntimeBackend::CudaLegacy]
+        );
 
         let nv_old = classify_gpus(&["NVIDIA GeForce GTX 1060 6GB".into()]);
-        assert_eq!(nv_old.recommended, RuntimeBackend::CudaLegacy);
+        assert_eq!(nv_old.recommended, Some(RuntimeBackend::CudaLegacy));
 
         let rx9070 = classify_gpus(&["AMD Radeon RX 9070 XT".into()]);
-        assert_eq!(rx9070.recommended, RuntimeBackend::Rocm);
+        assert_eq!(rx9070.recommended, Some(RuntimeBackend::Rocm));
         assert_eq!(rx9070.rocm_gfx, Some("gfx1201"));
+        assert_eq!(rx9070.backend_choices(), &[RuntimeBackend::Rocm]);
 
         let rx7800 = classify_gpus(&["AMD Radeon RX 7800 XT".into()]);
-        assert_eq!(rx7800.recommended, RuntimeBackend::Rocm);
+        assert_eq!(rx7800.recommended, Some(RuntimeBackend::Rocm));
         assert_eq!(rx7800.rocm_gfx, Some("gfx1101"));
 
         let rx6750 = classify_gpus(&["AMD Radeon RX 6750 XT".into()]);
-        assert_eq!(rx6750.recommended, RuntimeBackend::Cpu);
+        assert_eq!(rx6750.recommended, None);
         assert!(rx6750.is_legacy_amd);
+        assert!(rx6750.backend_choices().is_empty());
 
         let intel = classify_gpus(&["Intel(R) Iris(R) Xe Graphics".into()]);
-        assert_eq!(intel.recommended, RuntimeBackend::Cpu);
+        assert_eq!(intel.recommended, None);
+        assert!(intel.backend_choices().is_empty());
+
+        // Architecture-family fallbacks for newer / unlisted RDNA 4 & RDNA 3 SKUs
+        assert_eq!(resolve_amd_rocm_gfx("AMD Radeon RX 9080 XT"), Some("gfx1201"));
+        assert_eq!(resolve_amd_rocm_gfx("AMD Radeon PRO W9800"), Some("gfx1201"));
+        assert_eq!(resolve_amd_rocm_gfx("AMD Radeon RX 7950 XTX"), Some("gfx1100"));
+        assert_eq!(resolve_amd_rocm_gfx("AMD Radeon 8040S Graphics"), Some("gfx1151"));
+        assert_eq!(resolve_amd_rocm_gfx("AMD Custom GPU (gfx1200)"), Some("gfx1200"));
+        assert_eq!(resolve_amd_rocm_gfx("AMD Radeon RX 6800 XT"), None);
     }
 }

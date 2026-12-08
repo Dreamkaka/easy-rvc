@@ -5,6 +5,7 @@ mod config;
 mod engine_bridge;
 mod gpu_monitor;
 mod i18n;
+mod local_audio;
 mod runtime_setup;
 mod scanner;
 mod ui;
@@ -22,13 +23,17 @@ icon_assets!(
     AppIcons,
     [
         AppWindow,
+        ArrowRight,
         AudioWaveform,
         Check,
+        ChevronDown,
+        ChevronRight,
         CircleAlert,
         CircleCheck,
         Clock,
         Cpu,
         Download,
+        Ellipsis,
         ExternalLink,
         FolderOpen,
         Gauge,
@@ -39,6 +44,7 @@ icon_assets!(
         MicOff,
         Moon,
         Music,
+        Palette,
         PanelLeft,
         Play,
         Power,
@@ -46,11 +52,13 @@ icon_assets!(
         RotateCcw,
         Search,
         Settings,
+        SlidersHorizontal,
         Sparkles,
         Square,
         Sun,
         Volume2,
         VolumeX,
+        Wrench,
         X,
         Zap
     ]

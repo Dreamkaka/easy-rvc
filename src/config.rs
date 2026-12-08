@@ -1,7 +1,7 @@
 use crate::app_audio::{self, AppOutputBackup};
 use crate::i18n::{LanguageSetting, Strings};
 use crate::scanner::SoundClip;
-use crate::ui::theme::ThemeMode;
+use crate::ui::theme::{ColorScheme, ThemeMode};
 use crate::win_audio::{self, MicRouteBackup};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -108,6 +108,17 @@ mod tests {
         assert!(SoundpadOutput::Speakers.plays_locally());
         assert!(SoundpadOutput::Mic.sends_to_mic());
         assert!(!SoundpadOutput::Mic.plays_locally());
+    }
+
+    #[test]
+    fn color_scheme_defaults_to_terracotta_and_roundtrips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.color_scheme, ColorScheme::Terracotta);
+        for scheme in ColorScheme::ALL {
+            let encoded = serde_json::to_string(&scheme).unwrap();
+            let decoded: ColorScheme = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, scheme);
+        }
     }
 
     #[test]
@@ -244,17 +255,34 @@ impl SoundpadOutput {
 
     pub fn label(self, s: Strings) -> &'static str {
         match self {
-            Self::SpeakersAndMic => s.t("扬声器和麦克风", "Speakers and Microphone"),
+            Self::SpeakersAndMic => s.t("扬声器和通话应用", "Speakers & Call"),
             Self::Speakers => s.t("仅扬声器", "Speakers Only"),
-            Self::Mic => s.t("仅麦克风", "Microphone Only"),
+            Self::Mic => s.t("仅发送给通话应用", "Call Apps Only"),
+        }
+    }
+
+    pub fn audience_hint(self, s: Strings) -> &'static str {
+        match self {
+            Self::SpeakersAndMic => s.t(
+                "自己和对方都听见（同时在本机扬声器与虚拟麦克风播放）",
+                "Both you and your call hear it (speakers and virtual mic)",
+            ),
+            Self::Speakers => s.t(
+                "只有自己听见（本机直接试听，无需配置推理环境）",
+                "Only you hear it (local preview, no AI runtime required)",
+            ),
+            Self::Mic => s.t(
+                "仅通话里的人听见（发送到虚拟麦克风，本机不回放）",
+                "Only people in your call hear it (sent to virtual mic)",
+            ),
         }
     }
 
     pub fn menu_label(self, s: Strings) -> &'static str {
         match self {
-            Self::SpeakersAndMic => s.t("播放（扬声器和麦克风）", "Play on Speakers and Microphone"),
-            Self::Speakers => s.t("在扬声器上播放", "Play on Speakers"),
-            Self::Mic => s.t("在麦克风上播放", "Play on Microphone"),
+            Self::SpeakersAndMic => s.t("扬声器和通话应用", "Speakers & Call Apps"),
+            Self::Speakers => s.t("仅扬声器", "Speakers Only"),
+            Self::Mic => s.t("仅通话应用", "Call Apps Only"),
         }
     }
 }
@@ -315,6 +343,8 @@ pub struct AppConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     app_output_backup: Option<AppOutputBackup>,
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
     pub language: LanguageSetting,
 }
 
@@ -457,6 +487,7 @@ impl Default for AppConfig {
             mic_route_backup: None,
             app_output_backup: None,
             theme_mode: ThemeMode::System,
+            color_scheme: ColorScheme::Terracotta,
             language: LanguageSetting::Auto,
         }
     }

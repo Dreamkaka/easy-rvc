@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,15 @@ pub enum StopOutcome {
     TimedOut,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EngineStatus {
+    #[default]
+    Idle,
+    Connected,
+    Message(String),
+    Error(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineTelemetry {
     pub connected: bool,
@@ -45,6 +56,7 @@ pub struct EngineTelemetry {
     pub model_stage_detail: Option<String>,
     pub model_load_started_at: Option<Instant>,
     pub model_error: Option<String>,
+    pub engine_crashed: bool,
     pub input_device: Option<String>,
     pub monitor_device: Option<String>,
     pub torch_available: bool,
@@ -57,10 +69,9 @@ pub struct EngineTelemetry {
     pub sfx_path: Option<String>,
     pub sfx_playback_id: u64,
     pub sfx_finished: bool,
-    pub status_message: String,
+    pub status: EngineStatus,
     pub last_error: Option<String>,
     pub error_seq: u64,
-    pub recent_logs: VecDeque<String>,
     request_id: u64,
     stop_ack_request_id: u64,
     process_id: Option<u32>,
@@ -78,6 +89,7 @@ impl Default for EngineTelemetry {
             model_stage_detail: None,
             model_load_started_at: None,
             model_error: None,
+            engine_crashed: false,
             input_device: None,
             monitor_device: None,
             torch_available: false,
@@ -90,10 +102,9 @@ impl Default for EngineTelemetry {
             sfx_path: None,
             sfx_playback_id: 0,
             sfx_finished: false,
-            status_message: "待机中".into(),
+            status: EngineStatus::Idle,
             last_error: None,
             error_seq: 0,
-            recent_logs: VecDeque::with_capacity(40),
             request_id: 0,
             stop_ack_request_id: 0,
             process_id: None,
@@ -139,7 +150,8 @@ pub struct StartEngineParams {
 
 struct ChildHandle {
     child: Child,
-    stdin: ChildStdin,
+    stdin_tx: Sender<String>,
+    writer_failed: Arc<AtomicBool>,
 }
 
 enum StopDispatch {
@@ -149,6 +161,7 @@ enum StopDispatch {
 
 pub struct EngineBridge {
     telemetry: Arc<Mutex<EngineTelemetry>>,
+    logs: Arc<Mutex<VecDeque<String>>>,
     stop_cv: Arc<Condvar>,
     handle: Arc<Mutex<Option<ChildHandle>>>,
     runtime: Mutex<Option<VerifiedRuntime>>,
@@ -158,6 +171,7 @@ impl EngineBridge {
     pub fn new() -> Self {
         Self {
             telemetry: Arc::new(Mutex::new(EngineTelemetry::default())),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(40))),
             stop_cv: Arc::new(Condvar::new()),
             handle: Arc::new(Mutex::new(None)),
             runtime: Mutex::new(None),
@@ -169,6 +183,26 @@ impl EngineBridge {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn recent_logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn last_log(&self) -> Option<String> {
+        self.logs.lock().ok().and_then(|g| g.back().cloned())
+    }
+
+    fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+        if let Ok(mut q) = logs.lock() {
+            if q.len() >= 40 {
+                q.pop_front();
+            }
+            q.push_back(line);
+        }
     }
 
     fn candidate_roots() -> Vec<PathBuf> {
@@ -328,10 +362,31 @@ impl EngineBridge {
             t.process_exited_for_pid = None;
             t.audio_process_id = None;
             t.connected = false;
-            t.recent_logs.clear();
+            t.engine_crashed = false;
+        }
+        if let Ok(mut q) = self.logs.lock() {
+            q.clear();
         }
 
+        // Dedicated non-blocking stdin writer thread so UI calls never stall on pipe backpressure.
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+        let writer_failed = Arc::new(AtomicBool::new(false));
+        let writer_failed_bg = Arc::clone(&writer_failed);
+        std::thread::Builder::new()
+            .name("engine-stdin-writer".into())
+            .spawn(move || {
+                let mut stdin = stdin;
+                while let Ok(line) = stdin_rx.recv() {
+                    if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+                        writer_failed_bg.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn engine writer thread: {e}"))?;
+
         let telem_out = Arc::clone(&self.telemetry);
+        let logs_out = Arc::clone(&self.logs);
         let stop_cv_out = Arc::clone(&self.stop_cv);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -345,17 +400,24 @@ impl EngineBridge {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                                Self::apply_event_notifying(&telem_out, Some(&stop_cv_out), pid, &v);
+                                Self::apply_event_notifying(
+                                    &telem_out,
+                                    Some(&logs_out),
+                                    Some(&stop_cv_out),
+                                    pid,
+                                    &v,
+                                );
                             }
                         }
                     }
                 }
             }
-            Self::handle_stdout_eof(&telem_out, Some(&stop_cv_out), pid);
+            Self::handle_stdout_eof(&telem_out, Some(&logs_out), Some(&stop_cv_out), pid);
         });
 
         if let Some(err_stream) = stderr {
             let telem_err = Arc::clone(&self.telemetry);
+            let logs_err = Arc::clone(&self.logs);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(err_stream);
                 let mut raw = Vec::new();
@@ -366,15 +428,14 @@ impl EngineBridge {
                         Ok(_) => {
                             let line = String::from_utf8_lossy(&raw).trim().to_string();
                             if !line.is_empty() {
-                                if let Ok(mut t) = telem_err.lock() {
-                                    if t.process_id != Some(pid) {
-                                        return;
-                                    }
-                                    if t.recent_logs.len() >= 40 {
-                                        t.recent_logs.pop_front();
-                                    }
-                                    t.recent_logs.push_back(line);
+                                let same_pid = telem_err
+                                    .lock()
+                                    .map(|t| t.process_id == Some(pid))
+                                    .unwrap_or(false);
+                                if !same_pid {
+                                    return;
                                 }
+                                Self::push_log(&logs_err, line);
                             }
                         }
                     }
@@ -382,15 +443,23 @@ impl EngineBridge {
             });
         }
 
-        *guard = Some(ChildHandle { child, stdin });
+        *guard = Some(ChildHandle {
+            child,
+            stdin_tx,
+            writer_failed,
+        });
         Ok(())
     }
 
     fn handle_stdout_eof(
         telemetry: &Arc<Mutex<EngineTelemetry>>,
+        logs: Option<&Arc<Mutex<VecDeque<String>>>>,
         stop_cv: Option<&Condvar>,
         pid: u32,
     ) {
+        let last_log = logs
+            .and_then(|q| q.lock().ok())
+            .and_then(|q| q.back().cloned());
         if let Ok(mut t) = telemetry.lock() {
             if t.process_id != Some(pid) {
                 return;
@@ -406,18 +475,15 @@ impl EngineBridge {
                 t.model_load = ModelLoadState::Failed;
                 t.model_stage_detail = None;
                 t.model_load_started_at = None;
-                t.model_error = Some(
-                    t.recent_logs
-                        .back()
-                        .cloned()
-                        .unwrap_or_else(|| "音频引擎意外退出".into()),
-                );
+                t.engine_crashed = true;
+                t.model_error = last_log.clone();
             }
             t.rms_db = -90.0;
             t.gated = true;
             t.model_vram_mb = 0.0;
             if was_in_use && t.last_error.is_none() && t.model_load != ModelLoadState::Failed {
-                t.last_error = Some("音频引擎意外退出".into());
+                t.engine_crashed = true;
+                t.last_error = last_log.or_else(|| Some("Engine process exited unexpectedly".into()));
                 t.error_seq += 1;
             }
             if let Some(cv) = stop_cv {
@@ -428,11 +494,12 @@ impl EngineBridge {
 
     #[cfg(test)]
     fn apply_event(telemetry: &Arc<Mutex<EngineTelemetry>>, pid: u32, v: &Value) {
-        Self::apply_event_notifying(telemetry, None, pid, v);
+        Self::apply_event_notifying(telemetry, None, None, pid, v);
     }
 
     fn apply_event_notifying(
         telemetry: &Arc<Mutex<EngineTelemetry>>,
+        logs: Option<&Arc<Mutex<VecDeque<String>>>>,
         stop_cv: Option<&Condvar>,
         pid: u32,
         v: &Value,
@@ -460,7 +527,7 @@ impl EngineBridge {
                     .get("gpu_name")
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string());
-                t.status_message = "引擎已连接".into();
+                t.status = EngineStatus::Connected;
             }
             "metrics" => {
                 if let Some(db) = v.get("rms_db").and_then(|x| x.as_f64()) {
@@ -494,7 +561,7 @@ impl EngineBridge {
                     t.model_vram_mb = mb as f32;
                 }
                 if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
-                    t.status_message = msg.to_string();
+                    t.status = EngineStatus::Message(msg.to_string());
                 }
                 if !t.running {
                     let stopped_ack = v
@@ -586,18 +653,17 @@ impl EngineBridge {
             }
             "log" => {
                 if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
-                    t.status_message = msg.to_string();
-                    if t.recent_logs.len() >= 40 {
-                        t.recent_logs.pop_front();
+                    t.status = EngineStatus::Message(msg.to_string());
+                    if let Some(log_buf) = logs {
+                        Self::push_log(log_buf, msg.to_string());
                     }
-                    t.recent_logs.push_back(msg.to_string());
                 }
             }
             "error" => {
                 if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
                     t.last_error = Some(msg.to_string());
                     t.error_seq += 1;
-                    t.status_message = format!("错误: {msg}");
+                    t.status = EngineStatus::Error(msg.to_string());
                 }
             }
             _ => {}
@@ -614,12 +680,22 @@ impl EngineBridge {
     }
 
     fn write_command(handle: &mut ChildHandle, payload: Value) -> Result<(), String> {
+        if handle.writer_failed.load(Ordering::Acquire) {
+            return Err("Failed to send command to engine: stdin writer closed".into());
+        }
         let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        writeln!(handle.stdin, "{line}").map_err(|e| format!("向引擎发送指令失败：{e}"))?;
-        handle.stdin.flush().map_err(|e| e.to_string())
+        handle
+            .stdin_tx
+            .send(line)
+            .map_err(|e| format!("Failed to queue engine command: {e}"))
     }
 
     pub fn start_stream(&self, params: StartEngineParams) -> Result<u64, String> {
+        if self.verified_runtime().is_none() {
+            return Err(
+                "尚未配置显卡推理环境，请先完成初始化 / Complete GPU runtime setup first".into(),
+            );
+        }
         let has_model = !params.model_path.is_empty();
         let request_id = {
             let mut t = self.telemetry.lock().map_err(|_| "IPC 锁异常".to_string())?;
@@ -634,6 +710,7 @@ impl EngineBridge {
             t.sfx_path = None;
             t.sfx_finished = false;
             t.model_error = None;
+            t.engine_crashed = false;
             t.model_stage_detail = None;
             t.model_load_started_at = if has_model { Some(Instant::now()) } else { None };
             t.model_load = if has_model {
@@ -845,9 +922,10 @@ impl EngineBridge {
 
     pub fn clear_model_failure(&self) {
         if let Ok(mut telemetry) = self.telemetry.lock() {
-            if telemetry.model_load == ModelLoadState::Failed {
+            if telemetry.model_load == ModelLoadState::Failed || telemetry.engine_crashed {
                 telemetry.model_load = ModelLoadState::Idle;
                 telemetry.model_error = None;
+                telemetry.engine_crashed = false;
             }
         }
     }
@@ -1097,6 +1175,7 @@ mod tests {
         // Must ignore request_id: null and stopped_ack: false
         EngineBridge::apply_event_notifying(
             &bridge.telemetry,
+            Some(&bridge.logs),
             Some(&bridge.stop_cv),
             99,
             &json!({"type": "state", "request_id": null, "running": false, "stopped_ack": true}),
@@ -1104,6 +1183,7 @@ mod tests {
         assert_eq!(bridge.telemetry.lock().unwrap().stop_ack_request_id(), 0);
         EngineBridge::apply_event_notifying(
             &bridge.telemetry,
+            Some(&bridge.logs),
             Some(&bridge.stop_cv),
             99,
             &json!({"type": "state", "request_id": 5, "running": false, "stopped_ack": false}),
@@ -1111,6 +1191,7 @@ mod tests {
         assert_eq!(bridge.telemetry.lock().unwrap().stop_ack_request_id(), 0);
         EngineBridge::apply_event_notifying(
             &bridge.telemetry,
+            Some(&bridge.logs),
             Some(&bridge.stop_cv),
             99,
             &json!({"type": "state", "request_id": 5, "running": false}),
@@ -1118,11 +1199,13 @@ mod tests {
         assert_eq!(bridge.telemetry.lock().unwrap().stop_ack_request_id(), 0);
 
         let telemetry = Arc::clone(&bridge.telemetry);
+        let logs = Arc::clone(&bridge.logs);
         let stop_cv = Arc::clone(&bridge.stop_cv);
         let notifier = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
             EngineBridge::apply_event_notifying(
                 &telemetry,
+                Some(&logs),
                 Some(&stop_cv),
                 99,
                 &json!({"type": "state", "request_id": 5, "running": false, "stopped_ack": true}),
@@ -1182,14 +1265,42 @@ mod tests {
             t.running = true;
         }
         let cv = Condvar::new();
-        EngineBridge::handle_stdout_eof(&telemetry, Some(&cv), 77);
+        EngineBridge::handle_stdout_eof(&telemetry, None, Some(&cv), 77);
         {
             let t = telemetry.lock().unwrap();
             assert_eq!(t.error_seq, 3);
             assert!(t.last_error.is_some());
+            assert!(t.engine_crashed);
             assert_eq!(t.process_exited_for_pid, Some(77));
             assert_eq!(t.stop_ack_request_id(), 0);
         }
+    }
+
+    #[test]
+    fn missing_runtime_does_not_mark_model_as_failed() {
+        let bridge = EngineBridge::new();
+        let err = bridge
+            .start_stream(StartEngineParams {
+                model_path: "demo.pth".into(),
+                index_path: String::new(),
+                input_device: None,
+                output_device: None,
+                virtual_output: true,
+                monitor_device: None,
+                pitch: 0,
+                f0_method: "fcpe".into(),
+                index_rate: 0.5,
+                latency_mode: "balanced".into(),
+                threshold_db: -45.0,
+                vad_enabled: true,
+                monitor_enabled: false,
+                voice_enabled: true,
+                sfx_volume: 0.85,
+                sfx_monitor: true,
+            })
+            .unwrap_err();
+        assert!(err.contains("推理环境") || err.contains("runtime"));
+        assert_eq!(bridge.snapshot().model_load, ModelLoadState::Idle);
     }
 
     #[test]
@@ -1208,10 +1319,33 @@ mod tests {
         let stop_cv = Arc::clone(&bridge.stop_cv);
         let notifier = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            EngineBridge::handle_stdout_eof(&telemetry, Some(&stop_cv), 88);
+            EngineBridge::handle_stdout_eof(&telemetry, None, Some(&stop_cv), 88);
         });
         let outcome = bridge.wait_for_stop(4, Duration::from_millis(500));
         notifier.join().unwrap();
         assert_eq!(outcome, StopOutcome::ProcessExited);
+    }
+
+    #[test]
+    fn logs_are_decoupled_from_telemetry_and_bounded() {
+        let bridge = EngineBridge::new();
+        {
+            let mut t = bridge.telemetry.lock().unwrap();
+            t.process_id = Some(55);
+        }
+        for i in 0..50 {
+            EngineBridge::apply_event_notifying(
+                &bridge.telemetry,
+                Some(&bridge.logs),
+                None,
+                55,
+                &json!({"type": "log", "message": format!("line-{i}")}),
+            );
+        }
+        let logs = bridge.recent_logs();
+        assert_eq!(logs.len(), 40);
+        assert_eq!(logs.first().map(String::as_str), Some("line-10"));
+        assert_eq!(bridge.last_log().as_deref(), Some("line-49"));
+        assert_eq!(bridge.snapshot().status, EngineStatus::Message("line-49".into()));
     }
 }

@@ -1,3 +1,4 @@
+pub use crate::ui::spectrum_tokens::Spectrum;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
     Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack,
@@ -5,155 +6,17 @@ use gpui_kit::base::{
 use gpui_kit::component::slider::SliderState;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    App, Axis, ClickEvent, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
-    FocusHandle, IntoElement, ParentElement, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Toggled, Window,
-    div, px, relative, rgb, rgba,
+    App, Axis, ClickEvent, Div, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Toggled, Window, div, px, relative,
 };
 use std::rc::Rc;
 
-/// Light and dark sRGB tokens from Radix Colors. Steps 1–2 are backgrounds,
-/// 3–5 are component states, 6–8 are borders, and 11–12 are text.
-#[derive(Debug, Clone, Copy)]
-pub struct Spectrum {
-    pub is_dark: bool,
-
-    // Neutral surface ramp
-    pub layer_0: Hsla,
-    pub layer_1: Hsla,
-    pub layer_2: Hsla,
-    pub layer_2_hover: Hsla,
-
-    // Soft-filled Spectrum 2 action control ramp (no heavy outline needed)
-    pub control_bg: Hsla,
-    pub control_hover: Hsla,
-    pub control_active: Hsla,
-
-    // Subtle hairline & interactive borders
-    pub border_subtle: Hsla,
-    pub border_strong: Hsla,
-
-    // Text hierarchy
-    pub text_primary: Hsla,
-    pub text_secondary: Hsla,
-    pub text_muted: Hsla,
-
-    // Indigo accent
-    pub accent: Hsla,
-    pub accent_hover: Hsla,
-    pub accent_active: Hsla,
-    pub accent_soft: Hsla,
-    pub accent_text: Hsla,
-    pub on_accent: Hsla,
-
-    // High-contrast inverse selection (Spectrum 2 selected ActionButton / Tooltip)
-    pub inverse_bg: Hsla,
-    pub inverse_hover: Hsla,
-    pub inverse_fg: Hsla,
-
-    // Semantic statuses
-    pub positive: Hsla,
-    pub positive_soft: Hsla,
-    pub negative: Hsla,
-    pub negative_button: Hsla,
-    pub negative_hover: Hsla,
-    pub negative_soft: Hsla,
-    pub notice: Hsla,
-    pub notice_soft: Hsla,
-
-    // Slider & Switch specifics
-    pub track_bg: Hsla,
-    pub slider_fill: Hsla,
-    pub thumb_bg: Hsla,
-    pub thumb_border: Hsla,
-
-    // Scrollbar
-    pub scrollbar_thumb: Hsla,
-    pub scrollbar_thumb_hover: Hsla,
-}
-
-impl Spectrum {
-    pub fn of(is_dark: bool) -> Self {
-        if is_dark {
-            Self {
-                is_dark: true,
-                layer_0: rgb(0x111111).into(),
-                layer_1: rgb(0x191919).into(),
-                layer_2: rgb(0x222222).into(),
-                layer_2_hover: rgb(0x2a2a2a).into(),
-                control_bg: rgb(0x2a2a2a).into(),
-                control_hover: rgb(0x313131).into(),
-                control_active: rgb(0x3a3a3a).into(),
-                border_subtle: rgb(0x3a3a3a).into(),
-                border_strong: rgb(0x606060).into(),
-                text_primary: rgb(0xeeeeee).into(),
-                text_secondary: rgb(0xb4b4b4).into(),
-                text_muted: rgb(0xb4b4b4).into(),
-                accent: rgb(0x3e63dd).into(),
-                accent_hover: rgb(0x3358d4).into(),
-                accent_active: rgb(0x1f2d5c).into(),
-                accent_soft: rgb(0x182449).into(),
-                accent_text: rgb(0x9eb1ff).into(),
-                on_accent: rgb(0xFFFFFF).into(),
-                inverse_bg: rgb(0xeeeeee).into(),
-                inverse_hover: rgb(0xfcfcfc).into(),
-                inverse_fg: rgb(0x202020).into(),
-                positive: rgb(0x3dd68c).into(),
-                positive_soft: rgb(0x132d21).into(),
-                negative: rgb(0xff9592).into(),
-                negative_button: rgb(0xce2c31).into(),
-                negative_hover: rgb(0x641723).into(),
-                negative_soft: rgb(0x3b1219).into(),
-                notice: rgb(0xffca16).into(),
-                notice_soft: rgb(0x302008).into(),
-                track_bg: rgb(0x484848).into(),
-                slider_fill: rgb(0xb4b4b4).into(),
-                thumb_bg: rgb(0x222222).into(),
-                thumb_border: rgb(0xeeeeee).into(),
-                scrollbar_thumb: rgba(0xffffff33).into(),
-                scrollbar_thumb_hover: rgba(0xffffff4d).into(),
-            }
-        } else {
-            Self {
-                is_dark: false,
-                layer_0: rgb(0xf0f0f0).into(),
-                layer_1: rgb(0xf9f9f9).into(),
-                layer_2: rgb(0xfcfcfc).into(),
-                layer_2_hover: rgb(0xf0f0f0).into(),
-                control_bg: rgb(0xf0f0f0).into(),
-                control_hover: rgb(0xe8e8e8).into(),
-                control_active: rgb(0xe0e0e0).into(),
-                border_subtle: rgb(0xd9d9d9).into(),
-                border_strong: rgb(0xbbbbbb).into(),
-                text_primary: rgb(0x202020).into(),
-                text_secondary: rgb(0x646464).into(),
-                text_muted: rgb(0x646464).into(),
-                accent: rgb(0x3e63dd).into(),
-                accent_hover: rgb(0x3358d4).into(),
-                accent_active: rgb(0x1f2d5c).into(),
-                accent_soft: rgb(0xedf2fe).into(),
-                accent_text: rgb(0x3a5bc7).into(),
-                on_accent: rgb(0xFFFFFF).into(),
-                inverse_bg: rgb(0x202020).into(),
-                inverse_hover: rgb(0x313131).into(),
-                inverse_fg: rgb(0xFFFFFF).into(),
-                positive: rgb(0x218358).into(),
-                positive_soft: rgb(0xe6f6eb).into(),
-                negative: rgb(0xce2c31).into(),
-                negative_button: rgb(0xce2c31).into(),
-                negative_hover: rgb(0x641723).into(),
-                negative_soft: rgb(0xfeebec).into(),
-                notice: rgb(0xab6400).into(),
-                notice_soft: rgb(0xfff7c2).into(),
-                track_bg: rgb(0xcecece).into(),
-                slider_fill: rgb(0x646464).into(),
-                thumb_bg: rgb(0xFFFFFF).into(),
-                thumb_border: rgb(0x202020).into(),
-                scrollbar_thumb: rgba(0x00000026).into(),
-                scrollbar_thumb_hover: rgba(0x0000004d).into(),
-            }
-        }
-    }
-}
+/// Shared layout geometry constants so floating popovers align deterministically
+/// with the sidebar and bottom telemetry bar without magic numbers.
+pub const STATUS_BAR_HEIGHT: f32 = 34.0;
+pub const POPOVER_SIDEBAR_GAP: f32 = 8.0;
+pub const POPOVER_BOTTOM_OFFSET: f32 = STATUS_BAR_HEIGHT + 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillTone {
@@ -170,6 +33,8 @@ pub enum ActionTone {
     Quiet,
     /// High-contrast selected state (Spectrum 2 dark/inverse chip)
     Selected,
+    /// Harmonious accent-tinted selected state (for section tabs & light-mode anchors)
+    AccentSoft,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +51,20 @@ pub fn button_semantics(el: Stateful<Div>, sp: Spectrum, label: impl Into<Shared
     el.role(Role::Button)
         .aria_label(label)
         .tab_index(0)
-        .focus_visible(move |style| style.border(px(0.5)).border_color(sp.accent_text))
+        // WCAG 2.2 §2.4.11: 2px high-contrast keyboard focus ring (visible only on keyboard focus).
+        .focus_visible(move |style| style.border(px(2.0)).border_color(sp.accent_text))
+}
+
+/// Accessible radio-option semantics (keyboard focusable + focus ring + RadioButton role + state).
+pub fn radio_semantics(
+    el: Stateful<Div>,
+    sp: Spectrum,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    button_semantics(el, sp, label)
+        .role(Role::RadioButton)
+        .aria_toggled(if selected { Toggled::True } else { Toggled::False })
 }
 
 pub fn pill_button(
@@ -200,7 +78,7 @@ pub fn pill_button(
 ) -> Stateful<Div> {
     let (bg, hover, fg) = match tone {
         PillTone::Accent => (sp.accent, sp.accent_hover, sp.on_accent),
-        PillTone::Negative => (sp.negative_button, sp.negative_hover, sp.on_accent),
+        PillTone::Negative => (sp.negative_button, sp.negative_hover, sp.on_danger),
         PillTone::Secondary => (sp.control_bg, sp.control_hover, sp.text_primary),
     };
 
@@ -245,6 +123,7 @@ pub fn action_button(
             sp.text_secondary,
         ),
         ActionTone::Selected => (sp.inverse_bg, sp.inverse_hover, sp.inverse_fg),
+        ActionTone::AccentSoft => (sp.accent_soft, sp.accent_soft_hover, sp.accent_text),
     };
 
     let label = label.into();
@@ -259,7 +138,7 @@ pub fn action_button(
         .bg(bg)
         .text_color(fg)
         .text_size(px(12.0))
-        .font_weight(if matches!(tone, ActionTone::Selected) {
+        .font_weight(if matches!(tone, ActionTone::Selected | ActionTone::AccentSoft) {
             FontWeight::SEMIBOLD
         } else {
             FontWeight::MEDIUM
@@ -267,6 +146,10 @@ pub fn action_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .on_click(on_click);
+
+    if matches!(tone, ActionTone::AccentSoft) {
+        el = el.border(px(0.5)).border_color(sp.accent);
+    }
 
     if let Some(ic) = icon {
         el = el.child(Icon::new(ic).size(px(if compact { 13.0 } else { 14.0 })).text_color(fg));
@@ -424,22 +307,18 @@ pub fn spectrum_checkbox(
         .aria_toggled(if checked { Toggled::True } else { Toggled::False })
 }
 
-/// Horizontal slider with a visible value track and a named accessibility node.
+/// Horizontal slider with a visible accent track and a named accessibility node.
 pub fn spectrum_slider(
     state: &Entity<SliderState>,
     focus: &FocusHandle,
     label: impl Into<SharedString>,
     sp: Spectrum,
-    accent_fill: bool,
+    emphasized_thumb: bool,
     cx: &App,
 ) -> impl IntoElement {
     let pct = state.read(cx).percentage().end.clamp(0.0, 1.0);
-    let fill_color = if accent_fill {
-        sp.accent
-    } else {
-        sp.slider_fill
-    };
-    let thumb_border = if accent_fill {
+    let fill_color = sp.slider_fill;
+    let thumb_border = if emphasized_thumb {
         sp.accent
     } else {
         sp.thumb_border
@@ -503,11 +382,13 @@ pub fn segmented_picker(
     selected_idx: Option<usize>,
     full_width: bool,
     on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     let cb = Rc::new(on_select);
     let mut container = h_flex()
+        .id((id_prefix, 9999usize))
+        .role(Role::RadioGroup)
         .p(px(3.0))
-        .rounded(px(9.0))
+        .rounded(px(10.0))
         .bg(sp.control_bg)
         .gap(px(2.0));
 
@@ -517,23 +398,29 @@ pub fn segmented_picker(
 
     for (idx, label) in labels.into_iter().enumerate() {
         let is_selected = selected_idx == Some(idx);
-        let cb = Rc::clone(&cb);
+        let cb_click = Rc::clone(&cb);
+        let cb_key = Rc::clone(&cb);
         let mut item = div()
             .id((id_prefix, idx))
             .px(px(10.0))
-            .h(px(26.0))
-            .rounded(px(6.5))
+            .h(px(32.0))
+            .rounded(px(7.0))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(12.0))
             .cursor_pointer()
             .on_click(move |_, window, cx| {
-                cb(&idx, window, cx);
+                cb_click(&idx, window, cx);
+            })
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    cb_key(&idx, window, cx);
+                }
             });
 
-        item = button_semantics(item, sp, label.clone());
-        item = item.aria_toggled(if is_selected { Toggled::True } else { Toggled::False });
+        item = radio_semantics(item, sp, label.clone(), is_selected);
         if full_width {
             item = item.flex_1().min_w_0();
         }
@@ -622,4 +509,84 @@ pub fn kbd_chip(sp: Spectrum, label: impl Into<SharedString>) -> Div {
 /// Subtle 0.5 px divider.
 pub fn hairline(sp: Spectrum) -> Div {
     div().w_full().h(px(0.5)).bg(sp.border_subtle)
+}
+
+/// Compact studio-grade horizontal VU meter with -20 dB / -6 dB reference ticks,
+/// segmented live peak coloration, and a crisp 1px gate threshold indicator.
+pub fn studio_vu_meter(
+    sp: Spectrum,
+    rms_db: f32,
+    threshold_db: Option<f32>,
+    active: bool,
+    gated: bool,
+) -> Div {
+    let clamped = rms_db.clamp(-65.0, 0.0);
+    let pct = if active {
+        ((clamped + 65.0) / 65.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_color = if !active || gated {
+        sp.text_muted
+    } else if rms_db >= -6.0 {
+        sp.negative
+    } else if rms_db >= -16.0 {
+        sp.notice
+    } else {
+        sp.positive
+    };
+
+    let mark_20 = ((-20.0_f32 + 65.0) / 65.0).clamp(0.0, 1.0);
+    let mark_6 = ((-6.0_f32 + 65.0) / 65.0).clamp(0.0, 1.0);
+    let mark_color = sp.border_strong.alpha(0.55);
+
+    let mut track = div()
+        .relative()
+        .w_full()
+        .h(px(10.0))
+        .rounded_full()
+        .bg(sp.control_bg)
+        .border(px(0.5))
+        .border_color(sp.border_subtle)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(pct))
+                .rounded_full()
+                .bg(bar_color),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .bottom(px(2.0))
+                .left(relative(mark_20))
+                .w(px(0.5))
+                .bg(mark_color),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .bottom(px(2.0))
+                .left(relative(mark_6))
+                .w(px(0.5))
+                .bg(mark_color),
+        );
+
+    if let Some(th) = threshold_db {
+        let th_pct = ((th.clamp(-65.0, 0.0) + 65.0) / 65.0).clamp(0.02, 0.98);
+        track = track.child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(th_pct))
+                .w(px(1.0))
+                .bg(sp.negative),
+        );
+    }
+
+    track
 }

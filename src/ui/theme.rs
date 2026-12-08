@@ -1,6 +1,7 @@
+use crate::i18n::Strings;
 use crate::ui::spectrum::Spectrum;
 use gpui_kit::component::{Theme, ThemeMode as KitThemeMode};
-use gpui_kit::{App, Window, px};
+use gpui_kit::{App, Hsla, Window, px, rgb};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +18,69 @@ impl ThemeMode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => detect_windows_dark_mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorScheme {
+    /// Warm studio clay & parchment / espresso dark
+    #[default]
+    Terracotta,
+    /// Botanical studio sage & mineral paper / deep pine
+    Sage,
+    /// Analog vacuum-tube amber & linen / smoked walnut
+    Amber,
+    /// Dieter Rams monochrome ink & stone / matte obsidian
+    Graphite,
+    /// Architectural Prussian cobalt & gallery paper / marine ink
+    Cobalt,
+    /// Studio recording carmine & alabaster / dark vinyl
+    Crimson,
+    /// Dusk synth plum & mist paper / deep aubergine
+    Plum,
+}
+
+impl ColorScheme {
+    pub const ALL: [Self; 7] = [
+        Self::Terracotta,
+        Self::Sage,
+        Self::Amber,
+        Self::Graphite,
+        Self::Cobalt,
+        Self::Crimson,
+        Self::Plum,
+    ];
+
+    pub fn label(self, s: Strings) -> &'static str {
+        match self {
+            Self::Terracotta => s.t("暖陶", "Terracotta"),
+            Self::Sage => s.t("松烟", "Sage"),
+            Self::Amber => s.t("琥珀", "Amber"),
+            Self::Graphite => s.t("墨岩", "Graphite"),
+            Self::Cobalt => s.t("钴蓝", "Cobalt"),
+            Self::Crimson => s.t("绛红", "Crimson"),
+            Self::Plum => s.t("绛紫", "Plum"),
+        }
+    }
+
+    pub fn swatch(self, is_dark: bool) -> Hsla {
+        match (self, is_dark) {
+            (Self::Terracotta, false) => rgb(0xc2552d).into(),
+            (Self::Terracotta, true) => rgb(0xdc6e45).into(),
+            (Self::Sage, false) => rgb(0x277558).into(),
+            (Self::Sage, true) => rgb(0x3ca37c).into(),
+            (Self::Amber, false) => rgb(0xb36b09).into(),
+            (Self::Amber, true) => rgb(0xd98f24).into(),
+            (Self::Graphite, false) => rgb(0x242426).into(),
+            (Self::Graphite, true) => rgb(0xd4d4d8).into(),
+            (Self::Cobalt, false) => rgb(0x2b54a8).into(),
+            (Self::Cobalt, true) => rgb(0x5282e5).into(),
+            (Self::Crimson, false) => rgb(0xba3346).into(),
+            (Self::Crimson, true) => rgb(0xd94e62).into(),
+            (Self::Plum, false) => rgb(0x74489c).into(),
+            (Self::Plum, true) => rgb(0x9a6bc7).into(),
         }
     }
 }
@@ -53,13 +117,18 @@ fn detect_windows_dark_mode() -> bool {
     false
 }
 
-/// Apply the app's typography and Radix color tokens to GPUI Kit.
+/// Apply the app's typography and curated studio color tokens to GPUI Kit.
 pub fn init_app_theme(cx: &mut App) {
     let config = crate::config::AppConfig::load();
-    apply_theme(config.theme_mode, None, cx);
+    apply_theme(config.theme_mode, config.color_scheme, None, cx);
 }
 
-pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_theme(
+    mode: ThemeMode,
+    scheme: ColorScheme,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
     let is_dark = mode.is_dark();
     let kit_mode = if is_dark {
         KitThemeMode::Dark
@@ -68,7 +137,7 @@ pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
     };
     Theme::change(kit_mode, window, cx);
 
-    let sp = Spectrum::of(is_dark);
+    let sp = Spectrum::of(is_dark, scheme);
     Theme::update(cx, |theme| {
         theme.font_family = "Microsoft YaHei UI".into();
         theme.radius = px(8.0);
@@ -112,11 +181,11 @@ pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
         theme.danger = sp.negative_button;
         theme.danger_hover = sp.negative_hover;
         theme.danger_active = sp.negative_hover;
-        theme.danger_foreground = sp.on_accent;
+        theme.danger_foreground = sp.on_danger;
         theme.button_danger = sp.negative_button;
         theme.button_danger_hover = sp.negative_hover;
         theme.button_danger_active = sp.negative_hover;
-        theme.button_danger_foreground = sp.on_accent;
+        theme.button_danger_foreground = sp.on_danger;
 
         theme.success = sp.positive;
         theme.warning = sp.notice;

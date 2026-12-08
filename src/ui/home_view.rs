@@ -1,18 +1,17 @@
-use crate::engine_bridge::ModelLoadState;
 use crate::i18n::Strings;
 use crate::scanner::VoiceModel;
-use crate::ui::app_view::{ActiveTab, EasyRvcApp, model_load_label};
+use crate::ui::app_view::{EasyRvcApp, SettingsSection};
 use crate::ui::spectrum::{
-    ActionTone, PillTone, Spectrum, StatusTone, action_button, button_semantics, hairline, icon_button, kbd_chip,
-    pill_button, segmented_picker, spectrum_slider, spectrum_switch, status_badge,
+    ActionTone, PillTone, Spectrum, StatusTone, action_button, icon_button, pill_button,
+    radio_semantics, status_badge,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Toggled, div, px, relative,
+    Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use std::collections::BTreeSet;
 
@@ -270,6 +269,102 @@ impl EasyRvcApp {
                     )),
             );
 
+        // Show left-pane setup reminder only when stacked (compact), actively installing,
+        // or GPU is unsupported — avoiding duplicate warning chrome alongside the wide inspector CTA.
+        let setup_reminder = (!self.runtime_probe_pending
+            && (!self.runtime_ready || !self.audio_env.has_vbcable())
+            && (compact_card
+                || self.runtime_setup.phase.is_busy()
+                || (!self.runtime_ready && self.gpu_plan.recommended.is_none())))
+        .then(|| {
+            let busy = self.runtime_setup.phase.is_busy();
+            let unsupported_gpu = !self.runtime_ready && self.gpu_plan.recommended.is_none();
+            let (tone, badge_text, desc_text, btn_label, target_section) = if busy {
+                (
+                    StatusTone::Accent,
+                    s.t("配置中", "Installing"),
+                    s.t(
+                        "正在自动安装显卡推理环境，安装完成后即可开启实时变声。",
+                        "Installing GPU inference runtime. Voice changing unlocks once finished.",
+                    ),
+                    s.t("查看进度", "View Progress"),
+                    SettingsSection::Runtime,
+                )
+            } else if unsupported_gpu {
+                (
+                    StatusTone::Notice,
+                    s.t("显卡不支持", "Unsupported GPU"),
+                    s.t(
+                        "未检测到受支持的 NVIDIA / AMD 独立显卡，无法开启实时变声；本地音效板试听仍可正常使用。",
+                        "No supported NVIDIA/AMD GPU detected for realtime RVC. Local Soundpad preview still works.",
+                    ),
+                    s.t("查看硬件要求", "View Details"),
+                    SettingsSection::Runtime,
+                )
+            } else if !self.runtime_ready {
+                (
+                    StatusTone::Notice,
+                    s.t("环境待配置", "Setup Required"),
+                    s.t(
+                        "尚未配置显卡推理环境，当前可先导入和整理模型；开启实时变声前需完成配置。",
+                        "GPU runtime is not installed yet. You can import models now and set up runtime before starting.",
+                    ),
+                    s.t("配置变声环境", "Set Up Runtime"),
+                    SettingsSection::Runtime,
+                )
+            } else {
+                (
+                    StatusTone::Notice,
+                    s.t("缺少虚拟声卡", "VB-CABLE Missing"),
+                    s.t(
+                        "尚未安装 VB-CABLE 虚拟声卡，无法将变声后的声音发送给游戏和通话应用。",
+                        "VB-CABLE is not installed yet, so voice cannot be routed to chat apps.",
+                    ),
+                    s.t("安装虚拟声卡", "Install VB-CABLE"),
+                    SettingsSection::Microphone,
+                )
+            };
+
+            h_flex()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
+                .bg(sp.layer_2)
+                .border(px(0.5))
+                .border_color(sp.border_subtle)
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(sp, tone, true, badge_text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(sp.text_secondary)
+                                .child(desc_text),
+                        ),
+                )
+                .child(action_button(
+                    "home-setup-reminder-btn",
+                    sp,
+                    ActionTone::Soft,
+                    Some(IconName::ArrowRight),
+                    btn_label,
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_settings_section(target_section, cx);
+                    }),
+                ))
+        });
+
         // Search input + category filter chips
         let search_bar = (!self.models.is_empty()).then(|| {
             v_flex()
@@ -385,23 +480,27 @@ impl EasyRvcApp {
                         .text_size(px(12.0))
                         .text_color(sp.text_muted)
                         .child(s.t(
-                            "选择存放 .pth 模型的文件夹，子文件夹也会自动扫描。",
-                            "Choose the folder containing your .pth models. Subfolders are scanned too.",
+                            "1. 下载 .pth 声音模型  →  2. 放入模型文件夹（支持子目录） →  3. 返回自动识别或点右上角刷新",
+                            "1. Download .pth models  →  2. Place them in the folder (subfolders supported)  →  3. Return or click Refresh",
                         )),
                 )
                 .child(
-                    h_flex().gap(px(8.0))
+                    h_flex().gap(px(8.0)).flex_wrap().justify_center()
                         .child(pill_button(
                             "home-pick-models-folder", sp, PillTone::Accent, Some(IconName::FolderOpen),
                             s.t("选择模型文件夹", "Choose Models Folder"), false,
                             cx.listener(|this, _, window, cx| this.pick_models_folder(window, cx)),
                         ))
                         .child(action_button(
+                            "home-open-models-empty", sp, ActionTone::Soft, Some(IconName::FolderOpen),
+                            s.t("打开当前目录", "Open Current Folder"), false,
+                            cx.listener(|this, _, _, _| this.open_models_folder()),
+                        ))
+                        .child(action_button(
                             "goto-settings-models", sp, ActionTone::Soft, Some(IconName::Download),
-                            s.t("查找下载地址", "Find Download Links"), false,
+                            s.t("获取模型资源", "Model Downloads"), false,
                             cx.listener(|this, _, _, cx| {
-                                this.active_tab = ActiveTab::Settings;
-                                cx.notify();
+                                this.open_settings_section(SettingsSection::Folders, cx);
                             }),
                         )),
                 )
@@ -485,6 +584,7 @@ impl EasyRvcApp {
             .pt(px(pad_top))
             .gap(px(12.0))
             .child(header)
+            .children(setup_reminder)
             .children(search_bar)
             .child(body)
     }
@@ -502,9 +602,9 @@ impl EasyRvcApp {
         let is_selected = pth_str == selected_path;
         let saved_pitch = self.config.pitch_for_model(Some(&pth_str));
         let pitch_str = if saved_pitch > 0 {
-            format!("+{saved_pitch}")
+            format!("+{saved_pitch} st")
         } else {
-            format!("{saved_pitch}")
+            format!("{saved_pitch} st")
         };
         let has_index = m.index_path.is_some();
         let folder = m
@@ -518,11 +618,13 @@ impl EasyRvcApp {
             sp.layer_2
         };
         let hover_bg = if is_selected {
-            sp.accent_soft
+            sp.accent_soft_hover
         } else {
             sp.layer_2_hover
         };
 
+        let pth_click = pth_str.clone();
+        let pth_key = pth_str;
         let mut card = v_flex()
             .id(("model-card", idx))
             .flex_1()
@@ -534,7 +636,13 @@ impl EasyRvcApp {
             .gap(px(10.0))
             .hover(move |st| st.bg(hover_bg))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_model(pth_str.clone(), window, cx);
+                this.select_model(pth_click.clone(), window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.select_model(pth_key.clone(), window, cx);
+                }
             }));
 
         card = if is_selected {
@@ -543,8 +651,7 @@ impl EasyRvcApp {
             card.border(px(0.5)).border_color(sp.border_subtle)
         };
 
-        button_semantics(card, sp, m.display_name.clone())
-            .aria_toggled(if is_selected { Toggled::True } else { Toggled::False })
+        radio_semantics(card, sp, m.display_name.clone(), is_selected)
             .child(
             h_flex()
                 .w_full()
@@ -592,7 +699,7 @@ impl EasyRvcApp {
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if is_selected {
-                                    sp.accent
+                                    sp.accent_text
                                 } else {
                                     sp.text_primary
                                 })
@@ -613,7 +720,7 @@ impl EasyRvcApp {
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_selected {
-                            sp.accent
+                            sp.accent_text
                         } else {
                             sp.text_secondary
                         })
@@ -632,7 +739,11 @@ impl EasyRvcApp {
                         .min_w_0()
                         .overflow_hidden()
                         .text_size(px(12.0))
-                        .text_color(sp.text_muted)
+                        .text_color(if is_selected {
+                            sp.text_secondary
+                        } else {
+                            sp.text_muted
+                        })
                         .child(folder),
                 )
                 .children(has_index.then(|| {
@@ -641,10 +752,24 @@ impl EasyRvcApp {
                         .py(px(1.0))
                         .rounded(px(4.0))
                         .flex_shrink_0()
-                        .bg(sp.control_bg)
+                        .bg(if is_selected {
+                            sp.layer_2
+                        } else {
+                            sp.control_bg
+                        })
+                        .border(px(0.5))
+                        .border_color(if is_selected {
+                            sp.border_subtle
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(sp.text_muted)
+                        .text_color(if is_selected {
+                            sp.text_secondary
+                        } else {
+                            sp.text_muted
+                        })
                         .child("IDX")
                 })),
         )
@@ -663,9 +788,9 @@ impl EasyRvcApp {
         let is_selected = pth_str == selected_path;
         let saved_pitch = self.config.pitch_for_model(Some(&pth_str));
         let pitch_str = if saved_pitch > 0 {
-            format!("+{saved_pitch}")
+            format!("+{saved_pitch} st")
         } else {
-            format!("{saved_pitch}")
+            format!("{saved_pitch} st")
         };
         let folder = m
             .folder_path()
@@ -678,11 +803,13 @@ impl EasyRvcApp {
             sp.layer_2
         };
         let hover_bg = if is_selected {
-            sp.accent_soft
+            sp.accent_soft_hover
         } else {
             sp.layer_2_hover
         };
 
+        let pth_click = pth_str.clone();
+        let pth_key = pth_str;
         let mut row = h_flex()
             .id(("model-row", idx))
             .w_full()
@@ -696,7 +823,13 @@ impl EasyRvcApp {
             .cursor_pointer()
             .hover(move |st| st.bg(hover_bg))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_model(pth_str.clone(), window, cx);
+                this.select_model(pth_click.clone(), window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.select_model(pth_key.clone(), window, cx);
+                }
             }));
 
         row = if is_selected {
@@ -705,8 +838,7 @@ impl EasyRvcApp {
             row.border(px(0.5)).border_color(sp.border_subtle)
         };
 
-        button_semantics(row, sp, m.display_name.clone())
-            .aria_toggled(if is_selected { Toggled::True } else { Toggled::False })
+        radio_semantics(row, sp, m.display_name.clone(), is_selected)
             .child(
             h_flex()
                 .flex_1()
@@ -744,7 +876,7 @@ impl EasyRvcApp {
                             FontWeight::MEDIUM
                         })
                         .text_color(if is_selected {
-                            sp.accent
+                            sp.accent_text
                         } else {
                             sp.text_primary
                         })
@@ -753,7 +885,11 @@ impl EasyRvcApp {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(sp.text_muted)
+                        .text_color(if is_selected {
+                            sp.text_secondary
+                        } else {
+                            sp.text_muted
+                        })
                         .child(folder),
                 ),
         )
@@ -767,9 +903,23 @@ impl EasyRvcApp {
                         .px(px(5.5))
                         .py(px(1.0))
                         .rounded(px(4.0))
-                        .bg(sp.control_bg)
+                        .bg(if is_selected {
+                            sp.layer_2
+                        } else {
+                            sp.control_bg
+                        })
+                        .border(px(0.5))
+                        .border_color(if is_selected {
+                            sp.border_subtle
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .text_size(px(12.0))
-                        .text_color(sp.text_muted)
+                        .text_color(if is_selected {
+                            sp.text_secondary
+                        } else {
+                            sp.text_muted
+                        })
                         .child("IDX")
                 }))
                 .child(
@@ -777,522 +927,20 @@ impl EasyRvcApp {
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(6.0))
-                        .bg(sp.control_bg)
+                        .bg(if is_selected {
+                            sp.layer_2
+                        } else {
+                            sp.control_bg
+                        })
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(sp.text_secondary)
+                        .text_color(if is_selected {
+                            sp.accent_text
+                        } else {
+                            sp.text_secondary
+                        })
                         .child(pitch_str),
                 ),
         )
-    }
-
-    fn render_inspector_pane(
-        &self,
-        s: Strings,
-        sp: Spectrum,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id("home-inspector-scroll")
-            .w(px(width))
-            .flex_shrink_0()
-            .h_full()
-            .bg(sp.layer_2)
-            .border_l(px(0.5))
-            .border_color(sp.border_subtle)
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .p(px(18.0))
-                    .gap(px(18.0))
-                    .child(self.render_master_block(s, sp, cx))
-                    .child(hairline(sp))
-                    .child(self.render_pitch_block(s, sp, cx))
-                    .child(hairline(sp))
-                    .child(self.render_noise_block(s, sp, cx)),
-            )
-    }
-
-    fn render_master_block(
-        &self,
-        s: Strings,
-        sp: Spectrum,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let on = self.enabled;
-        let status = self.telemetry.model_load;
-        let title = if status != ModelLoadState::Idle {
-            model_load_label(status, s)
-        } else if on && self.telemetry.running {
-            s.t("原声直通", "Mic Passthrough")
-        } else if on && self.telemetry.last_error.is_some() {
-            s.t("音频启动失败", "Audio Startup Failed")
-        } else if on {
-            s.t("正在启动音频", "Starting Audio")
-        } else {
-            s.t("实时变声", "Voice Changer")
-        };
-
-        let status_tone = match status {
-            ModelLoadState::Ready => StatusTone::Positive,
-            ModelLoadState::Failed => StatusTone::Negative,
-            _ if on => StatusTone::Accent,
-            _ => StatusTone::Neutral,
-        };
-
-        let load_progress = match status {
-            ModelLoadState::Preparing => Some(0.30f32),
-            ModelLoadState::Loading => Some(0.65f32),
-            ModelLoadState::WarmingUp => Some(0.90f32),
-            _ => None,
-        };
-
-        let selected_model = self.selected_model();
-        let has_model = selected_model.is_some();
-        let selected_name = selected_model
-            .map(|m| m.short_name().to_string())
-            .unwrap_or_else(|| s.t("未选择声音模型", "No model selected").to_string());
-
-        let load_detail = if status.is_loading() {
-            let elapsed = self
-                .telemetry
-                .model_load_started_at
-                .map(|t| t.elapsed().as_secs());
-            let detail = self
-                .telemetry
-                .model_stage_detail
-                .clone()
-                .or_else(|| self.telemetry.recent_logs.back().cloned())
-                .unwrap_or_else(|| model_load_label(status, s).to_string());
-            Some(match elapsed {
-                Some(sec) => format!("{detail} ({sec}s)"),
-                None => detail,
-            })
-        } else {
-            None
-        };
-
-        let monitor_output = if on && self.telemetry.running && self.config.monitor_enabled {
-            self.telemetry
-                .monitor_device
-                .as_deref()
-                .map(|device| format!("{}{device}", s.t("本地试听设备：", "Monitor device: ")))
-                .or_else(|| Some(s.t("本地试听设备不可用", "Monitor device unavailable").into()))
-        } else {
-            None
-        };
-
-        let cta_label = if on && status.is_loading() {
-            s.t("取消加载", "Cancel Loading")
-        } else if on {
-            s.t("停止实时变声", "Stop Voice Changer")
-        } else if !has_model {
-            s.t("请先选择音色", "Select a Voice First")
-        } else {
-            s.t("开启实时变声", "Start Voice Changer")
-        };
-        let cta_tone = if on {
-            PillTone::Negative
-        } else if !has_model {
-            PillTone::Secondary
-        } else {
-            PillTone::Accent
-        };
-
-        v_flex()
-            .w_full()
-            .gap(px(12.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(status_badge(sp, status_tone, true, title))
-                    .child(if self.hotkeys.voice_available {
-                        kbd_chip(sp, "Ctrl+Alt+M")
-                    } else {
-                        status_badge(sp, StatusTone::Notice, false, s.t("Ctrl+Alt+M 不可用", "Ctrl+Alt+M Unavailable"))
-                    }),
-            )
-            // Current voice preview strip
-            .child(
-                v_flex()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(9.0))
-                    .bg(sp.layer_1)
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(sp.text_muted)
-                            .child(s.t("当前已选音色", "Active Voice")),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(sp.text_primary)
-                            .child(selected_name),
-                    )
-                    .children(selected_model.and_then(|model| model.folder_path()).map(|folder| {
-                        div().text_size(px(12.0)).text_color(sp.text_muted).child(folder.to_owned())
-                    }))
-                    .children((on && status == ModelLoadState::Ready).then(|| {
-                        let input = self.telemetry.input_device.as_deref().unwrap_or(s.t("未知设备", "Unknown device"));
-                        let cable = self.audio_env.vbcable_capture.as_ref().map(|device| device.name.as_str())
-                            .unwrap_or(s.t("虚拟麦克风", "Virtual microphone"));
-                        let output = if self.mic_route_active && s.is_zh() {
-                            format!("已设为 Windows 默认麦克风：{cable}")
-                        } else if self.mic_route_active {
-                            format!("Windows default microphone: {cable}")
-                        } else if s.is_zh() {
-                            format!("请在聊天软件中选择「{cable}」")
-                        } else {
-                            format!("Select {cable} in your chat app")
-                        };
-                        v_flex().gap(px(3.0)).text_size(px(12.0)).text_color(sp.text_secondary)
-                            .child(format!("{}{input}", s.t("输入：", "Input: ")))
-                            .child(output)
-                    }))
-                    .children(monitor_output.map(|info| {
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(sp.text_muted)
-                            .child(info)
-                    })),
-            )
-            // Loading progress track + live step detail
-            .children(load_progress.map(|ratio| {
-                v_flex()
-                    .w_full()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.0))
-                            .rounded_full()
-                            .bg(sp.track_bg)
-                            .overflow_hidden()
-                            .child(div().h_full().w(relative(ratio)).rounded_full().bg(sp.accent)),
-                    )
-                    .children(load_detail.map(|detail| {
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .text_size(px(12.0))
-                            .text_color(sp.text_muted)
-                            .child(detail)
-                    }))
-            }))
-            // Primary Spectrum 2 Pill CTA
-            .child(
-                pill_button(
-                    "master-power-switch",
-                    sp,
-                    cta_tone,
-                    Some(IconName::Power),
-                    cta_label,
-                    true,
-                    cx.listener(|this, _, _, cx| this.toggle_master_switch(cx)),
-                )
-                .w_full(),
-            )
-            // Monitor toggle row
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.0))
-                    .pt(px(2.0))
-                    .child(
-                        Icon::new(IconName::Headphones).size(px(15.0)).text_color(sp.text_secondary),
-                    )
-                    .child(spectrum_switch(
-                        "toggle-monitor",
-                        sp,
-                        self.config.monitor_enabled,
-                        s.t("听听我的变声", "Monitor My Voice"),
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.set_monitor_enabled(*checked, cx);
-                        }),
-                    ).flex_1().justify_between()),
-            )
-    }
-
-    fn render_pitch_block(
-        &self,
-        s: Strings,
-        sp: Spectrum,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let pitch = self.current_pitch();
-        let presets: [(i32, &str); 5] = [(-12, "-12"), (-6, "-6"), (0, "0"), (6, "+6"), (12, "+12")];
-        let preset_idx = presets.iter().position(|(v, _)| *v == pitch);
-        let pitch_display = if pitch > 0 {
-            format!("+{pitch}")
-        } else {
-            format!("{pitch}")
-        };
-
-        v_flex()
-            .w_full()
-            .gap(px(10.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        v_flex()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(sp.text_primary)
-                                    .child(s.t("音调调节", "Voice Pitch")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(sp.text_muted)
-                                    .child(s.t("自动按模型独立记忆", "Saved per model")),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon_button(
-                                "pitch-dec",
-                                sp,
-                                s.t("降低音调", "Lower Pitch"),
-                                false,
-                                false,
-                                26.0,
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("−"),
-                                cx.listener(|this, _, window, cx| {
-                                    let v = this.current_pitch();
-                                    this.set_pitch(v - 1, window, cx);
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .min_w(px(38.0))
-                                    .h(px(26.0))
-                                    .px(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(sp.accent_soft)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(sp.accent_text)
-                                    .child(pitch_display),
-                            )
-                            .child(icon_button(
-                                "pitch-inc",
-                                sp,
-                                s.t("升高音调", "Raise Pitch"),
-                                false,
-                                false,
-                                26.0,
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("+"),
-                                cx.listener(|this, _, window, cx| {
-                                    let v = this.current_pitch();
-                                    this.set_pitch(v + 1, window, cx);
-                                }),
-                            )),
-                    ),
-            )
-            .child(spectrum_slider(&self.pitch_slider, &self.pitch_focus, s.t("音调", "Voice Pitch"), sp, true, cx))
-            .child(segmented_picker(
-                "pitch-presets",
-                sp,
-                presets
-                    .into_iter()
-                    .map(|(_, label)| SharedString::from(label))
-                    .collect(),
-                preset_idx,
-                true,
-                cx.listener(|this, ix: &usize, window, cx| {
-                    let vals = [-12, -6, 0, 6, 12];
-                    if let Some(&val) = vals.get(*ix) {
-                        this.set_pitch(val, window, cx);
-                    }
-                }),
-            ))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(sp.text_muted)
-                    .child(s.t(
-                        "同性别 0，男变女 +6/+12，女变男 -6/-12",
-                        "Same gender 0, M→F +6/+12, F→M -6/-12",
-                    )),
-            )
-    }
-
-    fn render_noise_block(
-        &self,
-        s: Strings,
-        sp: Spectrum,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let level_ratio = ((self.telemetry.rms_db + 80.0) / 80.0).clamp(0.0, 1.0);
-        let gate_ratio = ((self.config.threshold_db + 80.0) / 80.0).clamp(0.0, 1.0);
-
-        v_flex()
-            .w_full()
-            .gap(px(10.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(sp.text_primary)
-                            .child(s.t("降噪与门限", "Noise Gate & VAD")),
-                    )
-                    .child(spectrum_switch(
-                        "toggle-vad",
-                        sp,
-                        self.config.vad_enabled,
-                        s.t("只传人声", "Voice Only"),
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.set_vad_enabled(*checked, cx);
-                        }),
-                    )),
-            )
-            // Studio live dB meter + gate threshold line
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(14.0))
-                            .rounded(px(6.0))
-                            .bg(sp.layer_0)
-                            .border(px(0.5))
-                            .border_color(sp.border_subtle)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(level_ratio))
-                                    .bg(if self.telemetry.gated {
-                                        sp.text_muted.alpha(0.45)
-                                    } else {
-                                        sp.positive
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(relative(gate_ratio))
-                                    .w(px(0.5))
-                                    .bg(sp.negative),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(12.0))
-                            .child(
-                                div()
-                                    .text_color(sp.text_muted)
-                                    .child(if s.is_zh() {
-                                        format!("当前 {:.0} dB", self.telemetry.rms_db)
-                                    } else {
-                                        format!("Input {:.0} dB", self.telemetry.rms_db)
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(sp.text_primary)
-                                    .child(if s.is_zh() {
-                                        format!("门限 {:.0} dB", self.config.threshold_db)
-                                    } else {
-                                        format!("Gate {:.0} dB", self.config.threshold_db)
-                                    }),
-                            ),
-                    ),
-            )
-            .child(spectrum_slider(&self.gate_slider, &self.gate_focus, s.t("麦克风音量门限", "Microphone Noise Gate"), sp, false, cx))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.0))
-                            .text_color(sp.text_muted)
-                            .child(s.t(
-                                "红线移到杂音右侧一点即可静音",
-                                "Place red line just right of idle noise",
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(action_button(
-                                "gate-dec",
-                                sp,
-                                ActionTone::Soft,
-                                None,
-                                "-2dB",
-                                true,
-                                cx.listener(|this, _, window, cx| {
-                                    let v = this.config.threshold_db - 2.0;
-                                    this.set_threshold_db(v, window, cx);
-                                }),
-                            ))
-                            .child(action_button(
-                                "gate-inc",
-                                sp,
-                                ActionTone::Soft,
-                                None,
-                                "+2dB",
-                                true,
-                                cx.listener(|this, _, window, cx| {
-                                    let v = this.config.threshold_db + 2.0;
-                                    this.set_threshold_db(v, window, cx);
-                                }),
-                            )),
-                    ),
-            )
     }
 }
