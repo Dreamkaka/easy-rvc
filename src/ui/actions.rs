@@ -1,7 +1,10 @@
 use crate::config::{CloseAction, F0Method, LatencyMode};
 use crate::engine_bridge::{EngineBridge, ModelLoadState};
 use crate::i18n::LanguageSetting;
-use crate::runtime_setup::{RuntimeSetupSnapshot, available_gib};
+use crate::runtime_setup::{
+    LocalRuntimeProbe, RuntimeBackend, RuntimeSetupSnapshot, activate_runtime, available_gib,
+    inspect_local_python,
+};
 use crate::scanner::{VoiceModel, scan_models, scan_sounds};
 use crate::ui::app_view::{
     ActiveTab, EasyRvcApp, SettingsSection, SoundpadOutput, SoundpadSource, model_load_label,
@@ -15,7 +18,6 @@ use crate::win_audio::{
 use gpui_kit::{Context, Window};
 use serde_json::json;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 impl EasyRvcApp {
     fn restore_overlay_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -777,16 +779,31 @@ impl EasyRvcApp {
         .detach();
     }
 
-    pub(super) fn probe_runtime(cx: &mut Context<Self>) {
+    fn collect_runtime_probe_roots(&self) -> Vec<std::path::PathBuf> {
+        let mut roots = vec![self.runtime_root.clone()];
+        if let Some(parent) = Path::new(&self.config.models_dir).parent() {
+            roots.push(parent.to_path_buf());
+        }
+        if let Some(parent) = Path::new(&self.config.soundpad_dir).parent() {
+            roots.push(parent.to_path_buf());
+        }
+        roots
+    }
+
+    pub(super) fn probe_runtime(
+        expected_backend: Option<RuntimeBackend>,
+        extra_roots: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |weak_view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async { EngineBridge::probe_runtime() })
+                .spawn(async move { EngineBridge::probe_runtime(expected_backend, &extra_roots) })
                 .await;
             let _ = weak_view.update(cx, |this, cx| {
                 this.runtime_probe_pending = false;
                 match result {
-                    Ok(Some(runtime)) => {
+                    Ok(LocalRuntimeProbe::Ready(runtime)) => {
                         if let Some(backend) = runtime
                             .backend
                             .filter(|backend| this.gpu_plan.backend_choices().contains(backend))
@@ -795,13 +812,140 @@ impl EasyRvcApp {
                         }
                         this.engine.set_runtime(runtime);
                         this.runtime_ready = true;
+                        this.reusable_local_torch = None;
                         this.runtime_probe_error = None;
                     }
-                    Ok(None) => {}
-                    Err(error) => this.runtime_probe_error = Some(error),
+                    Ok(LocalRuntimeProbe::ReusableTorch(candidate)) => {
+                        if this.gpu_plan.backend_choices().contains(&candidate.backend) {
+                            this.selected_runtime_backend = Some(candidate.backend);
+                        }
+                        this.reusable_local_torch = Some(candidate);
+                        this.runtime_probe_error = None;
+                    }
+                    Ok(LocalRuntimeProbe::NotFound) => {
+                        this.reusable_local_torch = None;
+                    }
+                    Err(error) => {
+                        this.runtime_probe_error = Some(error);
+                    }
                 }
                 if !this.runtime_ready && this.audio_env.has_vbcable() {
                     this.show_setup_wizard = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reprobe_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_probe_pending || self.runtime_setup.phase.is_busy() {
+            return;
+        }
+        self.runtime_probe_pending = true;
+        self.runtime_probe_error = None;
+        cx.notify();
+        let expected = self.selected_runtime_backend.or(self.gpu_plan.recommended);
+        let roots = self.collect_runtime_probe_roots();
+        Self::probe_runtime(expected, roots, cx);
+    }
+
+    pub fn pick_existing_python(&mut self, cx: &mut Context<Self>) {
+        if self.folder_picker_open || self.runtime_setup.phase.is_busy() {
+            return;
+        }
+        self.folder_picker_open = true;
+        let title = self
+            .strings()
+            .t(
+                "选择本机已有 Python (python.exe)",
+                "Select Existing Local Python (python.exe)",
+            )
+            .to_string();
+        let expected_backend = self.selected_runtime_backend.or(self.gpu_plan.recommended);
+        let server = EngineBridge::resolve_server_script();
+        cx.spawn(async move |weak_view, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        rfd::FileDialog::new()
+                            .set_title(title)
+                            .add_filter("Python", &["exe"])
+                            .pick_file()
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            let Some(python_path) = picked else {
+                let _ = weak_view.update(cx, |this, cx| {
+                    this.folder_picker_open = false;
+                    cx.notify();
+                });
+                return;
+            };
+
+            let _ = weak_view.update(cx, |this, cx| {
+                this.folder_picker_open = false;
+                this.runtime_probe_pending = true;
+                this.runtime_probe_error = None;
+                cx.notify();
+            });
+
+            let inspect_res = cx
+                .background_executor()
+                .spawn(async move { inspect_local_python(&python_path, &server, expected_backend) })
+                .await;
+
+            let _ = weak_view.update(cx, |this, cx| {
+                this.runtime_probe_pending = false;
+                let s = this.strings();
+                match inspect_res {
+                    Ok(LocalRuntimeProbe::Ready(runtime)) => {
+                        let _ = activate_runtime(&runtime);
+                        if let Some(backend) = runtime
+                            .backend
+                            .filter(|b| this.gpu_plan.backend_choices().contains(b))
+                        {
+                            this.selected_runtime_backend = Some(backend);
+                        }
+                        this.engine.set_runtime(runtime);
+                        this.runtime_ready = true;
+                        this.reusable_local_torch = None;
+                        this.runtime_probe_error = None;
+                        this.banner_notice = Some(BannerNotice::info(s.t(
+                            "已直接复用本机 Python 推理环境，无需下载任何依赖！",
+                            "Reused your existing local Python runtime directly with zero downloads.",
+                        )));
+                    }
+                    Ok(LocalRuntimeProbe::ReusableTorch(candidate)) => {
+                        if this.gpu_plan.backend_choices().contains(&candidate.backend) {
+                            this.selected_runtime_backend = Some(candidate.backend);
+                        }
+                        this.reusable_local_torch = Some(candidate.clone());
+                        this.runtime_probe_error = None;
+                        this.runtime_manager.start_reuse_install(
+                            candidate,
+                            this.runtime_root.clone(),
+                            EngineBridge::resolve_server_script(),
+                        );
+                        this.runtime_setup = this.runtime_manager.snapshot();
+                    }
+                    Ok(LocalRuntimeProbe::NotFound) => {
+                        this.runtime_probe_error = Some(
+                            s.t(
+                                "所选 Python 未包含可用的 GPU 加速版 PyTorch。",
+                                "The selected Python does not contain a working GPU-accelerated PyTorch.",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(err) => {
+                        this.runtime_probe_error = Some(err);
+                    }
                 }
                 cx.notify();
             });
@@ -921,6 +1065,30 @@ impl EasyRvcApp {
         if self.runtime_setup.phase.is_busy() || self.runtime_probe_pending {
             return;
         }
+        // Prefer reusing an already-installed local NVIDIA CUDA / AMD ROCm PyTorch environment
+        // instead of forcing a fresh 10-14 GiB GPU wheel download.
+        if let Some(candidate) = self.reusable_local_torch.clone() {
+            if self.selected_runtime_backend.is_none()
+                || self.selected_runtime_backend == Some(candidate.backend)
+            {
+                self.runtime_probe_error = None;
+                self.runtime_manager.start_reuse_install(
+                    candidate,
+                    self.runtime_root.clone(),
+                    EngineBridge::resolve_server_script(),
+                );
+                self.runtime_setup = self.runtime_manager.snapshot();
+                cx.notify();
+                return;
+            }
+        }
+        self.start_fresh_runtime_install(cx);
+    }
+
+    pub fn start_fresh_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_setup.phase.is_busy() || self.runtime_probe_pending {
+            return;
+        }
         let Some(backend) = self.selected_runtime_backend else {
             let s = self.strings();
             self.banner_notice = Some(BannerNotice::error(s.t(
@@ -979,15 +1147,16 @@ impl EasyRvcApp {
         self.active_settings_section = section;
         self.audio_env = inspect_audio_environment();
         self.banner_notice = None;
-        self.settings_scroll_lock_until = Some(Instant::now() + Duration::from_millis(240));
-        self.settings_scroll.scroll_to_item(section.index());
         cx.notify();
     }
 
-    pub fn jump_to_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        self.active_settings_section = section;
-        self.settings_scroll_lock_until = Some(Instant::now() + Duration::from_millis(240));
-        self.settings_scroll.scroll_to_item(section.index());
-        cx.notify();
+    pub fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if self.active_settings_section != section {
+            self.active_settings_section = section;
+            if section == SettingsSection::Microphone {
+                self.audio_env = inspect_audio_environment();
+            }
+            cx.notify();
+        }
     }
 }

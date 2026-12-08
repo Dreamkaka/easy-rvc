@@ -21,14 +21,6 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 5] = [
-        Self::Folders,
-        Self::Runtime,
-        Self::Engine,
-        Self::Microphone,
-        Self::Appearance,
-    ];
-
     pub fn index(self) -> usize {
         match self {
             Self::Folders => 0,
@@ -38,35 +30,6 @@ impl SettingsSection {
             Self::Appearance => 4,
         }
     }
-}
-
-/// Pure scroll-spy resolver: returns whichever settings section currently leads
-/// the upper 35% reading band of the viewport, snapping to `Folders` at the very top
-/// and `Appearance` when scrolled to the bottom.
-pub(super) fn detect_active_settings_section(
-    viewport_top: f32,
-    viewport_height: f32,
-    section_tops: &[f32],
-    at_top: bool,
-    at_bottom: bool,
-) -> SettingsSection {
-    if at_top {
-        return SettingsSection::Folders;
-    }
-    if at_bottom {
-        return SettingsSection::Appearance;
-    }
-    let lead_band = (viewport_height * 0.35).max(96.0);
-    let threshold = viewport_top + lead_band;
-    let mut active = SettingsSection::Folders;
-    for (idx, &top) in section_tops.iter().enumerate() {
-        if let Some(&section) = SettingsSection::ALL.get(idx) {
-            if top <= threshold {
-                active = section;
-            }
-        }
-    }
-    active
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,38 +239,5 @@ mod tests {
             r"C:\Users\69480\.gemini\antigravity\brain\554c8f73\scratch\live_qa\local\EasyRVC\runtime",
         );
         assert_eq!(truncate_display_path(&long, 2), r"...\EasyRVC\runtime");
-    }
-
-    #[test]
-    fn scroll_spy_tracks_leading_settings_section_and_bottom() {
-        // Fixed unscrolled content-space tops matching GPUI's `bounds_for_item()`
-        let vp_origin_y = 60.0;
-        let vp_h = 640.0; // 35% lead band = 224px
-        let tops = [76.0, 380.0, 720.0, 1060.0, 1520.0];
-
-        assert_eq!(
-            detect_active_settings_section(vp_origin_y - 0.0, vp_h, &tops, true, false),
-            SettingsSection::Folders
-        );
-        // Scrolling down 120px (scroll_y = -120): threshold = 60 + 120 + 224 = 404 >= 380 -> Runtime!
-        assert_eq!(
-            detect_active_settings_section(vp_origin_y - (-120.0), vp_h, &tops, false, false),
-            SettingsSection::Runtime
-        );
-        // Scrolling down 460px (scroll_y = -460): threshold = 60 + 460 + 224 = 744 >= 720 -> Engine!
-        assert_eq!(
-            detect_active_settings_section(vp_origin_y - (-460.0), vp_h, &tops, false, false),
-            SettingsSection::Engine
-        );
-        // Scrolling down 800px (scroll_y = -800): threshold = 60 + 800 + 224 = 1084 >= 1060 -> Microphone!
-        assert_eq!(
-            detect_active_settings_section(vp_origin_y - (-800.0), vp_h, &tops, false, false),
-            SettingsSection::Microphone
-        );
-        // Bottom snap highlights Appearance even when Microphone top is still visible
-        assert_eq!(
-            detect_active_settings_section(vp_origin_y - (-800.0), vp_h, &tops, false, true),
-            SettingsSection::Appearance
-        );
     }
 }

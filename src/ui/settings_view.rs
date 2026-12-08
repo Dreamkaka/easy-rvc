@@ -7,7 +7,6 @@ use crate::ui::state::truncate_display_path;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
@@ -20,13 +19,13 @@ const HUGGINGFACE_URL: &str =
     "https://huggingface.co/chaye741/RVC-Voice-Models/tree/main";
 
 impl EasyRvcApp {
-    pub fn render_settings_anchor_bar(
+    pub fn render_settings_tab_bar(
         &self,
         s: Strings,
         sp: Spectrum,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let anchors: [(SettingsSection, &str); 5] = [
+        let tabs: [(SettingsSection, &str); 5] = [
             (SettingsSection::Folders, s.t("模型与音效", "Folders")),
             (SettingsSection::Runtime, s.t("运行环境", "Runtime")),
             (SettingsSection::Engine, s.t("算法与延迟", "Engine")),
@@ -61,10 +60,10 @@ impl EasyRvcApp {
             );
 
         let mut nav = h_flex().items_center().gap(px(6.0)).flex_wrap();
-        for (idx, (section, label)) in anchors.into_iter().enumerate() {
+        for (idx, (section, label)) in tabs.into_iter().enumerate() {
             let active = self.active_settings_section == section;
             nav = nav.child(action_button(
-                ("settings-anchor", idx),
+                ("settings-tab", idx),
                 sp,
                 if active {
                     ActionTone::AccentSoft
@@ -75,7 +74,7 @@ impl EasyRvcApp {
                 label,
                 true,
                 cx.listener(move |this, _, _, cx| {
-                    this.jump_to_settings_section(section, cx);
+                    this.select_settings_section(section, cx);
                 }),
             ));
         }
@@ -85,44 +84,21 @@ impl EasyRvcApp {
         bar
     }
 
-    pub fn render_settings_sections(
+    pub fn render_active_settings_section(
         &self,
         s: Strings,
         sp: Spectrum,
         inner_w: f32,
         cx: &mut Context<Self>,
-    ) -> Vec<Div> {
+    ) -> Div {
         let wide = inner_w >= 680.0;
-        let wrap = |section: SettingsSection, content: Div| {
-            let highlighted = self.active_settings_section == section;
-            div()
-                .w_full()
-                .pb(px(16.0))
-                .child(content.when(highlighted, |card| card.border_color(sp.accent)))
-        };
-
-        vec![
-            wrap(
-                SettingsSection::Folders,
-                self.render_dir_and_links_card(s, sp, cx),
-            ),
-            wrap(
-                SettingsSection::Runtime,
-                self.render_runtime_env_card(s, sp, cx),
-            ),
-            wrap(
-                SettingsSection::Engine,
-                self.render_engine_defaults_card(s, sp, wide, cx),
-            ),
-            wrap(
-                SettingsSection::Microphone,
-                self.render_vbcable_and_mic_card(s, sp, wide, cx),
-            ),
-            wrap(
-                SettingsSection::Appearance,
-                self.render_appearance_and_close_card(s, sp, wide, cx),
-            ),
-        ]
+        match self.active_settings_section {
+            SettingsSection::Folders => self.render_dir_and_links_card(s, sp, cx),
+            SettingsSection::Runtime => self.render_runtime_env_card(s, sp, cx),
+            SettingsSection::Engine => self.render_engine_defaults_card(s, sp, wide, cx),
+            SettingsSection::Microphone => self.render_vbcable_and_mic_card(s, sp, wide, cx),
+            SettingsSection::Appearance => self.render_appearance_and_close_card(s, sp, wide, cx),
+        }
     }
 
     fn render_dir_and_links_card(

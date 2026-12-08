@@ -426,34 +426,69 @@ impl EasyRvcApp {
                                         && !self.runtime_probe_pending
                                         && has_supported_gpu))
                                 .then(|| {
-                                    h_flex().w_full().justify_end().gap(px(8.0)).child(if busy {
-                                        action_button(
-                                            "wizard-cancel-rt",
-                                            sp,
-                                            ActionTone::Soft,
-                                            None,
-                                            s.t("取消安装", "Cancel"),
-                                            false,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.cancel_runtime_install(cx);
-                                            }),
-                                        )
-                                    } else {
-                                        pill_button(
-                                            "wizard-install-rt",
-                                            sp,
-                                            PillTone::Accent,
-                                            Some(IconName::Download),
-                                            s.t(
-                                                "一键自动配置推理环境",
-                                                "Install Inference Runtime",
-                                            ),
-                                            false,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.start_runtime_install(cx);
-                                            }),
-                                        )
-                                    })
+                                    let can_reuse = self.reusable_local_torch.as_ref().is_some_and(
+                                        |c| {
+                                            self.selected_runtime_backend.is_none()
+                                                || self.selected_runtime_backend == Some(c.backend)
+                                        },
+                                    );
+                                    h_flex()
+                                        .w_full()
+                                        .justify_end()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .children((!busy).then(|| {
+                                            action_button(
+                                                "wizard-pick-existing-py",
+                                                sp,
+                                                ActionTone::Soft,
+                                                Some(IconName::FolderOpen),
+                                                s.t("选择本机已有 Python", "Use Local Python"),
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.pick_existing_python(cx);
+                                                }),
+                                            )
+                                        }))
+                                        .child(if busy {
+                                            action_button(
+                                                "wizard-cancel-rt",
+                                                sp,
+                                                ActionTone::Soft,
+                                                None,
+                                                s.t("取消安装", "Cancel"),
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cancel_runtime_install(cx);
+                                                }),
+                                            )
+                                        } else {
+                                            pill_button(
+                                                "wizard-install-rt",
+                                                sp,
+                                                PillTone::Accent,
+                                                Some(if can_reuse {
+                                                    IconName::Sparkles
+                                                } else {
+                                                    IconName::Download
+                                                }),
+                                                if can_reuse {
+                                                    s.t(
+                                                        "复用本机 PyTorch（仅补齐轻量依赖）",
+                                                        "Reuse Local PyTorch (Fast)",
+                                                    )
+                                                } else {
+                                                    s.t(
+                                                        "一键自动配置推理环境",
+                                                        "Install Inference Runtime",
+                                                    )
+                                                },
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.start_runtime_install(cx);
+                                                }),
+                                            )
+                                        })
                                 }),
                             ),
                     )

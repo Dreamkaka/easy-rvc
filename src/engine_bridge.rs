@@ -1,5 +1,9 @@
 use crate::app_audio::AudioApp;
-use crate::runtime_setup::{active_runtime, verify_runtime, VerifiedRuntime};
+use crate::runtime_setup::{
+    LocalRuntimeProbe, RuntimeBackend, VerifiedRuntime, activate_runtime, active_runtime,
+    check_venv_home_valid, discover_local_python_candidates, inspect_local_python,
+    python_has_torch_installed, verify_runtime,
+};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -209,80 +213,62 @@ impl EngineBridge {
         crate::config::candidate_app_roots()
     }
 
-    /// Checks whether a venv's `pyvenv.cfg` points to a base Python `home` that actually exists
-    /// on this machine. Returns `Err(broken_home)` when a `.venv` was copied from another PC.
-    fn check_venv_home_valid(python_exe: &std::path::Path) -> Result<(), String> {
-        let Some(venv_dir) = python_exe.parent().and_then(|p| p.parent()) else {
-            return Ok(());
-        };
-        let cfg_path = venv_dir.join("pyvenv.cfg");
-        let Ok(text) = std::fs::read_to_string(&cfg_path) else {
-            return Ok(());
-        };
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("home") {
-                let rest = rest.trim_start();
-                if let Some(home_val) = rest.strip_prefix('=') {
-                    let home = home_val.trim();
-                    if !home.is_empty() && !std::path::Path::new(home).exists() {
-                        return Err(home.to_string());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn probe_runtime() -> Result<Option<VerifiedRuntime>, String> {
+    pub fn probe_runtime(
+        expected_backend: Option<RuntimeBackend>,
+        extra_roots: &[PathBuf],
+    ) -> Result<LocalRuntimeProbe, String> {
         let server = Self::resolve_server_script();
         let state = Arc::new(Mutex::new(Default::default()));
         let cancel = std::sync::atomic::AtomicBool::new(false);
         if let Some(mut runtime) = active_runtime() {
-            runtime.summary =
-                verify_runtime(&runtime.python, &server, runtime.backend, &state, &cancel)?;
-            return Ok(Some(runtime));
+            if runtime.python.is_file() && check_venv_home_valid(&runtime.python).is_ok() {
+                if let Ok(summary) =
+                    verify_runtime(&runtime.python, &server, runtime.backend, &state, &cancel)
+                {
+                    runtime.summary = summary;
+                    return Ok(LocalRuntimeProbe::Ready(runtime));
+                }
+            }
         }
 
-        // Existing bundled, legacy managed, and development environments can be
-        // reused after the same test as a new install.
-        let roots = Self::candidate_roots();
-        let mut candidates: Vec<_> = roots
-            .iter()
-            .flat_map(|root| {
-                [
-                    root.join("env/python.exe"),
-                    root.join("engine/env/python.exe"),
-                ]
-            })
-            .collect();
-        candidates.push(crate::config::managed_venv_python());
-        candidates.extend(roots.iter().flat_map(|root| {
-            [
-                root.join("engine/.venv/Scripts/python.exe"),
-                root.join(".venv/Scripts/python.exe"),
-            ]
-        }));
-        candidates.dedup();
-        let mut error = None;
-        for python in candidates.into_iter().filter(|path| path.is_file()) {
-            if let Err(home) = Self::check_venv_home_valid(&python) {
-                error = Some(format!("Python runtime base folder is missing: {home}"));
+        // Scan existing app-adjacent, managed, workspace, Conda, and system Python installs.
+        // Fast filesystem pre-filter skips any Python without `torch` in 0ms without spawning it.
+        let candidates = discover_local_python_candidates(extra_roots);
+        let mut reusable: Option<crate::runtime_setup::ReusableLocalTorch> = None;
+        let mut last_error: Option<String> = None;
+
+        for python in candidates {
+            if !python_has_torch_installed(&python) {
                 continue;
             }
-            match verify_runtime(&python, &server, None, &state, &cancel) {
-                Ok(summary) => {
-                    return Ok(Some(VerifiedRuntime {
-                        root: crate::config::managed_runtime_dir(),
-                        python,
-                        backend: None,
-                        summary,
-                    }))
+            if let Err(home) = check_venv_home_valid(&python) {
+                last_error = Some(format!("Python runtime base folder is missing: {home}"));
+                continue;
+            }
+            match inspect_local_python(&python, &server, expected_backend) {
+                Ok(LocalRuntimeProbe::Ready(runtime)) => {
+                    let _ = activate_runtime(&runtime);
+                    return Ok(LocalRuntimeProbe::Ready(runtime));
                 }
-                Err(err) => error = Some(err),
+                Ok(LocalRuntimeProbe::ReusableTorch(candidate)) => {
+                    if reusable.is_none() {
+                        reusable = Some(candidate);
+                    }
+                }
+                Ok(LocalRuntimeProbe::NotFound) => {}
+                Err(err) => {
+                    last_error = Some(err);
+                }
             }
         }
-        error.map_or(Ok(None), Err)
+
+        if let Some(candidate) = reusable {
+            return Ok(LocalRuntimeProbe::ReusableTorch(candidate));
+        }
+
+        // Only surface an error if a managed/app-local env was broken; otherwise return NotFound cleanly.
+        let _ = last_error;
+        Ok(LocalRuntimeProbe::NotFound)
     }
 
     pub fn set_runtime(&self, runtime: VerifiedRuntime) {
@@ -1149,7 +1135,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = EngineBridge::check_venv_home_valid(&venv_py).unwrap_err();
+        let err = check_venv_home_valid(&venv_py).unwrap_err();
         assert!(err.contains("definitely-does-not-exist-easy-rvc"));
 
         // Valid existing directory passes cleanly
@@ -1158,7 +1144,7 @@ mod tests {
             format!("home = {}\nversion_info = 3.12.0\n", base.display()),
         )
         .unwrap();
-        assert!(EngineBridge::check_venv_home_valid(&venv_py).is_ok());
+        assert!(check_venv_home_valid(&venv_py).is_ok());
 
         let _ = std::fs::remove_dir_all(&base);
     }

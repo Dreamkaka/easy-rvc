@@ -134,6 +134,28 @@ impl RuntimeManager {
         root: PathBuf,
         server: PathBuf,
     ) {
+        self.spawn_setup_worker(root.clone(), move |state, cancel| {
+            run_install_pipeline(backend, rocm_gfx, &root, &server, state, cancel)
+        });
+    }
+
+    pub fn start_reuse_install(
+        &self,
+        candidate: ReusableLocalTorch,
+        root: PathBuf,
+        server: PathBuf,
+    ) {
+        self.spawn_setup_worker(root.clone(), move |state, cancel| {
+            run_reuse_pipeline(&candidate, &root, &server, state, cancel)
+        });
+    }
+
+    fn spawn_setup_worker<F>(&self, log_root: PathBuf, job: F)
+    where
+        F: FnOnce(&Arc<Mutex<RuntimeSetupSnapshot>>, &AtomicBool) -> Result<VerifiedRuntime, String>
+            + Send
+            + 'static,
+    {
         let Ok(mut worker) = self.worker.lock() else {
             return;
         };
@@ -153,7 +175,7 @@ impl RuntimeManager {
         let state = Arc::clone(&self.state);
         let cancel = Arc::clone(&self.cancel);
         *worker = Some(std::thread::spawn(move || {
-            let result = run_install_pipeline(backend, rocm_gfx, &root, &server, &state, &cancel);
+            let result = job(&state, &cancel);
             if let Ok(mut st) = state.lock() {
                 match result {
                     Ok(runtime) => {
@@ -162,6 +184,7 @@ impl RuntimeManager {
                     }
                     Err(_) if cancel.load(Ordering::SeqCst) => st.phase = SetupPhase::Cancelled,
                     Err(err) => {
+                        write_setup_error_log(&log_root, &err);
                         st.phase = SetupPhase::Failed;
                         st.error = Some(err);
                     }
@@ -212,6 +235,25 @@ pub struct VerifiedRuntime {
     pub summary: String,
 }
 
+/// An existing local Python environment (Conda / venv / system) that already provides a working
+/// GPU-accelerated PyTorch build and can be reused without re-downloading 10+ GiB of GPU wheels.
+#[derive(Debug, Clone)]
+pub struct ReusableLocalTorch {
+    pub python: PathBuf,
+    pub site_packages: PathBuf,
+    pub backend: RuntimeBackend,
+    pub torch_version: String,
+    pub summary: String,
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LocalRuntimeProbe {
+    Ready(VerifiedRuntime),
+    ReusableTorch(ReusableLocalTorch),
+    NotFound,
+}
+
 fn activation_path() -> PathBuf {
     user_data_dir().join("active-runtime.json")
 }
@@ -220,8 +262,413 @@ pub fn active_runtime() -> Option<VerifiedRuntime> {
     serde_json::from_slice(&std::fs::read(activation_path()).ok()?).ok()
 }
 
+pub fn activate_runtime(runtime: &VerifiedRuntime) -> Result<(), String> {
+    write_json(&activation_path(), runtime)
+        .map_err(|err| format!("Could not activate the runtime: {err}"))
+}
+
 pub fn preferred_runtime_root() -> PathBuf {
     active_runtime().map_or_else(managed_runtime_dir, |runtime| runtime.root)
+}
+
+/// Maximum safe length for a Windows ROCm 7 venv root path.
+/// `rocm-sdk-libraries` contains Tensile `.dat.zlib` files with 184-char relative paths;
+/// exceeding `259 - 184 = 75` chars triggers a `MAX_PATH` `0xC0000005` crash in `libhipblaslt.dll`.
+const ROCM_MAX_VENV_ROOT_LEN: usize = 72;
+
+fn write_setup_error_log(runtime_dir: &Path, err: &str) {
+    let _ = std::fs::create_dir_all(runtime_dir);
+    let _ = std::fs::write(runtime_dir.join("last-setup.log"), err);
+}
+
+/// Extracts the most informative error lines from a setup or runtime crash log,
+/// surfacing exception headers (`Exception Code:`, `RuntimeError:`, `error:`) and top
+/// stack frames (`#0..#2`) instead of unhelpful tail frames (`#76..#79`, `KERNEL32.DLL`).
+pub fn summarize_runtime_error(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    // Native crash dump (e.g. `Exception Code: 0xC0000005` + `#0 ...`): keep header + top 2 frames.
+    if let Some(exc_idx) = lines
+        .iter()
+        .position(|l| l.starts_with("Exception Code:") || l.starts_with("Fatal Python error:"))
+    {
+        return lines[exc_idx..]
+            .iter()
+            .take(3)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+
+    // Structured error/cause lines (Python tracebacks, uv resolver errors, custom messages).
+    let highlights: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.starts_with("error:")
+                || low.starts_with("cause:")
+                || low.contains("runtimeerror:")
+                || low.contains("modulenotfounderror:")
+                || low.contains("importerror:")
+                || low.contains("oserror:")
+                || low.contains("max_path")
+                || low.contains("timed out")
+        })
+        .collect();
+    if !highlights.is_empty() {
+        return highlights
+            .into_iter()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+
+    lines
+        .iter()
+        .rev()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Checks whether a venv's `pyvenv.cfg` points to a base Python `home` that actually exists
+/// on this machine. Returns `Err(broken_home)` when a `.venv` was copied from another PC.
+pub fn check_venv_home_valid(python_exe: &Path) -> Result<(), String> {
+    let Some(venv_dir) = python_exe.parent().and_then(|p| p.parent()) else {
+        return Ok(());
+    };
+    let cfg_path = venv_dir.join("pyvenv.cfg");
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return Ok(());
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("home") {
+            let rest = rest.trim_start();
+            if let Some(home_val) = rest.strip_prefix('=') {
+                let home = home_val.trim();
+                if !home.is_empty() && !Path::new(home).exists() {
+                    return Err(home.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fast filesystem pre-filter (0ms, no subprocess): checks whether `torch/__init__.py`
+/// exists in this Python environment's `Lib/site-packages`.
+pub fn python_has_torch_installed(python_exe: &Path) -> bool {
+    let Some(py_dir) = python_exe.parent() else {
+        return false;
+    };
+    let mut site_dirs = vec![py_dir.join("Lib").join("site-packages")];
+    if let Some(parent) = py_dir.parent() {
+        site_dirs.push(parent.join("Lib").join("site-packages"));
+    }
+    site_dirs
+        .into_iter()
+        .any(|dir| dir.join("torch").join("__init__.py").is_file())
+}
+
+fn is_windows_store_stub(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("\\microsoft\\windowsapps\\")
+}
+
+fn push_python_candidate(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, path: PathBuf) {
+    if !path.is_file() || is_windows_store_stub(&path) {
+        return;
+    }
+    let normalized = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.clone())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if seen.iter().any(|existing| existing == &normalized) {
+        return;
+    }
+    seen.push(normalized);
+    out.push(path);
+}
+
+fn push_env_root_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, root: &Path) {
+    for rel in [
+        "python.exe",
+        "Scripts\\python.exe",
+        "env\\python.exe",
+        "engine\\env\\python.exe",
+        "engine\\.venv\\Scripts\\python.exe",
+        ".venv\\Scripts\\python.exe",
+        "venv\\Scripts\\python.exe",
+    ] {
+        push_python_candidate(out, seen, root.join(rel));
+    }
+}
+
+fn push_conda_root_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, conda_root: &Path) {
+    if !conda_root.is_dir() {
+        return;
+    }
+    push_python_candidate(out, seen, conda_root.join("python.exe"));
+    if let Ok(entries) = std::fs::read_dir(conda_root.join("envs")) {
+        for entry in entries.flatten() {
+            let env_dir = entry.path();
+            if env_dir.is_dir() {
+                push_python_candidate(out, seen, env_dir.join("python.exe"));
+            }
+        }
+    }
+}
+
+fn push_managed_runtime_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, runtime_root: &Path) {
+    if !runtime_root.is_dir() {
+        return;
+    }
+    push_python_candidate(out, seen, runtime_root.join("venv").join("Scripts").join("python.exe"));
+    if let Ok(entries) = std::fs::read_dir(runtime_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('v') {
+                    push_python_candidate(out, seen, p.join("Scripts").join("python.exe"));
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(runtime_root.join("environments")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                push_python_candidate(
+                    out,
+                    seen,
+                    p.join("venv").join("Scripts").join("python.exe"),
+                );
+            }
+        }
+    }
+}
+
+/// Discovers existing local Python environments across app directories, managed runtimes,
+/// user project folders, Conda/Mamba/Miniconda installations, virtualenvs, and system Pythons.
+pub fn discover_local_python_candidates(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+
+    // 1. Explicit user override
+    if let Ok(py) = std::env::var("EASY_RVC_PYTHON") {
+        let p = PathBuf::from(py.trim());
+        push_python_candidate(&mut out, &mut seen, p);
+    }
+
+    // 2. App-adjacent & workspace environments
+    for root in crate::config::candidate_app_roots() {
+        push_env_root_pythons(&mut out, &mut seen, &root);
+    }
+
+    // 3. Managed runtime environments (legacy `venv/`, short `v*/`, and `environments/*/venv/`)
+    push_python_candidate(&mut out, &mut seen, crate::config::managed_venv_python());
+    push_managed_runtime_pythons(&mut out, &mut seen, &managed_runtime_dir());
+
+    // 4. Caller-provided project roots (e.g. parent directories of configured models/soundpad folders)
+    for root in extra_roots {
+        push_env_root_pythons(&mut out, &mut seen, root);
+        push_managed_runtime_pythons(&mut out, &mut seen, root);
+    }
+
+    // 5. Active shell virtual environment / Conda environment
+    for var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(dir) = std::env::var(var) {
+            push_env_root_pythons(&mut out, &mut seen, Path::new(dir.trim()));
+        }
+    }
+
+    // 6. Conda environments registry (`%USERPROFILE%\.conda\environments.txt`) + standard Conda roots
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        if let Ok(env_list) = std::fs::read_to_string(profile.join(".conda").join("environments.txt"))
+        {
+            for line in env_list.lines() {
+                let dir = line.trim();
+                if !dir.is_empty() {
+                    push_env_root_pythons(&mut out, &mut seen, Path::new(dir));
+                }
+            }
+        }
+        for name in ["miniconda3", "anaconda3", "miniforge3", "mambaforge", ".conda"] {
+            push_conda_root_pythons(&mut out, &mut seen, &profile.join(name));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        for name in ["miniconda3", "anaconda3", "miniforge3", "mambaforge"] {
+            push_conda_root_pythons(&mut out, &mut seen, &local.join(name));
+        }
+        // Standard per-user Python installs (`%LOCALAPPDATA%\Programs\Python\Python3*`)
+        if let Ok(entries) = std::fs::read_dir(local.join("Programs").join("Python")) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    push_python_candidate(&mut out, &mut seen, entry.path().join("python.exe"));
+                }
+            }
+        }
+    }
+    for base in ["C:\\ProgramData", "C:\\", "D:\\"] {
+        let base = Path::new(base);
+        for name in ["miniconda3", "anaconda3", "miniforge3", "mambaforge"] {
+            push_conda_root_pythons(&mut out, &mut seen, &base.join(name));
+        }
+    }
+
+    // 7. System Pythons via `py -0p` and `where.exe python` (hidden, quick 2s timeout)
+    #[cfg(windows)]
+    {
+        for (prog, args) in [("py", vec!["-0p"]), ("where.exe", vec!["python"])] {
+            let mut cmd = Command::new(prog);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            if let Ok(output) = cmd.output() {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        // `py -0p` format: `-V:3.12 *        C:\...\python.exe`
+                        let candidate = if let Some(idx) = trimmed.find(":\\") {
+                            if idx >= 1 {
+                                &trimmed[idx - 1..]
+                            } else {
+                                trimmed
+                            }
+                        } else {
+                            trimmed
+                        };
+                        push_python_candidate(&mut out, &mut seen, PathBuf::from(candidate.trim()));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct TorchInspectPayload {
+    backend: String,
+    torch_version: String,
+    summary: String,
+    site_packages: String,
+    missing: Vec<String>,
+    #[serde(default)]
+    ready: bool,
+}
+
+/// Inspects a specific local `python.exe` to determine whether it is already completely ready
+/// (`Ready`), has reusable GPU PyTorch missing only small audio packages (`ReusableTorch`),
+/// or cannot be used (`Err`).
+pub fn inspect_local_python(
+    python: &Path,
+    server: &Path,
+    expected_backend: Option<RuntimeBackend>,
+) -> Result<LocalRuntimeProbe, String> {
+    let engine = server
+        .parent()
+        .filter(|_| server.is_file())
+        .ok_or("Audio engine files are missing")?;
+    if !python.is_file() {
+        return Err(format!("Python executable not found: {}", python.display()));
+    }
+    if let Err(broken_home) = check_venv_home_valid(python) {
+        return Err(format!("Python base interpreter is missing: {broken_home}"));
+    }
+
+    let backend_arg = match expected_backend {
+        Some(RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy) => "cuda",
+        Some(RuntimeBackend::Rocm) => "rocm",
+        None => "auto",
+    };
+    let state = Arc::new(Mutex::new(RuntimeSetupSnapshot::default()));
+    let cancel = AtomicBool::new(false);
+
+    let mut command = Command::new(python);
+    command
+        .current_dir(engine)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("EASY_RVC_CACHE_DIR", crate::config::assets_cache_dir())
+        .arg(server)
+        .args(["--inspect-torch", backend_arg]);
+
+    let output = run_hidden(&mut command, Duration::from_secs(90), &state, &cancel)?;
+    let raw_json = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Torch inspect: "))
+        .ok_or("This Python environment does not expose a compatible GPU PyTorch runtime.")?;
+    let info: TorchInspectPayload = serde_json::from_str(raw_json)
+        .map_err(|err| format!("Failed to parse Python inspection output: {err}"))?;
+
+    let detected_backend = if info.backend.eq_ignore_ascii_case("rocm") {
+        RuntimeBackend::Rocm
+    } else if expected_backend == Some(RuntimeBackend::CudaLegacy) {
+        RuntimeBackend::CudaLegacy
+    } else {
+        RuntimeBackend::Cuda
+    };
+
+    if info.missing.is_empty() {
+        let summary = if info.ready {
+            info.summary
+        } else {
+            verify_runtime(python, server, Some(detected_backend), &state, &cancel)?
+        };
+        let root = managed_runtime_dir();
+        return Ok(LocalRuntimeProbe::Ready(VerifiedRuntime {
+            root,
+            python: python.to_path_buf(),
+            backend: Some(detected_backend),
+            summary,
+        }));
+    }
+
+    let site_packages = PathBuf::from(&info.site_packages);
+    if !site_packages.is_dir() {
+        return Err("Could not locate site-packages for the selected Python environment.".into());
+    }
+
+    Ok(LocalRuntimeProbe::ReusableTorch(ReusableLocalTorch {
+        python: python.to_path_buf(),
+        site_packages,
+        backend: detected_backend,
+        torch_version: info.torch_version,
+        summary: info.summary,
+        missing: info.missing,
+    }))
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -672,6 +1119,309 @@ impl Drop for PendingEnvironment {
     }
 }
 
+fn short_venv_tag() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mix = ((nanos as u64) ^ ((std::process::id() as u64) << 16)) % (36 * 36 * 36 * 36);
+    const CHARS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut n = mix;
+    let mut buf = [b'0'; 4];
+    for slot in buf.iter_mut().rev() {
+        *slot = CHARS[(n % 36) as usize];
+        n /= 36;
+    }
+    format!("v{}", std::str::from_utf8(&buf).unwrap_or("0001"))
+}
+
+fn check_rocm_path_budget(backend: RuntimeBackend, venv_dir: &Path) -> Result<(), String> {
+    if backend == RuntimeBackend::Rocm {
+        let len = venv_dir.as_os_str().len();
+        if len > ROCM_MAX_VENV_ROOT_LEN {
+            return Err(format!(
+                "AMD ROCm 7 依赖路径过长（当前目录 {} 共 {len} 字符，超过 Windows MAX_PATH 安全上限 {ROCM_MAX_VENV_ROOT_LEN} 字符），请点击「更改」选择更短的路径（例如 C:\\EasyRVC-rt 或 D:\\EasyRVC-rt）。",
+                venv_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_superseded_venvs(runtime_dir: &Path, keep_venv: &Path) {
+    let keep_lower = keep_venv.to_string_lossy().to_ascii_lowercase();
+    if let Ok(entries) = std::fs::read_dir(runtime_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('v') && p.to_string_lossy().to_ascii_lowercase() != keep_lower {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+    // Remove legacy deep `environments/` folders that could exceed MAX_PATH.
+    let legacy_envs = runtime_dir.join("environments");
+    if legacy_envs.is_dir() && !keep_lower.starts_with(&legacy_envs.to_string_lossy().to_ascii_lowercase()) {
+        let _ = std::fs::remove_dir_all(&legacy_envs);
+    }
+}
+
+fn resolve_base_python_for_reuse(python_exe: &Path) -> PathBuf {
+    if let Some(venv_dir) = python_exe.parent().and_then(|p| p.parent()) {
+        if let Ok(text) = std::fs::read_to_string(venv_dir.join("pyvenv.cfg")) {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("home") {
+                    if let Some(home) = rest.trim_start().strip_prefix('=').map(str::trim) {
+                        let base = PathBuf::from(home).join("python.exe");
+                        if base.is_file() {
+                            return base;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    python_exe.to_path_buf()
+}
+
+fn install_aux_rvc_deps(
+    uv: &Path,
+    venv_py_str: &str,
+    uv_envs: &[(&str, &str)],
+    only_missing: Option<&[String]>,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let torch_dependent = [
+        "torchfcpe",
+        "torchcrepe",
+        "resampy",
+        "local-attention",
+        "hyper-connections",
+    ];
+    let general_deps = [
+        "numpy",
+        "scipy",
+        "sounddevice",
+        "soundfile",
+        "soxr",
+        "librosa",
+        "webrtcvad-wheels",
+        "transformers",
+        "faiss-cpu",
+        "einops",
+        "requests",
+        "onnxruntime",
+    ];
+
+    let need = |pkg: &str| -> bool {
+        match only_missing {
+            None => true,
+            Some(list) => list.iter().any(|m| m.eq_ignore_ascii_case(pkg)),
+        }
+    };
+
+    // Install packages that declare a `torch` dependency with `--no-deps` so PyPI can NEVER
+    // replace the installed NVIDIA CUDA or AMD ROCm PyTorch build with a CPU wheel.
+    let mut no_deps_args: Vec<&str> = vec!["pip", "install", "--python", venv_py_str, "--no-deps"];
+    let mut no_deps_count = 0usize;
+    for pkg in torch_dependent {
+        if need(pkg) {
+            no_deps_args.push(pkg);
+            no_deps_count += 1;
+        }
+    }
+    if no_deps_count > 0 {
+        run_hidden_command(uv, &no_deps_args, uv_envs, state, cancel)?;
+    }
+
+    let mut general_args: Vec<&str> = vec![
+        "pip",
+        "install",
+        "--python",
+        venv_py_str,
+        "--no-upgrade",
+    ];
+    let mut general_count = 0usize;
+    for pkg in general_deps {
+        if need(pkg) {
+            general_args.push(pkg);
+            general_count += 1;
+        }
+    }
+    if general_count > 0 {
+        run_hidden_command(uv, &general_args, uv_envs, state, cancel)?;
+    }
+
+    Ok(())
+}
+
+fn run_reuse_pipeline(
+    candidate: &ReusableLocalTorch,
+    runtime_dir: &Path,
+    server: &Path,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Result<VerifiedRuntime, String> {
+    if !runtime_dir.is_absolute() {
+        return Err("The runtime folder must be an absolute path".into());
+    }
+    // Reusing local PyTorch only needs ~1 GiB for lightweight audio packages (instead of 10-14 GiB).
+    if let Some(free) = available_gib(runtime_dir) {
+        if free < 1 {
+            return Err(format!(
+                "{}: {free} GiB free, at least 1 GiB required",
+                runtime_dir.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(runtime_dir)
+        .map_err(|err| format!("{}: {err}", runtime_dir.display()))?;
+
+    let venv_dir = runtime_dir.join(short_venv_tag());
+    check_rocm_path_budget(candidate.backend, &venv_dir)?;
+    let mut pending = PendingEnvironment(Some(venv_dir.clone()));
+    let venv_py = venv_dir.join("Scripts").join("python.exe");
+    let cache_dir = runtime_dir.join("uv-cache");
+    let temp_dir = runtime_dir.join(".tmp");
+    std::fs::create_dir_all(&temp_dir).map_err(|err| err.to_string())?;
+
+    update_status(state, SetupPhase::DownloadingUv);
+    let uv = ensure_uv(&runtime_dir.join("tools"), &temp_dir, state, cancel)?;
+    let _ = std::fs::remove_file(temp_dir.join("uv.zip"));
+
+    let base_python = resolve_base_python_for_reuse(&candidate.python);
+    let base_py_str = base_python.to_string_lossy();
+    let cache = cache_dir.to_string_lossy();
+    let temp = temp_dir.to_string_lossy();
+    let venv = venv_dir.to_string_lossy();
+    let venv_py_str = venv_py.to_string_lossy();
+    let uv_envs = [
+        ("UV_CACHE_DIR", cache.as_ref()),
+        ("UV_LINK_MODE", "hardlink"),
+        ("TEMP", temp.as_ref()),
+        ("TMP", temp.as_ref()),
+        ("UV_HTTP_TIMEOUT", "90"),
+        ("UV_NO_CONFIG", "1"),
+        ("PYTHONUTF8", "1"),
+    ];
+
+    update_status(state, SetupPhase::CreatingVenv);
+    run_hidden_command(
+        &uv,
+        &["venv", "--no-python-downloads", "--python", &base_py_str, &venv],
+        &uv_envs,
+        state,
+        cancel,
+    )?;
+
+    // Link existing local PyTorch + CUDA/ROCm site-packages via a `.pth` file so we reuse them
+    // in place without copying or polluting the user's original environment.
+    let overlay_site = venv_dir.join("Lib").join("site-packages");
+    std::fs::create_dir_all(&overlay_site).map_err(|err| err.to_string())?;
+    let pth_path = overlay_site.join("easy_rvc_reused_torch.pth");
+    std::fs::write(&pth_path, format!("{}\n", candidate.site_packages.display()))
+        .map_err(|err| format!("Failed to link local PyTorch site-packages: {err}"))?;
+
+    // If the reused Python belongs to a Conda environment, also register its `Library/bin` DLL path.
+    if let Some(env_root) = candidate.python.parent() {
+        let conda_dll_dir = env_root.join("Library").join("bin");
+        if conda_dll_dir.is_dir() {
+            let sitecustomize = overlay_site.join("sitecustomize.py");
+            let escaped = conda_dll_dir.display().to_string().replace('\\', "\\\\");
+            let code = format!(
+                "import os\nif hasattr(os, 'add_dll_directory') and os.path.isdir(r'{escaped}'):\n    os.add_dll_directory(r'{escaped}')\n"
+            );
+            let _ = std::fs::write(sitecustomize, code);
+        }
+    }
+
+    // If `torchaudio` is missing from the local PyTorch env, install only matching `torchaudio`
+    // without touching the already-installed local `torch`.
+    if candidate
+        .missing
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case("torchaudio"))
+    {
+        update_status(state, SetupPhase::InstallingTorch);
+        let ta_spec = format!("torchaudio=={}", candidate.torch_version);
+        if candidate.backend == RuntimeBackend::Rocm {
+            run_hidden_command(
+                &uv,
+                &[
+                    "pip",
+                    "install",
+                    "--python",
+                    &venv_py_str,
+                    "--no-deps",
+                    "--index-url",
+                    "https://repo.amd.com/rocm/whl-multi-arch/",
+                    &ta_spec,
+                ],
+                &uv_envs,
+                state,
+                cancel,
+            )?;
+        } else {
+            let cu_tag = candidate
+                .torch_version
+                .split('+')
+                .nth(1)
+                .filter(|t| t.starts_with("cu"))
+                .unwrap_or("cu128");
+            let idx_url = format!("https://download.pytorch.org/whl/{cu_tag}");
+            run_hidden_command(
+                &uv,
+                &[
+                    "pip",
+                    "install",
+                    "--python",
+                    &venv_py_str,
+                    "--no-deps",
+                    "--index-url",
+                    &idx_url,
+                    &ta_spec,
+                ],
+                &uv_envs,
+                state,
+                cancel,
+            )?;
+        }
+    }
+
+    update_status(state, SetupPhase::InstallingDeps);
+    install_aux_rvc_deps(
+        &uv,
+        &venv_py_str,
+        &uv_envs,
+        Some(&candidate.missing),
+        state,
+        cancel,
+    )?;
+
+    update_status(state, SetupPhase::Verifying);
+    let summary = verify_runtime(&venv_py, server, Some(candidate.backend), state, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Installation cancelled".into());
+    }
+    let runtime = VerifiedRuntime {
+        root: runtime_dir.to_owned(),
+        python: venv_py,
+        backend: Some(candidate.backend),
+        summary,
+    };
+    activate_runtime(&runtime)?;
+    pending.0 = None;
+    cleanup_superseded_venvs(runtime_dir, &venv_dir);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(runtime)
+}
+
 fn run_install_pipeline(
     backend: RuntimeBackend,
     rocm_gfx: Option<&'static str>,
@@ -692,26 +1442,22 @@ fn run_install_pipeline(
             ));
         }
     }
-    // Each venv stays where uv created it. Activation happens only after the engine test.
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| err.to_string())?
-        .as_nanos();
-    let parent = runtime_dir.join("environments");
-    std::fs::create_dir_all(&parent).map_err(|err| format!("{}: {err}", parent.display()))?;
-    let session = parent.join(format!("{}-{timestamp}", std::process::id()));
-    std::fs::create_dir(&session).map_err(|err| err.to_string())?;
-    let mut pending = PendingEnvironment(Some(session.clone()));
-    let venv_dir = session.join("venv");
+    // Use a short directory name (`<runtime_dir>\v<4-char>`) instead of deep nested timestamps so
+    // AMD ROCm 7's 184-character Tensile library paths stay safely below Windows MAX_PATH (260).
+    std::fs::create_dir_all(runtime_dir)
+        .map_err(|err| format!("{}: {err}", runtime_dir.display()))?;
+    let venv_dir = runtime_dir.join(short_venv_tag());
+    check_rocm_path_budget(backend, &venv_dir)?;
+    let mut pending = PendingEnvironment(Some(venv_dir.clone()));
     let venv_py = venv_dir.join("Scripts").join("python.exe");
     let python_dir = runtime_dir.join(".python");
     let cache_dir = runtime_dir.join("uv-cache");
-    let temp_dir = session.join("temp");
-    std::fs::create_dir(&temp_dir).map_err(|err| err.to_string())?;
+    let temp_dir = runtime_dir.join(".tmp");
+    std::fs::create_dir_all(&temp_dir).map_err(|err| err.to_string())?;
 
     update_status(state, SetupPhase::DownloadingUv);
-    let uv = ensure_uv(&runtime_dir.join("tools"), &session, state, cancel)?;
-    let _ = std::fs::remove_file(session.join("uv.zip"));
+    let uv = ensure_uv(&runtime_dir.join("tools"), &temp_dir, state, cancel)?;
+    let _ = std::fs::remove_file(temp_dir.join("uv.zip"));
     let py_dir = python_dir.to_string_lossy();
     let cache = cache_dir.to_string_lossy();
     let temp = temp_dir.to_string_lossy();
@@ -803,48 +1549,7 @@ fn run_install_pipeline(
     }
 
     update_status(state, SetupPhase::InstallingDeps);
-    run_hidden_command(
-        &uv,
-        &[
-            "pip",
-            "install",
-            "--python",
-            &venv_py_str,
-            "--no-deps",
-            "torchfcpe",
-            "torchcrepe",
-            "resampy",
-        ],
-        &uv_envs,
-        state,
-        cancel,
-    )?;
-
-    run_hidden_command(
-        &uv,
-        &[
-            "pip",
-            "install",
-            "--python",
-            &venv_py_str,
-            "numpy",
-            "scipy",
-            "sounddevice",
-            "soundfile",
-            "soxr",
-            "librosa",
-            "webrtcvad-wheels",
-            "transformers",
-            "faiss-cpu",
-            "einops",
-            "requests",
-            "onnxruntime",
-            "local-attention",
-        ],
-        &uv_envs,
-        state,
-        cancel,
-    )?;
+    install_aux_rvc_deps(&uv, &venv_py_str, &uv_envs, None, state, cancel)?;
 
     update_status(state, SetupPhase::Verifying);
     let summary = verify_runtime(&venv_py, server, Some(backend), state, cancel)?;
@@ -857,10 +1562,10 @@ fn run_install_pipeline(
         backend: Some(backend),
         summary,
     };
-    write_json(&activation_path(), &runtime)
-        .map_err(|err| format!("Could not activate the runtime: {err}"))?;
+    activate_runtime(&runtime)?;
     pending.0 = None;
-    let _ = std::fs::remove_dir(&temp_dir);
+    cleanup_superseded_venvs(runtime_dir, &venv_dir);
+    let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(runtime)
 }
 
@@ -929,5 +1634,59 @@ mod tests {
         assert_eq!(resolve_amd_rocm_gfx("AMD Radeon 8040S Graphics"), Some("gfx1151"));
         assert_eq!(resolve_amd_rocm_gfx("AMD Custom GPU (gfx1200)"), Some("gfx1200"));
         assert_eq!(resolve_amd_rocm_gfx("AMD Radeon RX 6800 XT"), None);
+    }
+
+    #[test]
+    fn short_venv_path_stays_safely_under_windows_max_path_for_rocm() {
+        let base = Path::new(r"C:\Users\69480\AppData\Local\EasyRVC\runtime");
+        let venv = base.join(short_venv_tag());
+        assert!(check_rocm_path_budget(RuntimeBackend::Rocm, &venv).is_ok());
+        // Longest ROCm 7 Tensile library relative path is 184 chars; total must stay < 260.
+        assert!(venv.as_os_str().len() + 184 < 260);
+
+        let too_deep = Path::new(
+            r"C:\Users\VeryLongWindowsAccountName\AppData\Local\EasyRVC\runtime\environments\12345-1796722409994\venv",
+        );
+        assert!(check_rocm_path_budget(RuntimeBackend::Rocm, too_deep).is_err());
+        assert!(check_rocm_path_budget(RuntimeBackend::Cuda, too_deep).is_ok());
+    }
+
+    #[test]
+    fn summarize_runtime_error_surfaces_crash_header_instead_of_tail_frames() {
+        let crash = "exit code: -1\nException Code: 0xC0000005\n#0 0x1234 libhipblaslt.dll\n#1 0x5678 torch_hip.dll\n#78 KERNEL32.DLL\n#79 ntdll.dll";
+        let summary = summarize_runtime_error(crash);
+        assert!(summary.contains("Exception Code: 0xC0000005"));
+        assert!(summary.contains("libhipblaslt.dll"));
+        assert!(!summary.contains("KERNEL32.DLL"));
+    }
+
+    #[test]
+    fn python_has_torch_installed_detects_venv_and_base_layouts() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("easy-rvc-torch-check-{suffix}"));
+        let venv_py = root.join("venv").join("Scripts").join("python.exe");
+        let base_py = root.join("base").join("python.exe");
+        std::fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(base_py.parent().unwrap()).unwrap();
+        std::fs::write(&venv_py, b"").unwrap();
+        std::fs::write(&base_py, b"").unwrap();
+
+        assert!(!python_has_torch_installed(&venv_py));
+        assert!(!python_has_torch_installed(&base_py));
+
+        let venv_torch = root.join("venv").join("Lib").join("site-packages").join("torch");
+        let base_torch = root.join("base").join("Lib").join("site-packages").join("torch");
+        std::fs::create_dir_all(&venv_torch).unwrap();
+        std::fs::create_dir_all(&base_torch).unwrap();
+        std::fs::write(venv_torch.join("__init__.py"), b"").unwrap();
+        std::fs::write(base_torch.join("__init__.py"), b"").unwrap();
+
+        assert!(python_has_torch_installed(&venv_py));
+        assert!(python_has_torch_installed(&base_py));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

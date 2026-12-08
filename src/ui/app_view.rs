@@ -6,8 +6,8 @@ use crate::gpu_monitor::{GpuMonitor, GpuStats};
 use crate::i18n::Strings;
 use crate::local_audio::{LocalMicTester, LocalSfxPlayer, LocalSfxSnapshot, MicTestSnapshot};
 use crate::runtime_setup::{
-    available_gib, detect_gpu_plan, preferred_runtime_root, DetectedGpuPlan, RuntimeBackend,
-    RuntimeManager, RuntimeSetupSnapshot, SetupPhase,
+    DetectedGpuPlan, ReusableLocalTorch, RuntimeBackend, RuntimeManager, RuntimeSetupSnapshot,
+    SetupPhase, available_gib, detect_gpu_plan, preferred_runtime_root,
 };
 use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
@@ -15,8 +15,8 @@ use crate::ui::spectrum::{
     ActionTone, STATUS_BAR_HEIGHT, Spectrum, action_button, icon_button,
 };
 pub(super) use crate::ui::state::{
-    PendingAudioStart, SoundpadSource, can_hide_vbcable_now, detect_active_settings_section,
-    has_unhandled_error, model_load_label, should_handle_sfx_finish,
+    PendingAudioStart, SoundpadSource, can_hide_vbcable_now, has_unhandled_error, model_load_label,
+    should_handle_sfx_finish,
 };
 pub use crate::ui::state::{ActiveTab, BannerAction, BannerNotice, SettingsSection};
 use crate::ui::theme;
@@ -32,8 +32,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::{
     AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, ScrollHandle, StatefulInteractiveElement, Subscription, Styled,
-    Window, div, px,
+    ParentElement, Render, Role, StatefulInteractiveElement, Subscription, Styled, Window, div, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
@@ -75,6 +74,7 @@ pub struct EasyRvcApp {
     pub runtime_free_gib: Option<u64>,
     pub runtime_probe_pending: bool,
     pub runtime_probe_error: Option<String>,
+    pub reusable_local_torch: Option<ReusableLocalTorch>,
     pub vbcable_installing: bool,
     pub vbcable_install_notice: Option<(String, bool)>,
     pub show_setup_wizard: bool,
@@ -82,9 +82,6 @@ pub struct EasyRvcApp {
     pub show_driver_maintenance: bool,
     pub show_engine_logs_dialog: bool,
     pub active_settings_section: SettingsSection,
-    pub settings_scroll: ScrollHandle,
-    last_settings_scroll_y: f32,
-    pub(super) settings_scroll_lock_until: Option<Instant>,
     pub tray: TrayController,
     pub hotkeys: GlobalHotkeyListener,
 
@@ -164,7 +161,14 @@ impl EasyRvcApp {
         let runtime_root = preferred_runtime_root();
         let runtime_free_gib = available_gib(&runtime_root);
         let show_setup_wizard = !audio_env.has_vbcable();
-        Self::probe_runtime(cx);
+        let mut extra_probe_roots = vec![runtime_root.clone()];
+        if let Some(parent) = Path::new(&config.models_dir).parent() {
+            extra_probe_roots.push(parent.to_path_buf());
+        }
+        if let Some(parent) = Path::new(&config.soundpad_dir).parent() {
+            extra_probe_roots.push(parent.to_path_buf());
+        }
+        Self::probe_runtime(gpu_plan.recommended, extra_probe_roots, cx);
         let tray = TrayController::new();
         let hotkeys = GlobalHotkeyListener::start();
         let hwnd_raw = Self::extract_hwnd(window);
@@ -323,6 +327,7 @@ impl EasyRvcApp {
             runtime_free_gib,
             runtime_probe_pending: true,
             runtime_probe_error: None,
+            reusable_local_torch: None,
             vbcable_installing: false,
             vbcable_install_notice: None,
             show_setup_wizard,
@@ -330,9 +335,6 @@ impl EasyRvcApp {
             show_driver_maintenance: false,
             show_engine_logs_dialog: false,
             active_settings_section: SettingsSection::Folders,
-            settings_scroll: ScrollHandle::new(),
-            last_settings_scroll_y: 0.0,
-            settings_scroll_lock_until: None,
             tray,
             hotkeys,
             enabled: false,
@@ -589,6 +591,7 @@ impl EasyRvcApp {
                         self.engine.set_runtime(runtime);
                         self.runtime_ready = true;
                         self.runtime_probe_error = None;
+                        self.reusable_local_torch = None;
                         self.runtime_free_gib = available_gib(&self.runtime_root);
                     }
                     self.audio_env = inspect_audio_environment();
@@ -814,58 +817,6 @@ impl EasyRvcApp {
         }
         cx.notify();
     }
-
-    /// Synchronizes `active_settings_section` with the current viewport scroll position.
-    /// Returns `true` when the highlighted anchor changed.
-    pub(super) fn update_settings_scroll_spy(&mut self, from_wheel: bool) -> bool {
-        let scroll_y: f32 = self.settings_scroll.offset().y.into();
-        if from_wheel {
-            self.settings_scroll_lock_until = None;
-        } else {
-            if let Some(until) = self.settings_scroll_lock_until {
-                if Instant::now() < until {
-                    self.last_settings_scroll_y = scroll_y;
-                    return false;
-                }
-                self.settings_scroll_lock_until = None;
-            }
-            if (scroll_y - self.last_settings_scroll_y).abs() < 1.0 {
-                return false;
-            }
-        }
-        self.last_settings_scroll_y = scroll_y;
-
-        let viewport_bounds = self.settings_scroll.bounds();
-        // `bounds_for_item()` returns unscrolled content-space coordinates, so shift the
-        // viewport origin by `-scroll_y` (where `scroll_y <= 0` when scrolled downward).
-        let content_viewport_top = f32::from(viewport_bounds.origin.y) - scroll_y;
-        let viewport_height: f32 = viewport_bounds.size.height.into();
-        let max_y: f32 = self.settings_scroll.max_offset().y.into();
-        let at_top = scroll_y >= -2.0;
-        let at_bottom = max_y > 8.0 && scroll_y <= -(max_y - 8.0);
-
-        let mut tops = Vec::with_capacity(SettingsSection::ALL.len());
-        for section in SettingsSection::ALL {
-            let Some(bounds) = self.settings_scroll.bounds_for_item(section.index()) else {
-                return false;
-            };
-            tops.push(f32::from(bounds.origin.y));
-        }
-
-        let detected = detect_active_settings_section(
-            content_viewport_top,
-            viewport_height,
-            &tops,
-            at_top,
-            at_bottom,
-        );
-        if detected != self.active_settings_section {
-            self.active_settings_section = detected;
-            true
-        } else {
-            false
-        }
-    }
 }
 
 impl Render for EasyRvcApp {
@@ -1001,57 +952,40 @@ impl Render for EasyRvcApp {
                         .child(self.render_soundpad_tab(s, sp, content_w - 48.0, cx)),
                 )
                 .into_any_element(),
-            ActiveTab::Settings => {
-                // Synchronize active anchor on the same paint frame when dragging the scrollbar thumb.
-                let _ = self.update_settings_scroll_spy(false);
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(self.render_settings_anchor_bar(s, sp, cx))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(
-                                v_flex()
-                                    .id("settings-scroll-body")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.settings_scroll)
-                                    .on_scroll(cx.listener(|this, _, window, cx| {
-                                        if this.update_settings_scroll_spy(true) {
-                                            cx.notify();
-                                        }
-                                        // Re-check on the next paint frame right after GPUI applies the wheel delta.
-                                        let entity = cx.entity().downgrade();
-                                        window.on_next_frame(move |_, cx| {
-                                            let _ = entity.update(cx, |this, cx| {
-                                                if this.update_settings_scroll_spy(true) {
-                                                    cx.notify();
-                                                }
-                                            });
-                                        });
-                                    }))
-                                    .px(px(24.0))
-                                    .pt(px(16.0))
-                                    .pb(px(24.0))
-                                    .items_center()
-                                    .children(
-                                        self.render_settings_sections(s, sp, content_w - 48.0, cx)
-                                            .into_iter()
-                                            .map(|section| {
-                                                div().w_full().max_w(px(920.0)).child(section)
-                                            }),
-                                    ),
-                            )
-                            .vertical_scrollbar(&self.settings_scroll),
-                    )
-                    .into_any_element()
-            }
+            ActiveTab::Settings => v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(self.render_settings_tab_bar(s, sp, cx))
+                .child(
+                    div()
+                        .id(("settings-scroll-body", self.active_settings_section.index()))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .px(px(24.0))
+                                .pt(px(16.0))
+                                .pb(px(24.0))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(920.0))
+                                        .child(self.render_active_settings_section(
+                                            s,
+                                            sp,
+                                            content_w - 48.0,
+                                            cx,
+                                        )),
+                                ),
+                        ),
+                )
+                .into_any_element(),
         };
 
         right_pane = right_pane

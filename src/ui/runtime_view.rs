@@ -1,4 +1,5 @@
 use crate::i18n::Strings;
+use crate::runtime_setup::summarize_runtime_error;
 use crate::ui::app_view::EasyRvcApp;
 use crate::ui::spectrum::{
     ActionTone, PillTone, Spectrum, StatusTone, action_button, pill_button, status_badge,
@@ -134,21 +135,42 @@ impl EasyRvcApp {
                 }),
             )
             .children(error.map(|error| {
-                let detail = error
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .rev()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join(" | ");
+                let detail = summarize_runtime_error(error);
                 div()
                     .text_size(px(12.0))
                     .text_color(sp.negative)
                     .child(detail)
             }))
+            .children((!self.runtime_ready).then(|| {
+                self.reusable_local_torch.as_ref().map(|cand| {
+                    let count = cand.missing.len();
+                    let msg = if s.is_zh() {
+                        format!(
+                            "已检测到本机现有 GPU PyTorch（{}），可直接复用免重下 10+ GiB 显卡依赖（仅需补齐 {} 个轻量音频包）：{}",
+                            cand.summary,
+                            count,
+                            truncate_display_path(&cand.python, 3)
+                        )
+                    } else {
+                        format!(
+                            "Detected existing local GPU PyTorch ({}). Reuse it directly without re-downloading 10+ GiB (only {} small audio packages needed): {}",
+                            cand.summary,
+                            count,
+                            truncate_display_path(&cand.python, 3)
+                        )
+                    };
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(sp.positive_soft)
+                        .border(px(0.5))
+                        .border_color(sp.positive)
+                        .text_size(px(12.0))
+                        .text_color(sp.text_primary)
+                        .child(msg)
+                })
+            }).flatten())
             .children(self.engine.verified_runtime().map(|runtime| {
                 div()
                     .text_size(px(12.0))
@@ -269,6 +291,28 @@ impl EasyRvcApp {
                             .items_center()
                             .gap(px(8.0))
                             .child(action_button(
+                                "settings-pick-existing-py",
+                                sp,
+                                ActionTone::Soft,
+                                Some(IconName::FolderOpen),
+                                s.t("选择已有 Python", "Use Local Python"),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pick_existing_python(cx);
+                                }),
+                            ))
+                            .child(action_button(
+                                "settings-reprobe-rt",
+                                sp,
+                                ActionTone::Soft,
+                                Some(IconName::RefreshCw),
+                                s.t("重新扫描", "Rescan"),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.reprobe_runtime(cx);
+                                }),
+                            ))
+                            .child(action_button(
                                 "settings-open-wizard",
                                 sp,
                                 ActionTone::Soft,
@@ -295,6 +339,14 @@ impl EasyRvcApp {
                                                 }),
                                             )
                                         } else {
+                                            let can_reuse = !rt_ok
+                                                && self.reusable_local_torch.as_ref().is_some_and(
+                                                    |c| {
+                                                        self.selected_runtime_backend.is_none()
+                                                            || self.selected_runtime_backend
+                                                                == Some(c.backend)
+                                                    },
+                                                );
                                             pill_button(
                                                 "settings-install-rt",
                                                 sp,
@@ -303,9 +355,15 @@ impl EasyRvcApp {
                                                 } else {
                                                     PillTone::Accent
                                                 },
-                                                Some(IconName::Download),
+                                                Some(if can_reuse {
+                                                    IconName::Sparkles
+                                                } else {
+                                                    IconName::Download
+                                                }),
                                                 if rt_ok {
                                                     s.t("切换 / 重装后端", "Switch / Reinstall")
+                                                } else if can_reuse {
+                                                    s.t("复用本机 PyTorch", "Reuse Local PyTorch")
                                                 } else {
                                                     s.t("一键自动配置", "Auto Install")
                                                 },

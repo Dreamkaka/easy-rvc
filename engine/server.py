@@ -52,6 +52,90 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 _REAL_STDOUT = sys.stdout
 sys.stdout = sys.stderr
 
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-torch":
+    import importlib.util as _ilu
+
+    def _run_early_inspect_torch(backend: str) -> None:
+        import torch
+
+        gpu_available = torch.cuda.is_available()
+        cuda_build = getattr(torch.version, "cuda", None)
+        rocm_build = getattr(torch.version, "hip", None)
+        if not gpu_available:
+            raise RuntimeError(
+                "PyTorch cannot access a supported GPU. Please check your NVIDIA or AMD GPU driver."
+            )
+        if backend == "cuda" and (not cuda_build or rocm_build):
+            raise RuntimeError("The installed PyTorch is not an NVIDIA CUDA build.")
+        if backend == "rocm" and not rocm_build:
+            raise RuntimeError("The installed PyTorch is not an AMD ROCm build.")
+
+        signal = torch.ones((1, 1, 32), device="cuda")
+        kernel = torch.ones((1, 1, 3), device="cuda")
+        result = torch.nn.functional.conv1d(signal, kernel).mean().item()
+        if not math.isclose(result, 3.0, rel_tol=1e-5):
+            raise RuntimeError(f"Inference self-test returned an unexpected result: {result}")
+        detected_backend = "rocm" if rocm_build else "cuda"
+        name = torch.cuda.get_device_name(0)
+        required_modules = (
+            ("torchaudio", "torchaudio"),
+            ("numpy", "numpy"),
+            ("scipy", "scipy"),
+            ("sounddevice", "sounddevice"),
+            ("soundfile", "soundfile"),
+            ("soxr", "soxr"),
+            ("librosa", "librosa"),
+            ("webrtcvad", "webrtcvad-wheels"),
+            ("transformers", "transformers"),
+            ("faiss", "faiss-cpu"),
+            ("einops", "einops"),
+            ("requests", "requests"),
+            ("onnxruntime", "onnxruntime"),
+            ("torchfcpe", "torchfcpe"),
+            ("torchcrepe", "torchcrepe"),
+            ("resampy", "resampy"),
+            ("local_attention", "local-attention"),
+            ("hyper_connections", "hyper-connections"),
+        )
+        missing = [
+            pkg_name
+            for mod_name, pkg_name in required_modules
+            if _ilu.find_spec(mod_name) is None
+        ]
+        ready = False
+        if not missing:
+            # Verify audio & ML imports in the same process to avoid paying PyTorch import twice.
+            import sounddevice as _sd
+            import torchaudio as _ta  # noqa: F401
+            import torchfcpe as _tf  # noqa: F401
+            import rvc.lib.zluda  # noqa: F401
+            import rvc.realtime.core  # noqa: F401
+            from rvc.lib.utils import get_hubert_model_class as _get_hubert
+
+            _sd.query_hostapis()
+            _get_hubert()
+            ready = True
+
+        torch_file = os.path.abspath(getattr(torch, "__file__", ""))
+        site_packages = os.path.dirname(os.path.dirname(torch_file)) if torch_file else ""
+        payload = {
+            "backend": detected_backend,
+            "torch_version": str(torch.__version__),
+            "gpu_name": str(name),
+            "summary": f"PyTorch {torch.__version__} · {name}",
+            "site_packages": site_packages,
+            "missing": missing,
+            "ready": ready,
+        }
+        print(
+            f"Torch inspect: {json.dumps(payload, ensure_ascii=False)}",
+            file=_REAL_STDOUT,
+            flush=True,
+        )
+
+    _run_early_inspect_torch(sys.argv[2])
+    sys.exit(0)
+
 import numpy as np
 try:
     import soxr as _soxr
@@ -985,15 +1069,10 @@ def detect_hardware() -> dict:
     return {"torch_available": True, "device": "auto", "gpu_name": None}
 
 
-def check_runtime(backend: str) -> None:
-    """Exercise the installed inference and audio dependencies without opening a stream."""
-    import sounddevice as sd
+def _verify_gpu_torch(backend: str):
+    """Verify GPU-accelerated PyTorch + conv1d kernel execution for the requested backend."""
     import torch
-    import torchaudio  # noqa: F401
-    import torchfcpe  # noqa: F401
 
-    sd.query_hostapis()
-    _ensure_ml_imports()
     gpu_available = torch.cuda.is_available()
     cuda_build = getattr(torch.version, "cuda", None)
     rocm_build = getattr(torch.version, "hip", None)
@@ -1012,7 +1091,20 @@ def check_runtime(backend: str) -> None:
     result = torch.nn.functional.conv1d(signal, kernel).mean().item()
     if not math.isclose(result, 3.0, rel_tol=1e-5):
         raise RuntimeError(f"Inference self-test returned an unexpected result: {result}")
+    detected_backend = "rocm" if rocm_build else "cuda"
     name = torch.cuda.get_device_name(0)
+    return torch, detected_backend, name
+
+
+def check_runtime(backend: str) -> None:
+    """Exercise the installed inference and audio dependencies without opening a stream."""
+    import sounddevice as sd
+    import torchaudio  # noqa: F401
+    import torchfcpe  # noqa: F401
+
+    sd.query_hostapis()
+    _ensure_ml_imports()
+    torch, _, name = _verify_gpu_torch(backend)
     print(f"Runtime verified: PyTorch {torch.__version__} · {name}", file=_REAL_STDOUT, flush=True)
 
 
