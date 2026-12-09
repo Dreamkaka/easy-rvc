@@ -181,3 +181,9 @@ $env:PYTHONPATH = "engine"
 ## 致谢与第三方声明
 
 核心推理模块基于开源 [Applio / RVC](https://github.com/IAHispano/Applio) 裁剪优化，桌面 UI 基于 Rust [GPUI](https://www.gpui.rs/) 构建。完整开源许可与归属信息请见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 开源协议
+
+本项目采用 [MIT License](./LICENSE) 开源。
