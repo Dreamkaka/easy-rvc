@@ -1,8 +1,13 @@
+import math
+import types
 import unittest
 
 import torch
+import torchaudio.transforms as tat
 
 from rvc.lib.algorithm.synthesizers import Synthesizer
+from rvc.lib.utils import HubertModelWithFinalProj
+from rvc.realtime.core import AUDIO_SAMPLE_RATE, Realtime
 
 
 class ModelRateTests(unittest.TestCase):
@@ -69,3 +74,71 @@ class ModelRateTests(unittest.TestCase):
                 self.assertEqual(audio.shape, (1, 1, sample_rate // 10))
                 self.assertEqual(audio.dtype, dtype)
                 self.assertTrue(torch.isfinite(audio).all().item())
+
+    @torch.inference_mode()
+    def test_hubert_output_layer_supports_v1_layer9_early_exit(self):
+        cfg = types.SimpleNamespace(
+            hidden_size=32,
+            num_hidden_layers=12,
+            num_attention_heads=4,
+            intermediate_size=64,
+            classifier_proj_size=16,
+            conv_dim=[16, 16],
+            conv_stride=[5, 2],
+            conv_kernel=[10, 3],
+            conv_bias=False,
+            feat_extract_norm="group",
+            feat_proj_layer_norm=True,
+            num_conv_pos_embeddings=8,
+            num_conv_pos_embedding_groups=4,
+            do_stable_layer_norm=False,
+            layer_norm_eps=1e-5,
+        )
+        model = HubertModelWithFinalProj(cfg).eval()
+        wav = torch.randn(1, 1600)
+        out_l9 = model(wav, output_layer=9).last_hidden_state
+        out_l12 = model(wav).last_hidden_state
+        self.assertEqual(out_l9.shape, out_l12.shape)
+        self.assertFalse(torch.allclose(out_l9, out_l12))
+
+        # Manual 9-layer pass must match output_layer=9 exactly.
+        x = model.feature_extractor(wav).transpose(1, 2)
+        x = model.feature_projection(x)
+        x = x + model.encoder.pos_conv_embed(x)
+        x = model.encoder.layer_norm(x)
+        for layer in model.encoder.layers[:9]:
+            x = layer(x)
+        self.assertTrue(torch.allclose(out_l9, x, atol=1e-6))
+
+    @torch.inference_mode()
+    def test_reflect_padded_output_resampler_preserves_length_and_clean_edges(self):
+        for sr in (32_000, 40_000):
+            with self.subTest(tgt_sr=sr):
+                rt = Realtime.__new__(Realtime)
+                rt.resample_out = tat.Resample(
+                    orig_freq=sr,
+                    new_freq=AUDIO_SAMPLE_RATE,
+                    lowpass_filter_width=16,
+                    rolloff=0.945,
+                    dtype=torch.float32,
+                )
+                gcd_sr = math.gcd(sr, AUDIO_SAMPLE_RATE)
+                step_in = sr // gcd_sr
+                step_out = AUDIO_SAMPLE_RATE // gcd_sr
+                mult = max(1, (64 + step_in - 1) // step_in)
+                rt._resample_pad_in = step_in * mult
+                rt._resample_pad_out = step_out * mult
+
+                n_in = (sr // 100) * 33
+                t_in = torch.arange(n_in, dtype=torch.float32) / sr
+                sig = 0.4 * torch.sin(2.0 * math.pi * 440.0 * t_in)
+                out = rt.resample_to_output(sig)
+                expected_len = (AUDIO_SAMPLE_RATE // 100) * 33
+                self.assertEqual(out.shape[0], expected_len)
+                # Edge samples must stay clean without zero-pad fade dips.
+                t_out = torch.arange(expected_len, dtype=torch.float32) / AUDIO_SAMPLE_RATE
+                ideal = 0.4 * torch.sin(2.0 * math.pi * 440.0 * t_out)
+                mid_err = torch.sqrt(torch.mean((out[200:-200] - ideal[200:-200]) ** 2)).item()
+                edge_err = torch.sqrt(torch.mean((out[:32] - ideal[:32]) ** 2)).item()
+                self.assertLess(mid_err, 5e-4)
+                self.assertLess(edge_err, 2e-3)

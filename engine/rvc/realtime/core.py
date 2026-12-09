@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 
@@ -126,15 +127,38 @@ class Realtime:
         self.resample_in = tat.Resample(
             orig_freq=AUDIO_SAMPLE_RATE, new_freq=self.sample_rate, dtype=torch.float32
         ).to(self.device)
-        self.resample_out = (
-            None
-            if self.pipeline.tgt_sr == AUDIO_SAMPLE_RATE
-            else tat.Resample(
+        if self.pipeline.tgt_sr == AUDIO_SAMPLE_RATE:
+            self.resample_out = None
+            self._resample_pad_in = 0
+            self._resample_pad_out = 0
+        else:
+            # High-quality 16-lobe sinc filter + exact integer reflect padding eliminates
+            # high-frequency aliasing and block-boundary dips on 32k/40k -> 48k upsampling.
+            self.resample_out = tat.Resample(
                 orig_freq=self.pipeline.tgt_sr,
                 new_freq=AUDIO_SAMPLE_RATE,
+                lowpass_filter_width=16,
+                rolloff=0.945,
                 dtype=torch.float32,
             ).to(self.device)
-        )
+            gcd_sr = math.gcd(int(self.pipeline.tgt_sr), AUDIO_SAMPLE_RATE)
+            step_in = int(self.pipeline.tgt_sr) // gcd_sr
+            step_out = AUDIO_SAMPLE_RATE // gcd_sr
+            mult = max(1, (64 + step_in - 1) // step_in)
+            self._resample_pad_in = step_in * mult
+            self._resample_pad_out = step_out * mult
+
+    def resample_to_output(self, audio_model: torch.Tensor) -> torch.Tensor:
+        audio_f32 = audio_model.float()
+        if self.resample_out is None:
+            return audio_f32
+        pad_in = self._resample_pad_in
+        pad_out = self._resample_pad_out
+        if pad_in > 0 and audio_f32.shape[0] > pad_in:
+            padded = F.pad(audio_f32.unsqueeze(0), (pad_in, pad_in), mode="reflect").squeeze(0)
+            resampled = self.resample_out(padded)
+            return resampled[pad_out : resampled.shape[0] - pad_out]
+        return self.resample_out(audio_f32)
 
     def realloc(
         self,
@@ -239,11 +263,7 @@ class Realtime:
             block_size_16k=self.block_frame_16k,
         )
 
-        audio_out: torch.Tensor = (
-            audio_model.float()
-            if self.resample_out is None
-            else self.resample_out(audio_model.float())
-        )
+        audio_out: torch.Tensor = self.resample_to_output(audio_model)
         return audio_out, vol
 
 
@@ -474,11 +494,7 @@ class VoiceChanger:
             index_rate=index_rate,
             block_size_16k=rt.block_frame_16k,
         )
-        audio_out = (
-            audio_model.float()
-            if rt.resample_out is None
-            else rt.resample_out(audio_model.float())
-        )
+        audio_out = rt.resample_to_output(audio_model)
         return self._phase_aligned_output(audio_out, block_size)
 
     def _try_unified_graph(

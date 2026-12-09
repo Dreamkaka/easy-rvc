@@ -133,6 +133,11 @@ class Realtime_Pipeline:
         self.index = index
         self.use_f0 = vc.use_f0
         self.version = vc.version
+        # Official RVC v1 models consume HuBERT layer 9 + final_proj (256-dim); v2 consumes layer 12 (768-dim).
+        self._hubert_output_layer = 9 if self.version == "v1" else None
+        self._hubert_supports_layer = bool(
+            getattr(self.hubert_model, "supports_output_layer", False)
+        )
         self.f0_method = f0_method
         self.sample_rate = 16000
         self.tgt_sr = vc.tgt_sr
@@ -285,7 +290,12 @@ class Realtime_Pipeline:
                 pitch, pitchf = None, None
 
             model_input = audio.unsqueeze(0).to(dtype=self.embedder_dtype)
-            feats = self.hubert_model(model_input).last_hidden_state
+            if self._hubert_output_layer is not None and self._hubert_supports_layer:
+                feats = self.hubert_model(
+                    model_input, output_layer=self._hubert_output_layer
+                ).last_hidden_state
+            else:
+                feats = self.hubert_model(model_input).last_hidden_state
             use_index = self.index.loaded and index_rate > 0
             raw_index = (
                 self.version == "v1"
@@ -333,9 +343,7 @@ class Realtime_Pipeline:
             else:
                 pitch_p, pitchf_p = None, None
 
-            head = int(
-                feats.shape[1] * (1.0 - float(np.float32(return_length / p_len)))
-            )
+            head = max(0, min(feats.shape[1] - 1, feats.shape[1] - return_length))
             self._p_len_tensor.fill_(p_len)
             out_audio = self.vc.inference(
                 feats,
@@ -545,9 +553,9 @@ def create_pipeline(
         mode_tag = "INT8 Fused-QKV" if use_int8_hubert else "Fused-QKV"
         print(f"HuBERT weights: {dtype} ({mode_tag}).", flush=True)
 
+    # Enforce exact feature-dimension match (256 for RVC v1, 768 for RVC v2) so a mismatched
+    # v2 768-dim layer-12 .index never corrupts a v1 layer-9 model.
     dimensions = (vc.text_enc_hidden_dim,)
-    if vc.version == "v1" and hubert_model.config.hidden_size != vc.text_enc_hidden_dim:
-        dimensions += (hubert_model.config.hidden_size,)
     index = IndexWrapper(index_path, dimensions)
 
     _step(f"正在准备音高提取模型 ({str(f0_method).upper()})...")

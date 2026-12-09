@@ -202,11 +202,16 @@ class _Encoder(nn.Module):
             [_EncoderLayer(cfg, self.stable_ln) for _ in range(cfg.num_hidden_layers)]
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, output_layer: int = None) -> torch.Tensor:
         x = x + self.pos_conv_embed(x)
         if not self.stable_ln:
             x = self.layer_norm(x)
-        for layer in self.layers:
+        layers = (
+            self.layers[:output_layer]
+            if output_layer is not None and 0 < output_layer < len(self.layers)
+            else self.layers
+        )
+        for layer in layers:
             x = layer(x)
         if self.stable_ln:
             x = self.layer_norm(x)
@@ -259,10 +264,12 @@ class HubertModelWithFinalProj(nn.Module):
             ff.output_dense = Int8Linear(ff.output_dense, compute_dtype)
         return self
 
-    def forward(self, input_values: torch.Tensor):
+    supports_output_layer = True
+
+    def forward(self, input_values: torch.Tensor, output_layer: int = None):
         x = self.feature_extractor(input_values).transpose(1, 2)
         x = self.feature_projection(x)
-        x = self.encoder(x)
+        x = self.encoder(x, output_layer=output_layer)
         return types.SimpleNamespace(last_hidden_state=x)
 
     @classmethod
