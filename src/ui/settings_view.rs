@@ -5,12 +5,13 @@ use crate::ui::spectrum::{
     status_badge, surface_card,
 };
 use crate::ui::state::truncate_display_path;
+use crate::update_check::UpdateStatus;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
 use std::path::Path;
 
@@ -35,7 +36,13 @@ impl EasyRvcApp {
             (SettingsSection::Appearance, s.t("外观与配色", "Appearance")),
         ];
 
-        let mut bar = h_flex()
+        let checking_update = matches!(
+            self.update_status,
+            UpdateStatus::Checking
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Verifying { .. }
+        );
+        let mut bar = v_flex()
             .w_full()
             .flex_shrink_0()
             .px(px(24.0))
@@ -44,7 +51,7 @@ impl EasyRvcApp {
             .border_b(px(0.5))
             .border_color(sp.border_subtle)
             .items_center()
-            .justify_center();
+            .gap(px(8.0));
 
         let mut inner = h_flex()
             .w_full()
@@ -54,11 +61,37 @@ impl EasyRvcApp {
             .gap(px(12.0))
             .flex_wrap()
             .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(sp.text_primary)
-                    .child(s.t("偏好设置", "Preferences")),
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(sp.text_primary)
+                            .child(s.t("偏好设置", "Preferences")),
+                    )
+                    .child(status_badge(
+                        sp,
+                        StatusTone::Neutral,
+                        false,
+                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                    ))
+                    .child(action_button(
+                        "settings-check-updates",
+                        sp,
+                        ActionTone::Soft,
+                        Some(IconName::RefreshCw),
+                        if matches!(self.update_status, UpdateStatus::Checking) {
+                            s.t("检查中…", "Checking…")
+                        } else {
+                            s.t("检查更新", "Check Updates")
+                        },
+                        !checking_update,
+                        cx.listener(|this, _, _, cx| {
+                            this.check_for_updates(cx);
+                        }),
+                    )),
             );
 
         let mut nav = h_flex().items_center().gap(px(6.0)).flex_wrap();
@@ -83,48 +116,240 @@ impl EasyRvcApp {
 
         inner = inner.child(nav);
         bar = bar.child(inner);
-        if let Some(upd) = self.available_update.clone() {
-            let msg = if s.is_zh() {
-                format!("发现新版本 v{}（当前 v{}）", upd.version, env!("CARGO_PKG_VERSION"))
-            } else if s.is_ja() {
-                format!("新しいバージョン v{} が利用可能です（現在 v{}）", upd.version, env!("CARGO_PKG_VERSION"))
-            } else {
-                format!("New version v{} available (current v{})", upd.version, env!("CARGO_PKG_VERSION"))
-            };
-            let url = upd.url.clone();
-            bar = bar.child(
-                h_flex()
-                    .w_full()
-                    .max_w(px(960.0))
-                    .mx_auto()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .rounded(px(9.0))
-                    .bg(sp.accent_soft)
-                    .border(px(0.5))
-                    .border_color(sp.accent)
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(sp.accent_text)
-                            .child(msg),
+        match self.update_status.clone() {
+            UpdateStatus::Available(upd) => {
+                let msg = if s.is_zh() {
+                    format!(
+                        "发现新版本 v{}（当前 v{}）",
+                        upd.version,
+                        env!("CARGO_PKG_VERSION")
                     )
-                    .child(action_button(
-                        "settings-download-update",
-                        sp,
-                        ActionTone::Selected,
-                        Some(IconName::ExternalLink),
-                        s.t("前往下载", "Download Update"),
-                        true,
-                        cx.listener(move |this, _, _, _| {
-                            this.open_external_link(&url);
-                        }),
-                    )),
-            );
+                } else if s.is_ja() {
+                    format!(
+                        "新しいバージョン v{} が利用可能です（現在 v{}）",
+                        upd.version,
+                        env!("CARGO_PKG_VERSION")
+                    )
+                } else {
+                    format!(
+                        "New version v{} available (current v{})",
+                        upd.version,
+                        env!("CARGO_PKG_VERSION")
+                    )
+                };
+                let url = upd.url.clone();
+                let has_installer = upd.installer_url.is_some();
+                let upd_for_dl = upd.clone();
+                bar = bar.child(
+                    h_flex()
+                        .w_full()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(sp.accent_soft)
+                        .border(px(0.5))
+                        .border_color(sp.accent)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(sp.accent_text)
+                                .child(msg),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .children(has_installer.then(|| {
+                                    pill_button(
+                                        "settings-auto-install-update",
+                                        sp,
+                                        PillTone::Accent,
+                                        Some(IconName::Download),
+                                        s.t("一键下载并升级", "Download & Upgrade"),
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.start_update_download(upd_for_dl.clone(), cx);
+                                        }),
+                                    )
+                                }))
+                                .child(action_button(
+                                    "settings-download-update",
+                                    sp,
+                                    ActionTone::Soft,
+                                    Some(IconName::ExternalLink),
+                                    s.t("发布页", "Release Page"),
+                                    true,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.open_external_link(&url);
+                                    }),
+                                )),
+                        ),
+                );
+            }
+            UpdateStatus::Downloading {
+                version,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let ratio = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| (downloaded_bytes as f32 / t as f32).clamp(0.02, 1.0))
+                    .unwrap_or(0.25);
+                let got_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                let detail = match total_bytes.filter(|&t| t > 0) {
+                    Some(t) => {
+                        let tot_mb = t as f64 / (1024.0 * 1024.0);
+                        let pct = ((downloaded_bytes * 100) / t).min(100);
+                        if s.is_zh() {
+                            format!("正在下载 v{version} 更新包… {got_mb:.1} / {tot_mb:.1} MB ({pct}%)")
+                        } else if s.is_ja() {
+                            format!("v{version} をダウンロード中… {got_mb:.1} / {tot_mb:.1} MB ({pct}%)")
+                        } else {
+                            format!("Downloading v{version}… {got_mb:.1} / {tot_mb:.1} MB ({pct}%)")
+                        }
+                    }
+                    None => {
+                        if s.is_zh() {
+                            format!("正在下载 v{version} 更新包… {got_mb:.1} MB")
+                        } else if s.is_ja() {
+                            format!("v{version} をダウンロード中… {got_mb:.1} MB")
+                        } else {
+                            format!("Downloading v{version}… {got_mb:.1} MB")
+                        }
+                    }
+                };
+                bar = bar.child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(sp.accent_soft)
+                        .border(px(0.5))
+                        .border_color(sp.accent)
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(sp.accent_text)
+                                .child(detail),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(sp.track_bg)
+                                .overflow_hidden()
+                                .child(div().h_full().w(relative(ratio)).rounded_full().bg(sp.accent)),
+                        ),
+                );
+            }
+            UpdateStatus::Verifying { version } => {
+                let detail = if s.is_zh() {
+                    format!("正在校验 v{version} 安装包 SHA-256 完整性，校验通过后自动启动安装…")
+                } else if s.is_ja() {
+                    format!("v{version} インストーラーの SHA-256 を検証中…")
+                } else {
+                    format!("Verifying SHA-256 checksum for v{version} installer…")
+                };
+                bar = bar.child(
+                    h_flex()
+                        .w_full()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(sp.accent_soft)
+                        .border(px(0.5))
+                        .border_color(sp.accent)
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(sp.accent_text)
+                                .child(detail),
+                        ),
+                );
+            }
+            UpdateStatus::UpToDate => {
+                let msg = if s.is_zh() {
+                    format!("当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION"))
+                } else if s.is_ja() {
+                    format!("最新バージョンです (v{})", env!("CARGO_PKG_VERSION"))
+                } else {
+                    format!("You are up to date (v{})", env!("CARGO_PKG_VERSION"))
+                };
+                bar = bar.child(
+                    h_flex()
+                        .w_full()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(sp.positive_soft)
+                        .border(px(0.5))
+                        .border_color(sp.positive)
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(sp.positive)
+                                .child(msg),
+                        ),
+                );
+            }
+            UpdateStatus::Error {
+                message,
+                fallback_url,
+            } => {
+                bar = bar.child(
+                    h_flex()
+                        .w_full()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(sp.negative_soft)
+                        .border(px(0.5))
+                        .border_color(sp.negative)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(sp.negative)
+                                .child(format!(
+                                    "{}{message}",
+                                    s.t("更新失败：", "Update failed: ")
+                                )),
+                        )
+                        .child(action_button(
+                            "settings-update-open-fallback",
+                            sp,
+                            ActionTone::Soft,
+                            Some(IconName::ExternalLink),
+                            s.t("前往发布页", "Open Releases"),
+                            true,
+                            cx.listener(move |this, _, _, _| {
+                                this.open_external_link(&fallback_url);
+                            }),
+                        )),
+                );
+            }
+            UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::ReadyToInstall { .. } => {}
         }
         bar
     }

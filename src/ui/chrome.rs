@@ -2,6 +2,7 @@ use crate::config::LatencyMode;
 use crate::engine_bridge::ModelLoadState;
 use crate::i18n::Strings;
 use crate::runtime_setup::SetupPhase;
+use crate::update_check::UpdateStatus;
 use crate::ui::app_view::EasyRvcApp;
 use crate::ui::spectrum::{
     STATUS_BAR_HEIGHT, Spectrum, StatusTone, button_semantics, hairline, icon_button, status_badge,
@@ -40,7 +41,12 @@ impl EasyRvcApp {
                 ActiveTab::Settings,
                 IconName::Settings,
                 s.t("设置", "Settings"),
-                self.available_update.is_some(),
+                matches!(
+                    self.update_status,
+                    UpdateStatus::Available(_)
+                        | UpdateStatus::Downloading { .. }
+                        | UpdateStatus::Verifying { .. }
+                ),
             ),
         ];
 

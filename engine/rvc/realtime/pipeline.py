@@ -440,6 +440,11 @@ class Realtime_Pipeline:
 
     def close(self) -> None:
         """Explicitly release captured CUDA/HIP graphs and index buffers so VRAM returns to 0."""
+        if str(self.device).startswith("cuda") and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception:
+                pass
         cache = self._graph_cache
         self._graph_cache = None
         if cache is not None:

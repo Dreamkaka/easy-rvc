@@ -48,9 +48,35 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
     except Exception:
         pass
 
+# Suppress Windows modal crash/error dialogs for the headless audio daemon.
+if sys.platform == "win32":
+    with suppress(Exception):
+        import ctypes as _ctypes
+
+        _ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+
 # Keep stdout strictly reserved for JSON-Lines IPC messages
 _REAL_STDOUT = sys.stdout
 sys.stdout = sys.stderr
+
+
+def _safe_process_exit(code: int = 0) -> None:
+    """Exit cleanly after flushing stdio; bypasses Windows ROCm rocblas.dll unload-order crash."""
+    with suppress(Exception):
+        _REAL_STDOUT.flush()
+    with suppress(Exception):
+        sys.stderr.flush()
+    torch_mod = sys.modules.get("torch")
+    if (
+        sys.platform == "win32"
+        and torch_mod is not None
+        and getattr(getattr(torch_mod, "version", None), "hip", None) is not None
+    ):
+        with suppress(Exception):
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.synchronize()
+        os._exit(code)
+    sys.exit(code)
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-torch":
     import importlib.util as _ilu
@@ -128,7 +154,7 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-t
         )
 
     _run_early_inspect_torch(sys.argv[2])
-    sys.exit(0)
+    _safe_process_exit(0)
 
 import numpy as np
 try:
@@ -1215,5 +1241,7 @@ def main() -> None:
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--check-runtime":
         check_runtime(sys.argv[2])
+        _safe_process_exit(0)
     else:
         main()
+        _safe_process_exit(0)

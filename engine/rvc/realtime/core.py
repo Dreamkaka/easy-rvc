@@ -620,6 +620,11 @@ class VoiceChanger:
 
     def close(self):
         """Release captured unified/SOLA & pipeline CUDA/HIP graphs to free GPU memory immediately."""
+        if str(self.device).startswith("cuda") and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception:
+                pass
         for attr, idx in (("_unified_graph_cache", 1), ("_sola_graph_cache", 2)):
             cache = getattr(self, attr, None)
             setattr(self, attr, None)

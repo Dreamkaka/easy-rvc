@@ -542,6 +542,12 @@ pub(crate) fn ja_lookup(en: &'static str) -> &'static str {
         }
         "Preview Voice Locally (No Driver)" => "ローカル試聴（ドライバ不要）",
         "Download Update" => "更新をダウンロード",
+        "Checking…" => "確認中…",
+        "Check Updates" => "更新を確認",
+        "Download & Upgrade" => "今すぐ更新",
+        "Release Page" => "リリースページ",
+        "Update failed: " => "更新に失敗しました：",
+        "Open Releases" => "リリース一覧を開く",
         "Clip Volume" => "クリップ音量",
 
         _ => en,

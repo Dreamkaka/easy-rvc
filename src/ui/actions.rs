@@ -3,6 +3,7 @@ use crate::engine_bridge::{EngineBridge, ModelLoadState};
 use crate::i18n::LanguageSetting;
 use crate::model_import::import_paths_into_models_dir;
 use crate::runtime_setup::{available_gib, normalize_runtime_root};
+use crate::update_check::{ReleaseUpdate, UpdateStatus, launch_installer};
 use crate::scanner::{VoiceModel, scan_models, scan_sounds};
 use crate::ui::app_view::{
     ActiveTab, EasyRvcApp, HotkeyCaptureTarget, SettingsSection, SoundpadOutput, SoundpadSource,
@@ -412,6 +413,39 @@ impl EasyRvcApp {
             "Diagnostic report copied to clipboard.",
         )));
         cx.notify();
+    }
+
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.update_manager.check_now(env!("CARGO_PKG_VERSION"));
+        self.update_status = self.update_manager.snapshot();
+        cx.notify();
+    }
+
+    pub fn start_update_download(&mut self, update: ReleaseUpdate, cx: &mut Context<Self>) {
+        self.update_manager
+            .start_download(update, env!("CARGO_PKG_VERSION"));
+        self.update_status = self.update_manager.snapshot();
+        cx.notify();
+    }
+
+    pub(super) fn launch_downloaded_update(&mut self, installer_path: PathBuf, cx: &mut Context<Self>) {
+        let _ = self.cleanup_audio_and_restore_mic();
+        self.config.flush_selected_model_sidecar();
+        self.config.save();
+        self.engine.shutdown();
+        match launch_installer(&installer_path) {
+            Ok(()) => {
+                self.allow_real_close = true;
+                cx.quit();
+            }
+            Err(err) => {
+                self.update_status = UpdateStatus::Error {
+                    message: err,
+                    fallback_url: "https://github.com/lumia1998/easy-rvc/releases".into(),
+                };
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn set_pitch_internal(&mut self, pitch: i32, persist: bool, cx: &mut Context<Self>) {

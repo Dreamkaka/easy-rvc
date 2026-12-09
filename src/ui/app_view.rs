@@ -10,7 +10,7 @@ use crate::runtime_setup::{
     detect_gpu_plan, preferred_runtime_root,
 };
 use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
-use crate::update_check::{ReleaseUpdate, spawn_update_check};
+use crate::update_check::{UpdateManager, UpdateStatus};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
 use crate::ui::spectrum::{
     ActionTone, STATUS_BAR_HEIGHT, Spectrum, action_button, icon_button,
@@ -37,7 +37,7 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct EasyRvcApp {
@@ -88,8 +88,8 @@ pub struct EasyRvcApp {
     pub enabled: bool,
     pub preview_only: bool,
     pub mic_route_active: bool,
-    pub update_handle: Arc<Mutex<Option<ReleaseUpdate>>>,
-    pub available_update: Option<ReleaseUpdate>,
+    pub update_manager: UpdateManager,
+    pub update_status: UpdateStatus,
     pub(super) pending_audio_start: Option<PendingAudioStart>,
     pub(super) pending_soundpad_cleanup: Option<Instant>,
     pub(super) folder_picker_open: bool,
@@ -171,7 +171,8 @@ impl EasyRvcApp {
         let mic_tester = LocalMicTester::new();
         let gpu_monitor = GpuMonitor::start();
         let gpu_stats = gpu_monitor.snapshot();
-        let update_handle = spawn_update_check(env!("CARGO_PKG_VERSION"));
+        let update_manager = UpdateManager::new();
+        update_manager.start_background_check(env!("CARGO_PKG_VERSION"));
         let runtime_manager = RuntimeManager::new();
         let runtime_root = preferred_runtime_root();
         let runtime_free_gib = available_gib(&runtime_root);
@@ -309,6 +310,12 @@ impl EasyRvcApp {
                         || this.mic_test_snap.active
                         || this.local_sfx_snap.playing
                         || this.runtime_setup.phase.is_busy()
+                        || matches!(
+                            this.update_status,
+                            UpdateStatus::Checking
+                                | UpdateStatus::Downloading { .. }
+                                | UpdateStatus::Verifying { .. }
+                        )
                     {
                         80
                     } else {
@@ -372,8 +379,8 @@ impl EasyRvcApp {
             enabled: false,
             preview_only: false,
             mic_route_active: false,
-            update_handle,
-            available_update: None,
+            update_manager,
+            update_status: UpdateStatus::Idle,
             pending_audio_start: None,
             pending_soundpad_cleanup: None,
             folder_picker_open: false,
@@ -668,14 +675,20 @@ impl EasyRvcApp {
                 self.banner_notice = None;
             }
 
-            let mut update_changed = false;
-            if self.available_update.is_none() {
-                if let Ok(guard) = self.update_handle.try_lock() {
-                    if let Some(upd) = guard.clone() {
-                        self.available_update = Some(upd);
-                        update_changed = true;
-                    }
+            let next_update = self.update_manager.snapshot();
+            let update_changed = next_update != self.update_status;
+            if update_changed {
+                if let UpdateStatus::ReadyToInstall {
+                    installer_path, ..
+                } = &next_update
+                {
+                    let path = installer_path.clone();
+                    self.update_manager.clear_ready();
+                    self.update_status = UpdateStatus::Idle;
+                    self.launch_downloaded_update(path, cx);
+                    return;
                 }
+                self.update_status = next_update;
             }
 
             if engine_changed
