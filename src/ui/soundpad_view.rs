@@ -168,7 +168,7 @@ impl EasyRvcApp {
                             )
                             .children(
                                 (self.soundpad_output.sends_to_mic()
-                                    && !self.runtime_probe_pending
+                                    && !self.checking_local_runtime()
                                     && !self.runtime_ready)
                                     .then(|| {
                                         action_button(
@@ -176,7 +176,7 @@ impl EasyRvcApp {
                                             sp,
                                             ActionTone::Soft,
                                             Some(IconName::Settings),
-                                            s.t("配置运行环境", "Set Up Runtime"),
+                                            s.t("查看运行环境", "View Runtime"),
                                             true,
                                             cx.listener(|this, _, _, cx| {
                                                 this.open_settings_section(

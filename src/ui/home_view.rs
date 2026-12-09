@@ -271,7 +271,7 @@ impl EasyRvcApp {
 
         // Show left-pane setup reminder only when stacked (compact), actively installing,
         // or GPU is unsupported — avoiding duplicate warning chrome alongside the wide inspector CTA.
-        let setup_reminder = (!self.runtime_probe_pending
+        let setup_reminder = (!self.checking_local_runtime()
             && (!self.runtime_ready || !self.audio_env.has_vbcable())
             && (compact_card
                 || self.runtime_setup.phase.is_busy()

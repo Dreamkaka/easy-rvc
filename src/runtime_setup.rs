@@ -5,6 +5,7 @@
 
 use crate::config::{managed_runtime_dir, user_data_dir, write_json};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,48 +29,18 @@ pub enum RuntimeBackend {
     Rocm,
 }
 
-impl RuntimeBackend {
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Cuda => "NVIDIA CUDA 12.8",
-            Self::CudaLegacy => "NVIDIA CUDA 12.6 (老卡)",
-            Self::Rocm => "AMD ROCm 7 (原生)",
-        }
-    }
-
-    pub fn short_label_en(self) -> &'static str {
-        match self {
-            Self::Cuda => "NVIDIA CUDA 12.8",
-            Self::CudaLegacy => "NVIDIA CUDA 12.6 (Legacy)",
-            Self::Rocm => "AMD ROCm 7 (Native)",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DetectedGpuPlan {
     pub primary_gpu: String,
     pub recommended: Option<RuntimeBackend>,
     pub rocm_gfx: Option<&'static str>,
-    pub is_legacy_amd: bool,
-}
-
-impl DetectedGpuPlan {
-    pub fn backend_choices(&self) -> &'static [RuntimeBackend] {
-        match self.recommended {
-            Some(RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy) => {
-                &[RuntimeBackend::Cuda, RuntimeBackend::CudaLegacy]
-            }
-            Some(RuntimeBackend::Rocm) => &[RuntimeBackend::Rocm],
-            None => &[],
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetupPhase {
     #[default]
     Idle,
+    CheckingLocal,
     Preparing,
     DownloadingUv,
     CreatingVenv,
@@ -85,7 +56,8 @@ impl SetupPhase {
     pub fn is_busy(self) -> bool {
         matches!(
             self,
-            Self::Preparing
+            Self::CheckingLocal
+                | Self::Preparing
                 | Self::DownloadingUv
                 | Self::CreatingVenv
                 | Self::InstallingTorch
@@ -127,26 +99,28 @@ impl RuntimeManager {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    pub fn start_install(
+    pub fn start_automatic_setup(
         &self,
-        backend: RuntimeBackend,
+        backend: Option<RuntimeBackend>,
         rocm_gfx: Option<&'static str>,
         root: PathBuf,
         server: PathBuf,
+        extra_roots: Vec<PathBuf>,
     ) {
         self.spawn_setup_worker(root.clone(), move |state, cancel| {
-            run_install_pipeline(backend, rocm_gfx, &root, &server, state, cancel)
-        });
-    }
-
-    pub fn start_reuse_install(
-        &self,
-        candidate: ReusableLocalTorch,
-        root: PathBuf,
-        server: PathBuf,
-    ) {
-        self.spawn_setup_worker(root.clone(), move |state, cancel| {
-            run_reuse_pipeline(&candidate, &root, &server, state, cancel)
+            let _lock = lock_runtime_setup(cancel)?;
+            match probe_local_runtime(backend, &extra_roots, &server, state, cancel)? {
+                LocalRuntimeProbe::Ready(runtime) => Ok(runtime),
+                LocalRuntimeProbe::ReusableTorch(candidate) => {
+                    update_status(state, SetupPhase::Preparing);
+                    run_reuse_pipeline(&candidate, &root, &server, state, cancel)
+                }
+                LocalRuntimeProbe::NotFound => {
+                    let backend = backend.ok_or("No supported NVIDIA or AMD GPU detected.")?;
+                    update_status(state, SetupPhase::Preparing);
+                    run_install_pipeline(backend, rocm_gfx, &root, &server, state, cancel)
+                }
+            }
         });
     }
 
@@ -167,7 +141,7 @@ impl RuntimeManager {
                 return;
             }
             *st = RuntimeSetupSnapshot {
-                phase: SetupPhase::Preparing,
+                phase: SetupPhase::CheckingLocal,
                 ..Default::default()
             };
         }
@@ -192,6 +166,29 @@ impl RuntimeManager {
             }
         }));
     }
+}
+
+fn lock_runtime_setup(cancel: &AtomicBool) -> Result<std::fs::File, String> {
+    use std::fs::{OpenOptions, TryLockError};
+
+    let dir = user_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let path = dir.join("runtime-setup.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    while !cancel.load(Ordering::Relaxed) {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(100)),
+            Err(TryLockError::Error(err)) => return Err(format!("{}: {err}", path.display())),
+        }
+    }
+    Err("Installation cancelled".into())
 }
 
 impl Drop for RuntimeManager {
@@ -243,7 +240,6 @@ pub struct ReusableLocalTorch {
     pub site_packages: PathBuf,
     pub backend: RuntimeBackend,
     pub torch_version: String,
-    pub summary: String,
     pub missing: Vec<String>,
 }
 
@@ -393,23 +389,23 @@ fn is_windows_store_stub(path: &Path) -> bool {
         .contains("\\microsoft\\windowsapps\\")
 }
 
-fn push_python_candidate(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, path: PathBuf) {
+fn python_candidate_key(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+fn push_python_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, path: PathBuf) {
     if !path.is_file() || is_windows_store_stub(&path) {
         return;
     }
-    let normalized = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.clone())
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if seen.iter().any(|existing| existing == &normalized) {
-        return;
+    if seen.insert(python_candidate_key(&path)) {
+        out.push(path);
     }
-    seen.push(normalized);
-    out.push(path);
 }
 
-fn push_env_root_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, root: &Path) {
+fn push_env_root_pythons(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, root: &Path) {
     for rel in [
         "python.exe",
         "Scripts\\python.exe",
@@ -423,7 +419,7 @@ fn push_env_root_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, root: &
     }
 }
 
-fn push_conda_root_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, conda_root: &Path) {
+fn push_conda_root_pythons(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, conda_root: &Path) {
     if !conda_root.is_dir() {
         return;
     }
@@ -438,7 +434,7 @@ fn push_conda_root_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, conda
     }
 }
 
-fn push_managed_runtime_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, runtime_root: &Path) {
+fn push_managed_runtime_pythons(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, runtime_root: &Path) {
     if !runtime_root.is_dir() {
         return;
     }
@@ -471,9 +467,13 @@ fn push_managed_runtime_pythons(out: &mut Vec<PathBuf>, seen: &mut Vec<String>, 
 
 /// Discovers existing local Python environments across app directories, managed runtimes,
 /// user project folders, Conda/Mamba/Miniconda installations, virtualenvs, and system Pythons.
-pub fn discover_local_python_candidates(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+fn discover_local_python_candidates(
+    extra_roots: &[PathBuf],
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
 
     // 1. Explicit user override
     if let Ok(py) = std::env::var("EASY_RVC_PYTHON") {
@@ -540,42 +540,134 @@ pub fn discover_local_python_candidates(extra_roots: &[PathBuf]) -> Vec<PathBuf>
         }
     }
 
-    // 7. System Pythons via `py -0p` and `where.exe python` (hidden, quick 2s timeout)
+    // 7. System Pythons via `py -0p` and `where.exe python`.
     #[cfg(windows)]
     {
         for (prog, args) in [("py", vec!["-0p"]), ("where.exe", vec!["python"])] {
             let mut cmd = Command::new(prog);
-            cmd.args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW);
-            if let Ok(output) = cmd.output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        // `py -0p` format: `-V:3.12 *        C:\...\python.exe`
-                        let candidate = if let Some(idx) = trimmed.find(":\\") {
-                            if idx >= 1 {
-                                &trimmed[idx - 1..]
-                            } else {
-                                trimmed
-                            }
-                        } else {
-                            trimmed
-                        };
-                        push_python_candidate(&mut out, &mut seen, PathBuf::from(candidate.trim()));
-                    }
+            cmd.args(&args);
+            if let Ok(output) = run_hidden(&mut cmd, Duration::from_secs(2), state, cancel) {
+                for line in output.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    // `py -0p` prefixes the interpreter path with a version and marker.
+                    let candidate = line.find(":\\")
+                        .and_then(|index| index.checked_sub(1))
+                        .and_then(|start| line.get(start..))
+                        .unwrap_or(line);
+                    push_python_candidate(&mut out, &mut seen, PathBuf::from(candidate));
                 }
             }
         }
     }
 
     out
+}
+
+#[cfg(windows)]
+fn local_fixed_drive_roots() -> Result<Vec<PathBuf>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_core::PCWSTR;
+
+    const DRIVE_FIXED: u32 = 3;
+    let drives = unsafe { GetLogicalDrives() };
+    if drives == 0 {
+        return Err(format!("Could not enumerate local disks: {}", std::io::Error::last_os_error()));
+    }
+    Ok((b'A'..=b'Z')
+        .filter(|letter| drives & (1 << (letter - b'A')) != 0)
+        .map(|letter| PathBuf::from(format!("{}:\\", char::from(letter))))
+        .filter(|root| {
+            let wide: Vec<_> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) == DRIVE_FIXED }
+        })
+        .collect())
+}
+
+#[cfg(any(windows, test))]
+fn disk_python_candidates<'a>(root: &Path, cancel: &'a AtomicBool) -> impl Iterator<Item = PathBuf> + 'a {
+    walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            !(entry.file_type().is_dir()
+                && ["$Recycle.Bin", "System Volume Information", ".git"]
+                    .iter()
+                    .any(|name| entry.file_name().eq_ignore_ascii_case(name)))
+        })
+        .take_while(move |_| !cancel.load(Ordering::Relaxed))
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && entry.file_name().eq_ignore_ascii_case("python.exe"))
+        .map(walkdir::DirEntry::into_path)
+}
+
+fn probe_local_runtime(
+    backend: Option<RuntimeBackend>,
+    extra_roots: &[PathBuf],
+    server: &Path,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Result<LocalRuntimeProbe, String> {
+    if !server.is_file() {
+        return Err("Audio engine files are missing".into());
+    }
+    let active = active_runtime();
+    if let Some(mut runtime) = active.clone() {
+        if runtime.python.is_file() && check_venv_home_valid(&runtime.python).is_ok() {
+            if let Ok(summary) = verify_runtime(&runtime.python, server, runtime.backend, state, cancel) {
+                runtime.summary = summary;
+                return Ok(LocalRuntimeProbe::Ready(runtime));
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut reusable = None;
+    let mut inspect = |python: PathBuf| {
+        if cancel.load(Ordering::Relaxed)
+            || is_windows_store_stub(&python)
+            || !python_has_torch_installed(&python)
+            || !seen.insert(python_candidate_key(&python))
+        {
+            return None;
+        }
+        match inspect_local_python(&python, server, backend, state, cancel) {
+            Ok(LocalRuntimeProbe::Ready(runtime)) => {
+                let _ = activate_runtime(&runtime);
+                Some(runtime)
+            }
+            Ok(LocalRuntimeProbe::ReusableTorch(candidate)) => {
+                if reusable.is_none() {
+                    reusable = Some(candidate);
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+    let candidates = active.into_iter().map(|runtime| runtime.python)
+        .chain(discover_local_python_candidates(extra_roots, state, cancel));
+    for python in candidates {
+        if let Some(runtime) = inspect(python) {
+            return Ok(LocalRuntimeProbe::Ready(runtime));
+        }
+    }
+
+    #[cfg(windows)]
+    for root in local_fixed_drive_roots()? {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        for python in disk_python_candidates(&root, cancel) {
+            if let Some(runtime) = inspect(python) {
+                return Ok(LocalRuntimeProbe::Ready(runtime));
+            }
+        }
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Installation cancelled".into());
+    }
+    Ok(reusable.map_or(LocalRuntimeProbe::NotFound, LocalRuntimeProbe::ReusableTorch))
 }
 
 #[derive(Debug, Deserialize)]
@@ -592,10 +684,12 @@ struct TorchInspectPayload {
 /// Inspects a specific local `python.exe` to determine whether it is already completely ready
 /// (`Ready`), has reusable GPU PyTorch missing only small audio packages (`ReusableTorch`),
 /// or cannot be used (`Err`).
-pub fn inspect_local_python(
+fn inspect_local_python(
     python: &Path,
     server: &Path,
     expected_backend: Option<RuntimeBackend>,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
 ) -> Result<LocalRuntimeProbe, String> {
     let engine = server
         .parent()
@@ -608,14 +702,6 @@ pub fn inspect_local_python(
         return Err(format!("Python base interpreter is missing: {broken_home}"));
     }
 
-    let backend_arg = match expected_backend {
-        Some(RuntimeBackend::Cuda | RuntimeBackend::CudaLegacy) => "cuda",
-        Some(RuntimeBackend::Rocm) => "rocm",
-        None => "auto",
-    };
-    let state = Arc::new(Mutex::new(RuntimeSetupSnapshot::default()));
-    let cancel = AtomicBool::new(false);
-
     let mut command = Command::new(python);
     command
         .current_dir(engine)
@@ -623,9 +709,9 @@ pub fn inspect_local_python(
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("EASY_RVC_CACHE_DIR", crate::config::assets_cache_dir())
         .arg(server)
-        .args(["--inspect-torch", backend_arg]);
+        .args(["--inspect-torch", "auto"]);
 
-    let output = run_hidden(&mut command, Duration::from_secs(90), &state, &cancel)?;
+    let output = run_hidden(&mut command, Duration::from_secs(90), state, cancel)?;
     let raw_json = output
         .lines()
         .find_map(|line| line.strip_prefix("Torch inspect: "))
@@ -645,7 +731,7 @@ pub fn inspect_local_python(
         let summary = if info.ready {
             info.summary
         } else {
-            verify_runtime(python, server, Some(detected_backend), &state, &cancel)?
+            verify_runtime(python, server, Some(detected_backend), state, cancel)?
         };
         let root = managed_runtime_dir();
         return Ok(LocalRuntimeProbe::Ready(VerifiedRuntime {
@@ -666,7 +752,6 @@ pub fn inspect_local_python(
         site_packages,
         backend: detected_backend,
         torch_version: info.torch_version,
-        summary: info.summary,
         missing: info.missing,
     }))
 }
@@ -840,7 +925,6 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
             primary_gpu: "未检测到受支持的独立显卡".into(),
             recommended: None,
             rocm_gfx: None,
-            is_legacy_amd: false,
         };
     }
 
@@ -858,7 +942,6 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
             primary_gpu: nv.clone(),
             recommended: Some(recommended),
             rocm_gfx: None,
-            is_legacy_amd: false,
         };
     }
 
@@ -877,7 +960,6 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
                 primary_gpu: (*amd).clone(),
                 recommended: Some(RuntimeBackend::Rocm),
                 rocm_gfx: Some(gfx),
-                is_legacy_amd: false,
             };
         }
     }
@@ -888,7 +970,6 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
             primary_gpu: (*old_amd).clone(),
             recommended: None,
             rocm_gfx: None,
-            is_legacy_amd: true,
         };
     }
 
@@ -897,7 +978,6 @@ pub fn classify_gpus(gpus: &[String]) -> DetectedGpuPlan {
         primary_gpu: gpus[0].clone(),
         recommended: None,
         rocm_gfx: None,
-        is_legacy_amd: false,
     }
 }
 
@@ -1573,6 +1653,23 @@ fn run_install_pipeline(
 mod tests {
     use super::*;
 
+    #[test]
+    fn disk_search_finds_nested_python_and_skips_recycle_bin() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("easy-rvc-disk-scan-{suffix}"));
+        let _cleanup = PendingEnvironment(Some(root.clone()));
+        let found = root.join("Other Kits").join("portable").join("Python.EXE");
+        let recycled = root.join("$Recycle.Bin").join("python.exe");
+        for file in [&found, &recycled] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        assert_eq!(disk_python_candidates(&root, &cancel).collect::<Vec<_>>(), vec![found]);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(disk_python_candidates(&root, &cancel).next().is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn cancellation_does_not_wait_for_a_child_with_no_stdout() {
@@ -1601,10 +1698,6 @@ mod tests {
         ]);
         assert_eq!(nv.recommended, Some(RuntimeBackend::Cuda));
         assert!(nv.primary_gpu.contains("4070"));
-        assert_eq!(
-            nv.backend_choices(),
-            &[RuntimeBackend::Cuda, RuntimeBackend::CudaLegacy]
-        );
 
         let nv_old = classify_gpus(&["NVIDIA GeForce GTX 1060 6GB".into()]);
         assert_eq!(nv_old.recommended, Some(RuntimeBackend::CudaLegacy));
@@ -1612,7 +1705,6 @@ mod tests {
         let rx9070 = classify_gpus(&["AMD Radeon RX 9070 XT".into()]);
         assert_eq!(rx9070.recommended, Some(RuntimeBackend::Rocm));
         assert_eq!(rx9070.rocm_gfx, Some("gfx1201"));
-        assert_eq!(rx9070.backend_choices(), &[RuntimeBackend::Rocm]);
 
         let rx7800 = classify_gpus(&["AMD Radeon RX 7800 XT".into()]);
         assert_eq!(rx7800.recommended, Some(RuntimeBackend::Rocm));
@@ -1620,12 +1712,9 @@ mod tests {
 
         let rx6750 = classify_gpus(&["AMD Radeon RX 6750 XT".into()]);
         assert_eq!(rx6750.recommended, None);
-        assert!(rx6750.is_legacy_amd);
-        assert!(rx6750.backend_choices().is_empty());
 
         let intel = classify_gpus(&["Intel(R) Iris(R) Xe Graphics".into()]);
         assert_eq!(intel.recommended, None);
-        assert!(intel.backend_choices().is_empty());
 
         // Architecture-family fallbacks for newer / unlisted RDNA 4 & RDNA 3 SKUs
         assert_eq!(resolve_amd_rocm_gfx("AMD Radeon RX 9080 XT"), Some("gfx1201"));

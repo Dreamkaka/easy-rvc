@@ -18,12 +18,12 @@
 
 ## 直接运行与打包单文件安装程序
 
-- **客户端内置首次引导（零 `.bat`、无需安装 Rust/Python）**：
-  - 直接运行 `easy-rvc.exe`，首次启动会自动检测本机是否安装了 **VB-CABLE 虚拟声卡** 以及 **AI 推理运行环境**。
-  - 初始化向导显示推荐后端、存储位置和所需空间。运行环境默认存到 `%LOCALAPPDATA%\EasyRVC\runtime`，可在下载前换盘。安装会验证音频引擎与所选设备，失败或取消后可重试，已有的可用环境会保留。
+- **自动准备推理环境**：
+  - 启动后先检查已启用的环境和常用 Python 目录。仍未找到完整环境时，再在后台搜索本地固定磁盘。
+  - 找到完整环境后直接使用。找到可用的显卡版 PyTorch 时，只补齐缺少的配套依赖。确认没有可复用的环境后，才按显卡自动下载完整环境。新环境默认安装到 `%LOCALAPPDATA%\EasyRVC\runtime`。
+  - 可在「设置 → 运行环境」查看安装状态。安装失败或取消后可以重试。
     - **NVIDIA 显卡**：现代 RTX / GTX 16 使用 CUDA 12.8，老款 GTX 10 / 9 使用 CUDA 12.6（PyTorch 2.7.1）。
-    - **支持的 AMD 显卡**：按型号匹配 Windows ROCm 7 架构。驱动或 GPU 测试失败时，可以检查驱动后重试，或选择 CPU。
-    - **老款 AMD、Intel 核显或无独显**：向导默认使用 CPU。已有的手动环境可以通过启动检查后继续使用。
+    - **支持的 AMD 显卡**：按型号匹配 Windows ROCm 7 架构。
 - **一键打包标准单文件安装程序 `Easy-RVC-Setup-<version>.exe`**：
   ```powershell
   # 若本机未装 Inno Setup 6，先执行一次：winget install JRSoftware.InnoSetup

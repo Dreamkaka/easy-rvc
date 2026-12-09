@@ -6,8 +6,8 @@ use crate::gpu_monitor::{GpuMonitor, GpuStats};
 use crate::i18n::Strings;
 use crate::local_audio::{LocalMicTester, LocalSfxPlayer, LocalSfxSnapshot, MicTestSnapshot};
 use crate::runtime_setup::{
-    DetectedGpuPlan, ReusableLocalTorch, RuntimeBackend, RuntimeManager, RuntimeSetupSnapshot,
-    SetupPhase, available_gib, detect_gpu_plan, preferred_runtime_root,
+    DetectedGpuPlan, RuntimeManager, RuntimeSetupSnapshot, SetupPhase, detect_gpu_plan,
+    preferred_runtime_root,
 };
 use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
@@ -66,15 +66,10 @@ pub struct EasyRvcApp {
     pub gpu_monitor: GpuMonitor,
     pub gpu_stats: GpuStats,
     pub gpu_plan: DetectedGpuPlan,
-    pub selected_runtime_backend: Option<RuntimeBackend>,
     pub runtime_manager: RuntimeManager,
     pub runtime_setup: RuntimeSetupSnapshot,
     pub runtime_ready: bool,
     pub runtime_root: PathBuf,
-    pub runtime_free_gib: Option<u64>,
-    pub runtime_probe_pending: bool,
-    pub runtime_probe_error: Option<String>,
-    pub reusable_local_torch: Option<ReusableLocalTorch>,
     pub vbcable_installing: bool,
     pub vbcable_install_notice: Option<(String, bool)>,
     pub show_setup_wizard: bool,
@@ -156,10 +151,8 @@ impl EasyRvcApp {
         let gpu_monitor = GpuMonitor::start();
         let gpu_stats = gpu_monitor.snapshot();
         let gpu_plan = detect_gpu_plan();
-        let selected_runtime_backend = gpu_plan.recommended;
         let runtime_manager = RuntimeManager::new();
         let runtime_root = preferred_runtime_root();
-        let runtime_free_gib = available_gib(&runtime_root);
         let show_setup_wizard = !audio_env.has_vbcable();
         let mut extra_probe_roots = vec![runtime_root.clone()];
         if let Some(parent) = Path::new(&config.models_dir).parent() {
@@ -168,7 +161,13 @@ impl EasyRvcApp {
         if let Some(parent) = Path::new(&config.soundpad_dir).parent() {
             extra_probe_roots.push(parent.to_path_buf());
         }
-        Self::probe_runtime(gpu_plan.recommended, extra_probe_roots, cx);
+        runtime_manager.start_automatic_setup(
+            gpu_plan.recommended,
+            gpu_plan.rocm_gfx,
+            runtime_root.clone(),
+            EngineBridge::resolve_server_script(),
+            extra_probe_roots,
+        );
         let tray = TrayController::new();
         let hotkeys = GlobalHotkeyListener::start();
         let hwnd_raw = Self::extract_hwnd(window);
@@ -319,15 +318,10 @@ impl EasyRvcApp {
             gpu_monitor,
             gpu_stats,
             gpu_plan,
-            selected_runtime_backend,
+            runtime_setup: runtime_manager.snapshot(),
             runtime_manager,
-            runtime_setup: RuntimeSetupSnapshot::default(),
             runtime_ready: false,
             runtime_root,
-            runtime_free_gib,
-            runtime_probe_pending: true,
-            runtime_probe_error: None,
-            reusable_local_torch: None,
             vbcable_installing: false,
             vbcable_install_notice: None,
             show_setup_wizard,
@@ -379,6 +373,10 @@ impl EasyRvcApp {
 
     pub fn strings(&self) -> Strings {
         Strings::new(self.config.language.resolve())
+    }
+
+    pub(super) fn checking_local_runtime(&self) -> bool {
+        self.runtime_setup.phase == SetupPhase::CheckingLocal
     }
 
     fn extract_hwnd(window: &Window) -> isize {
@@ -528,6 +526,18 @@ impl EasyRvcApp {
             snap
         };
         self.maybe_finish_pending_hide_vbcable(&snap);
+        let rt_snap = self.runtime_manager.snapshot();
+        let mut rt_changed = rt_snap.phase != self.runtime_setup.phase
+            || rt_snap.error != self.runtime_setup.error;
+        if !self.runtime_ready {
+            if let Some(runtime) = rt_snap.verified_runtime.clone() {
+                self.engine.set_runtime(runtime);
+                self.runtime_ready = true;
+                rt_changed = true;
+            }
+        }
+        self.runtime_setup = rt_snap;
+
         if !self.minimized_to_tray {
             let g_snap = self.gpu_monitor.snapshot();
             let local_sfx_snap = self.local_sfx.snapshot();
@@ -565,50 +575,6 @@ impl EasyRvcApp {
             let gpu_changed = (g_snap.gpu_util_pct - self.gpu_stats.gpu_util_pct).abs() > 0.5
                 || (g_snap.vram_pct - self.gpu_stats.vram_pct).abs() > 0.1
                 || g_snap.gpu_name != self.gpu_stats.gpu_name;
-
-            let rt_snap = self.runtime_manager.snapshot();
-            let rt_changed = rt_snap.phase != self.runtime_setup.phase
-                || rt_snap.elapsed_secs != self.runtime_setup.elapsed_secs
-                || rt_snap.last_log != self.runtime_setup.last_log
-                || rt_snap.error != self.runtime_setup.error;
-
-            if rt_changed {
-                if rt_snap.phase == SetupPhase::Done && self.runtime_setup.phase != SetupPhase::Done
-                {
-                    if let Some(runtime) = rt_snap.verified_runtime.clone() {
-                        // The soundboard can start the old engine while installation runs.
-                        if self.enabled || self.mic_route_active || self.telemetry.running {
-                            if let Err(error) = self.cleanup_audio_and_restore_mic() {
-                                self.banner_notice = Some(BannerNotice::error(error));
-                            }
-                            self.enabled = false;
-                        }
-                        self.stop_soundpad(cx);
-                        self.engine.shutdown();
-                        if self.pending_hide_vbcable_stop_id.take().is_some() {
-                            let _ = set_vbcable_render_visible(false);
-                        }
-                        self.engine.set_runtime(runtime);
-                        self.runtime_ready = true;
-                        self.runtime_probe_error = None;
-                        self.reusable_local_torch = None;
-                        self.runtime_free_gib = available_gib(&self.runtime_root);
-                    }
-                    self.audio_env = inspect_audio_environment();
-                    let s = self.strings();
-                    if !self
-                        .banner_notice
-                        .as_ref()
-                        .is_some_and(|notice| notice.is_error)
-                    {
-                        self.banner_notice = Some(BannerNotice::info(s.t(
-                            "推理环境已通过检查，现在可以开启实时变声。",
-                            "The inference runtime passed verification and is ready.",
-                        )));
-                    }
-                }
-                self.runtime_setup = rt_snap;
-            }
 
             self.gpu_stats = g_snap;
             self.local_sfx_snap = local_sfx_snap;

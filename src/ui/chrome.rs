@@ -637,7 +637,7 @@ impl EasyRvcApp {
             ModelLoadState::Idle if self.telemetry.engine_crashed => {
                 s.t("引擎已退出（查看日志）", "Engine Exited (Logs)").into()
             }
-            ModelLoadState::Idle if !self.runtime_probe_pending && !self.runtime_ready => {
+            ModelLoadState::Idle if !self.checking_local_runtime() && !self.runtime_ready => {
                 s.t("待配置环境", "Setup Needed").into()
             }
             ModelLoadState::Idle => s.t("待机", "Idle").into(),
@@ -649,7 +649,7 @@ impl EasyRvcApp {
             sp.notice
         } else if self.telemetry.model_load == ModelLoadState::Ready {
             sp.positive
-        } else if !self.runtime_probe_pending && !self.runtime_ready {
+        } else if !self.checking_local_runtime() && !self.runtime_ready {
             sp.notice
         } else {
             sp.text_secondary

@@ -53,7 +53,7 @@ impl EasyRvcApp {
         let on = self.enabled;
         let status = self.telemetry.model_load;
         let runtime_busy = self.runtime_setup.phase.is_busy();
-        let needs_runtime = !self.runtime_probe_pending && !self.runtime_ready;
+        let needs_runtime = !self.checking_local_runtime() && !self.runtime_ready;
         let needs_vbcable = self.runtime_ready && !self.audio_env.has_vbcable();
 
         let title = if status != ModelLoadState::Idle {
@@ -64,8 +64,8 @@ impl EasyRvcApp {
             s.t("音频启动失败", "Audio Startup Failed")
         } else if on {
             s.t("正在启动音频", "Starting Audio")
-        } else if self.runtime_probe_pending {
-            s.t("检查环境中", "Checking Runtime")
+        } else if self.checking_local_runtime() {
+            s.t("变声准备中", "Preparing Voice Changer")
         } else if runtime_busy {
             s.t("正在配置环境", "Installing Runtime")
         } else if needs_runtime {
@@ -130,12 +130,12 @@ impl EasyRvcApp {
             (s.t("取消加载", "Cancel Loading"), IconName::Power, PillTone::Negative)
         } else if on {
             (s.t("停止实时变声", "Stop Voice Changer"), IconName::Power, PillTone::Negative)
-        } else if self.runtime_probe_pending {
-            (s.t("正在检查运行环境…", "Checking Runtime…"), IconName::RefreshCw, PillTone::Secondary)
+        } else if self.checking_local_runtime() {
+            (s.t("变声准备中", "Preparing Voice Changer"), IconName::Power, PillTone::Secondary)
         } else if runtime_busy {
             (s.t("查看环境安装进度", "View Runtime Setup"), IconName::Download, PillTone::Accent)
         } else if needs_runtime {
-            (s.t("配置变声环境", "Set Up Voice Runtime"), IconName::Settings, PillTone::Accent)
+            (s.t("查看运行环境", "View Runtime"), IconName::Settings, PillTone::Accent)
         } else if needs_vbcable {
             (s.t("安装虚拟声卡", "Install VB-CABLE"), IconName::Download, PillTone::Accent)
         } else if !has_model {
@@ -349,7 +349,7 @@ impl EasyRvcApp {
                     cx.listener(move |this, _, _, cx| {
                         if this.enabled {
                             this.toggle_master_switch(cx);
-                        } else if this.runtime_probe_pending {
+                        } else if this.checking_local_runtime() {
                             // Wait for initial probe
                         } else if !this.runtime_ready {
                             this.open_settings_section(SettingsSection::Runtime, cx);

@@ -1,9 +1,5 @@
 use crate::app_audio::AudioApp;
-use crate::runtime_setup::{
-    LocalRuntimeProbe, RuntimeBackend, VerifiedRuntime, activate_runtime, active_runtime,
-    check_venv_home_valid, discover_local_python_candidates, inspect_local_python,
-    python_has_torch_installed, verify_runtime,
-};
+use crate::runtime_setup::VerifiedRuntime;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -211,64 +207,6 @@ impl EngineBridge {
 
     fn candidate_roots() -> Vec<PathBuf> {
         crate::config::candidate_app_roots()
-    }
-
-    pub fn probe_runtime(
-        expected_backend: Option<RuntimeBackend>,
-        extra_roots: &[PathBuf],
-    ) -> Result<LocalRuntimeProbe, String> {
-        let server = Self::resolve_server_script();
-        let state = Arc::new(Mutex::new(Default::default()));
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        if let Some(mut runtime) = active_runtime() {
-            if runtime.python.is_file() && check_venv_home_valid(&runtime.python).is_ok() {
-                if let Ok(summary) =
-                    verify_runtime(&runtime.python, &server, runtime.backend, &state, &cancel)
-                {
-                    runtime.summary = summary;
-                    return Ok(LocalRuntimeProbe::Ready(runtime));
-                }
-            }
-        }
-
-        // Scan existing app-adjacent, managed, workspace, Conda, and system Python installs.
-        // Fast filesystem pre-filter skips any Python without `torch` in 0ms without spawning it.
-        let candidates = discover_local_python_candidates(extra_roots);
-        let mut reusable: Option<crate::runtime_setup::ReusableLocalTorch> = None;
-        let mut last_error: Option<String> = None;
-
-        for python in candidates {
-            if !python_has_torch_installed(&python) {
-                continue;
-            }
-            if let Err(home) = check_venv_home_valid(&python) {
-                last_error = Some(format!("Python runtime base folder is missing: {home}"));
-                continue;
-            }
-            match inspect_local_python(&python, &server, expected_backend) {
-                Ok(LocalRuntimeProbe::Ready(runtime)) => {
-                    let _ = activate_runtime(&runtime);
-                    return Ok(LocalRuntimeProbe::Ready(runtime));
-                }
-                Ok(LocalRuntimeProbe::ReusableTorch(candidate)) => {
-                    if reusable.is_none() {
-                        reusable = Some(candidate);
-                    }
-                }
-                Ok(LocalRuntimeProbe::NotFound) => {}
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
-
-        if let Some(candidate) = reusable {
-            return Ok(LocalRuntimeProbe::ReusableTorch(candidate));
-        }
-
-        // Only surface an error if a managed/app-local env was broken; otherwise return NotFound cleanly.
-        let _ = last_error;
-        Ok(LocalRuntimeProbe::NotFound)
     }
 
     pub fn set_runtime(&self, runtime: VerifiedRuntime) {
@@ -1010,6 +948,7 @@ impl Drop for EngineBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_setup::check_venv_home_valid;
 
     #[test]
     fn soundpad_completion_only_uses_the_latest_clip() {

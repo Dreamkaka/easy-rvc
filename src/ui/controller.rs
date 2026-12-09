@@ -99,15 +99,15 @@ impl EasyRvcApp {
 
         if !self.runtime_ready {
             self.banner_notice = Some(BannerNotice::error_with_action(
-                if self.runtime_probe_pending {
+                if self.runtime_setup.phase.is_busy() {
                     s.t(
-                        "正在检查显卡推理环境，请稍候片刻。",
-                        "Checking GPU inference runtime, please wait.",
+                        "变声环境正在准备，请稍候。",
+                        "The voice runtime is being prepared. Please wait.",
                     )
                 } else {
                     s.t(
-                        "尚未配置显卡推理环境，请先在「设置 → 运行环境」完成初始化。",
-                        "GPU inference runtime is not set up yet. Complete setup in Settings → Runtime first.",
+                        "变声环境暂不可用，请在「设置 → 运行环境」查看详情。",
+                        "The voice runtime is unavailable. See Settings → Runtime for details.",
                     )
                 },
                 BannerAction::OpenSettings(SettingsSection::Runtime),
