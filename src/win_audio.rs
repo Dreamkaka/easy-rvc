@@ -46,6 +46,7 @@ pub struct AudioEnvironment {
     pub vbcable_capture: Option<AudioEndpoint>,
     pub vbcable_capture_disabled: bool,
     pub vbcable_driver_installed: bool,
+    pub steamvr_running: bool,
 }
 
 impl AudioEnvironment {
@@ -71,69 +72,187 @@ impl AudioEnvironment {
     }
 
     pub fn default_physical_mic(&self) -> Option<&AudioEndpoint> {
-        let speaker_token = self
-            .default_physical_speaker()
-            .and_then(|d| device_hardware_token(&d.name));
+        let default_speaker = self.default_physical_speaker();
+        let speaker_token = default_speaker.and_then(|d| device_hardware_token(&d.name));
+        let speaker_vr_vendor = default_speaker.and_then(|d| vr_vendor_tag(&d.name));
 
-        // 1. Prefer current Windows default capture device if it's a real physical mic
+        if self.steamvr_running {
+            // SteamVR active (VR mode):
+            // 1. Trust Windows' current default capture device (Pico Connect / Virtual Desktop /
+            //    Oculus / ALVR automatically set it, or the user explicitly kept a desk headset).
+            //    Still exclude hard loopback / remote-desktop dummy devices like Pico Streaming Speaker.
+            return self
+                .capture_devices
+                .iter()
+                .find(|d| d.is_default && !d.is_virtual_cable && !is_hard_dummy_capture(&d.name))
+                // 2. Match the active default speaker's VR vendor (e.g. Pico Streaming Speaker ->
+                //    PicoStreamingMicrophone, Virtual Desktop Audio -> Virtual Desktop Audio) or
+                //    exact hardware token.
+                .or_else(|| {
+                    if let Some(vendor) = speaker_vr_vendor {
+                        if let Some(found) = self.capture_devices.iter().find(|d| {
+                            !d.is_virtual_cable
+                                && !is_hard_dummy_capture(&d.name)
+                                && vr_vendor_tag(&d.name) == Some(vendor)
+                        }) {
+                            return Some(found);
+                        }
+                    }
+                    let token = speaker_token.as_deref()?;
+                    self.capture_devices.iter().find(|d| {
+                        !d.is_virtual_cable
+                            && !is_hard_dummy_capture(&d.name)
+                            && device_hardware_token(&d.name).as_deref() == Some(token)
+                    })
+                })
+                // 3. Prefer any real VR headset mic when SteamVR is running.
+                .or_else(|| {
+                    self.capture_devices.iter().find(|d| {
+                        !d.is_virtual_cable
+                            && !is_hard_dummy_capture(&d.name)
+                            && is_vr_headset_audio(&d.name)
+                    })
+                })
+                // 4. Otherwise any real desktop mic, then any non-VB-CABLE capture device.
+                .or_else(|| {
+                    self.capture_devices
+                        .iter()
+                        .find(|d| !d.is_virtual_cable && !is_hard_dummy_capture(&d.name))
+                })
+                .or_else(|| self.capture_devices.iter().find(|d| !d.is_virtual_cable));
+        }
+
+        // Desktop mode (SteamVR not running): deprioritize idle VR drivers below desktop physical mics.
+        // 1. Prefer current Windows default capture device if it's a real desktop physical mic.
         self.capture_devices
             .iter()
-            .find(|d| d.is_default && !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
-            // 2. Prefer a physical mic matching the current default headset/speaker (e.g. HyperX Cloud III)
+            .find(|d| {
+                d.is_default
+                    && !d.is_virtual_cable
+                    && !is_hard_dummy_capture(&d.name)
+                    && !is_vr_headset_audio(&d.name)
+            })
+            // 2. Prefer a desktop physical mic matching the current default headset/speaker (e.g. HyperX Cloud III).
             .or_else(|| {
                 let token = speaker_token.as_deref()?;
                 self.capture_devices.iter().find(|d| {
                     !d.is_virtual_cable
-                        && !is_likely_virtual_or_dummy(&d.name)
+                        && !is_hard_dummy_capture(&d.name)
+                        && !is_vr_headset_audio(&d.name)
                         && device_hardware_token(&d.name).as_deref() == Some(token)
                 })
             })
-            // 3. Otherwise prefer any real hardware mic (e.g. HyperX / Realtek / USB headset)
+            // 3. Otherwise prefer any real desktop hardware mic (e.g. HyperX / Realtek / USB headset).
+            .or_else(|| {
+                self.capture_devices.iter().find(|d| {
+                    !d.is_virtual_cable
+                        && !is_hard_dummy_capture(&d.name)
+                        && !is_vr_headset_audio(&d.name)
+                })
+            })
+            // 4. Fallback to any non-dummy capture device (including VR mics), then any non-VB-CABLE device.
             .or_else(|| {
                 self.capture_devices
                     .iter()
-                    .find(|d| !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
+                    .find(|d| !d.is_virtual_cable && !is_hard_dummy_capture(&d.name))
             })
-            // 4. Fallback to any non-VB-CABLE capture device
             .or_else(|| self.capture_devices.iter().find(|d| !d.is_virtual_cable))
     }
 
     pub fn default_physical_speaker(&self) -> Option<&AudioEndpoint> {
+        if self.steamvr_running {
+            return self
+                .render_devices
+                .iter()
+                .find(|d| d.is_default && !d.is_virtual_cable && !is_hard_dummy_render(&d.name))
+                .or_else(|| {
+                    self.render_devices.iter().find(|d| {
+                        !d.is_virtual_cable
+                            && !is_hard_dummy_render(&d.name)
+                            && is_vr_headset_audio(&d.name)
+                    })
+                })
+                .or_else(|| {
+                    self.render_devices
+                        .iter()
+                        .find(|d| !d.is_virtual_cable && !is_hard_dummy_render(&d.name))
+                })
+                .or_else(|| self.render_devices.iter().find(|d| !d.is_virtual_cable));
+        }
+
         self.render_devices
             .iter()
-            .find(|d| d.is_default && !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
+            .find(|d| {
+                d.is_default
+                    && !d.is_virtual_cable
+                    && !is_hard_dummy_render(&d.name)
+                    && !is_vr_headset_audio(&d.name)
+            })
+            .or_else(|| {
+                self.render_devices.iter().find(|d| {
+                    !d.is_virtual_cable
+                        && !is_hard_dummy_render(&d.name)
+                        && !is_vr_headset_audio(&d.name)
+                })
+            })
             .or_else(|| {
                 self.render_devices
                     .iter()
                     .find(|d| d.is_default && !d.is_virtual_cable)
             })
-            .or_else(|| {
-                self.render_devices
-                    .iter()
-                    .find(|d| !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
-            })
             .or_else(|| self.render_devices.iter().find(|d| !d.is_virtual_cable))
     }
 }
 
-fn is_likely_virtual_or_dummy(name: &str) -> bool {
+/// Loopback or remote-desktop dummy capture endpoints that should never be auto-selected.
+fn is_hard_dummy_capture(name: &str) -> bool {
     let low = name.to_lowercase();
-    low.contains("virtual")
-        || low.contains("uu远程")
-        || low.contains("pico")
+    is_hard_dummy_render(name)
         || low.contains("streaming speaker")
-        || low.contains("streaming microphone")
-        || low.contains("vdvad")
-        || low.contains("oculus")
-        || low.contains("alvr")
-        || low.contains("todesk")
-        || low.contains("sunlogin")
-        || low.contains("parsec")
-        || low.contains("steam")
-        || low.contains("voicemeeter")
         || low.contains("stereo mix")
         || low.contains("立体声混音")
         || low.contains("(mic device)")
+}
+
+/// Remote-desktop or virtual mixer endpoints that are not real local speakers/headphones.
+fn is_hard_dummy_render(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("uu远程")
+        || low.contains("todesk")
+        || low.contains("sunlogin")
+        || low.contains("parsec")
+        || low.contains("voicemeeter")
+}
+
+/// VR headset streaming audio devices (deprioritized on desktop, trusted/prioritized when SteamVR runs).
+fn is_vr_headset_audio(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("pico")
+        || low.contains("virtual desktop")
+        || low.contains("vdvad")
+        || low.contains("oculus")
+        || low.contains("quest")
+        || low.contains("alvr")
+        || low.contains("steam streaming")
+        || low.contains("valve index")
+        || low.contains("vive")
+}
+
+fn vr_vendor_tag(name: &str) -> Option<&'static str> {
+    let low = name.to_lowercase();
+    if low.contains("pico") {
+        Some("pico")
+    } else if low.contains("virtual desktop") || low.contains("vdvad") {
+        Some("vd")
+    } else if low.contains("oculus") || low.contains("quest") {
+        Some("oculus")
+    } else if low.contains("alvr") {
+        Some("alvr")
+    } else if low.contains("steam streaming") || low.contains("valve index") || low.contains("vive") {
+        Some("steam")
+    } else {
+        None
+    }
 }
 
 /// Extract the parenthesized hardware name (e.g. `"耳机 (HyperX Cloud III)"` -> `"hyperx cloud iii"`).
@@ -323,8 +442,49 @@ mod win_impl {
         false
     }
 
+    fn detect_steamvr_running() -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return false;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = false;
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if exe.eq_ignore_ascii_case("vrserver.exe")
+                        || exe.eq_ignore_ascii_case("vrmonitor.exe")
+                    {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+            found
+        }
+    }
+
     pub fn inspect_audio_environment() -> AudioEnvironment {
         let driver_installed = detect_vbcable_driver_installed();
+        let steamvr_running = detect_steamvr_running();
         unsafe {
             let _com = ComApartment::enter();
             let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
@@ -332,6 +492,7 @@ mod win_impl {
             else {
                 return AudioEnvironment {
                     vbcable_driver_installed: driver_installed,
+                    steamvr_running,
                     ..AudioEnvironment::default()
                 };
             };
@@ -396,6 +557,7 @@ mod win_impl {
                 vbcable_capture,
                 vbcable_capture_disabled,
                 vbcable_driver_installed: driver_installed,
+                steamvr_running,
             }
         }
     }
@@ -988,5 +1150,91 @@ mod tests {
 
         let picked = env.default_physical_mic().expect("should pick headset mic");
         assert_eq!(picked.id, "hyperx");
+    }
+
+    #[test]
+    fn steamvr_active_trusts_active_vr_default_and_matches_pico_or_vd() {
+        let base_captures = vec![
+            AudioEndpoint {
+                id: "vd".into(),
+                name: "麦克风 (Virtual Desktop Audio)".into(),
+                is_default: true,
+                is_virtual_cable: false,
+            },
+            AudioEndpoint {
+                id: "pico_spk_arr".into(),
+                name: "麦克风阵列 (Pico Streaming Speaker)".into(),
+                is_default: false,
+                is_virtual_cable: false,
+            },
+            AudioEndpoint {
+                id: "hyperx".into(),
+                name: "麦克风 (HyperX Cloud III)".into(),
+                is_default: false,
+                is_virtual_cable: false,
+            },
+            AudioEndpoint {
+                id: "pico_mic".into(),
+                name: "麦克风 (PicoStreamingMicrophone)".into(),
+                is_default: false,
+                is_virtual_cable: false,
+            },
+        ];
+
+        // 1. Desktop (SteamVR off): even if VD was left as stale default, pick desktop HyperX mic.
+        let desktop_env = AudioEnvironment {
+            capture_devices: base_captures.clone(),
+            render_devices: vec![AudioEndpoint {
+                id: "hyperx_spk".into(),
+                name: "耳机 (HyperX Cloud III)".into(),
+                is_default: true,
+                is_virtual_cable: false,
+            }],
+            steamvr_running: false,
+            ..Default::default()
+        };
+        assert_eq!(desktop_env.default_physical_mic().unwrap().id, "hyperx");
+
+        // 2. SteamVR + Quest (VD sets default mic to Virtual Desktop Audio): trust VD mic.
+        let quest_env = AudioEnvironment {
+            capture_devices: base_captures.clone(),
+            render_devices: vec![AudioEndpoint {
+                id: "vd_spk".into(),
+                name: "扬声器 (Virtual Desktop Audio)".into(),
+                is_default: true,
+                is_virtual_cable: false,
+            }],
+            steamvr_running: true,
+            ..Default::default()
+        };
+        assert_eq!(quest_env.default_physical_mic().unwrap().id, "vd");
+        assert_eq!(quest_env.default_physical_speaker().unwrap().id, "vd_spk");
+
+        // 3. SteamVR + Pico (default mic temporarily hijacked by Easy-RVC, default speaker is Pico):
+        //    match PicoStreamingMicrophone (never Pico Streaming Speaker loopback!).
+        let mut pico_captures = base_captures;
+        pico_captures[0].is_default = false;
+        pico_captures.insert(
+            0,
+            AudioEndpoint {
+                id: "cable".into(),
+                name: "Easy-RVC 虚拟麦克风 (VB-Audio Virtual Cable)".into(),
+                is_default: true,
+                is_virtual_cable: true,
+            },
+        );
+        let pico_env = AudioEnvironment {
+            capture_devices: pico_captures,
+            render_devices: vec![AudioEndpoint {
+                id: "pico_spk".into(),
+                name: "扬声器 (Pico Streaming Speaker)".into(),
+                is_default: true,
+                is_virtual_cable: false,
+            }],
+            steamvr_running: true,
+            ..Default::default()
+        };
+        assert_eq!(pico_env.default_physical_mic().unwrap().id, "pico_mic");
+        assert_eq!(pico_env.default_physical_speaker().unwrap().id, "pico_spk");
     }
 }

@@ -29,8 +29,8 @@
 - **Drag-and-Drop `.zip` / `.pth` Import · Favorites · Per-Model Memory**:
   - Drop `.pth`, `.index`, `.zip` model archives, or folders directly onto the window to auto-extract and select them while preserving original filenames.
   - Star favorite voices to pin them to the top, and automatically remember **Pitch** and **Index Similarity** per model.
-- **Smart Physical Mic Selection · One-Click Routing · Driverless Local Preview**:
-  - Automatically skips VR & remote-desktop dummy mics (Pico, Oculus, ALVR, Virtual Desktop, Parsec, ToDesk, etc.) and prefers the physical microphone matching your default headset.
+- **SteamVR-Aware Smart Mic Selection · One-Click Routing · Driverless Local Preview**:
+  - Always filters out remote-desktop/loopback dummy devices (`Pico Streaming Speaker` loopback, Parsec, ToDesk, Stereo Mix, etc.); deprioritizes idle VR drivers on the desktop (matching your desktop headset mic) while automatically trusting and following your active Quest (Virtual Desktop), Pico Connect, Oculus, or ALVR headset mic & audio whenever SteamVR (`vrserver.exe`) is running — with full manual override in Settings.
   - Hijacks Windows' default microphone to VB-CABLE when active and cleanly restores it on stop or crash recovery; supports **Preview Voice Locally (No Driver)** to audition voices in your headphones before installing VB-CABLE.
 - **Built-in Soundpad + App Audio Capture + Rate-Limit-Free Auto-Updater**:
   - Play local WAV/MP3/FLAC/OGG/M4A clips or capture audio from any running app to **Speakers + Mic**, **Speakers Only**, or **Mic Only**, with per-clip volume (`50%–200%`), click-free 35 ms fade-out, and custom global shortcuts.
