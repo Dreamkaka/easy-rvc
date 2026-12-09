@@ -808,6 +808,7 @@ where
     F: FnMut(&Path) + 'a,
 {
     walkdir::WalkDir::new(root)
+        .max_depth(8)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
@@ -820,6 +821,13 @@ where
                 "System Volume Information",
                 ".git",
                 "node_modules",
+                "site-packages",
+                "__pycache__",
+                "SteamLibrary",
+                "Epic Games",
+                ".cargo",
+                ".rustup",
+                ".npm",
             ]
             .iter()
             .any(|skip| name.eq_ignore_ascii_case(skip));
@@ -936,64 +944,102 @@ fn probe_local_runtime(
         return Ok(LocalRuntimeProbe::ReusableTorch(candidate));
     }
 
-    // Stage 2: Full-disk scan across local fixed drives.
+    // Stage 2: Parallel multi-drive full-disk scan across local fixed drives.
     #[cfg(windows)]
     {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::mpsc;
+
         update_status(state, SetupPhase::ScanningDisks);
         let roots = local_fixed_drive_roots()?;
         let total_drives = roots.len();
         let scan_started = Instant::now();
-        let mut last_tick = Instant::now();
-        let dirs_visited = std::cell::Cell::new(0u64);
+        let stop_scan = AtomicBool::new(false);
+        let dirs_visited = AtomicU64::new(0);
+        let drives_completed = AtomicUsize::new(0);
+
         if let Ok(mut snap) = state.lock() {
             snap.scan_drive_total = total_drives;
-            snap.scan_drive_index = 0;
+            snap.scan_drive_index = usize::from(total_drives > 0);
             snap.scan_dirs_visited = 0;
-            snap.scan_current_path.clear();
+            snap.scan_current_path = roots
+                .first()
+                .map(|r| r.display().to_string())
+                .unwrap_or_default();
         }
-        for (drive_idx, root) in roots.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Ok(mut snap) = state.lock() {
-                snap.scan_drive_index = drive_idx + 1;
-                snap.scan_drive_total = total_drives;
-                snap.scan_dirs_visited = dirs_visited.get();
-                snap.scan_current_path = root.display().to_string();
-                snap.last_log = root.display().to_string();
-                snap.elapsed_secs = scan_started.elapsed().as_secs();
-            }
-            for python in disk_python_candidates_with_progress(root, cancel, |dir| {
-                let count = dirs_visited.get() + 1;
-                dirs_visited.set(count);
-                if count % 64 == 0 || last_tick.elapsed() >= Duration::from_millis(120) {
-                    last_tick = Instant::now();
+
+        let mut found_probe: Option<LocalRuntimeProbe> = None;
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let stop_ref = &stop_scan;
+            let dirs_ref = &dirs_visited;
+            let done_ref = &drives_completed;
+            for root in &roots {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let mut last_tick = Instant::now();
+                    let local_cancel = AtomicBool::new(false);
+                    for python in disk_python_candidates_with_progress(root, &local_cancel, |dir| {
+                        if cancel.load(Ordering::Relaxed) || stop_ref.load(Ordering::Relaxed) {
+                            local_cancel.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        let count = dirs_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count % 128 == 0 || last_tick.elapsed() >= Duration::from_millis(160) {
+                            last_tick = Instant::now();
+                            if let Ok(mut snap) = state.lock() {
+                                snap.scan_drive_index =
+                                    (done_ref.load(Ordering::Relaxed) + 1).min(total_drives);
+                                snap.scan_dirs_visited = count;
+                                snap.scan_current_path = compact_scan_path(root, dir);
+                                snap.elapsed_secs = scan_started.elapsed().as_secs();
+                            }
+                        }
+                    }) {
+                        if cancel.load(Ordering::Relaxed) || stop_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // Pre-filter on worker threads before sending to main inspector.
+                        if !is_windows_store_stub(&python) && python_has_torch_installed(&python) {
+                            let _ = tx.send(python);
+                        }
+                    }
+                    let finished = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Ok(mut snap) = state.lock() {
-                        snap.scan_dirs_visited = count;
-                        snap.scan_current_path = compact_scan_path(root, dir);
+                        snap.scan_drive_index = finished.min(total_drives);
+                        snap.scan_dirs_visited = dirs_ref.load(Ordering::Relaxed);
                         snap.elapsed_secs = scan_started.elapsed().as_secs();
                     }
+                });
+            }
+            drop(tx);
+
+            while let Ok(python) = rx.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    stop_ref.store(true, Ordering::Relaxed);
+                    break;
                 }
-            }) {
                 if let Ok(mut snap) = state.lock() {
-                    snap.scan_dirs_visited = dirs_visited.get();
-                    snap.scan_current_path = compact_scan_path(root, &python);
+                    snap.scan_current_path = python.display().to_string();
                     snap.elapsed_secs = scan_started.elapsed().as_secs();
                 }
                 match inspect(python) {
-                    Some(LocalRuntimeProbe::Ready(runtime)) => {
-                        return Ok(LocalRuntimeProbe::Ready(runtime));
-                    }
-                    Some(LocalRuntimeProbe::ReusableTorch(candidate)) => {
-                        return Ok(LocalRuntimeProbe::ReusableTorch(candidate));
+                    Some(probe @ (LocalRuntimeProbe::Ready(_) | LocalRuntimeProbe::ReusableTorch(_))) => {
+                        stop_ref.store(true, Ordering::Relaxed);
+                        found_probe = Some(probe);
+                        break;
                     }
                     _ => {}
                 }
             }
-        }
+        });
+
         if let Ok(mut snap) = state.lock() {
-            snap.scan_dirs_visited = dirs_visited.get();
+            snap.scan_dirs_visited = dirs_visited.load(Ordering::Relaxed);
             snap.elapsed_secs = scan_started.elapsed().as_secs();
+        }
+        if let Some(probe) = found_probe {
+            return Ok(probe);
         }
     }
 
@@ -1681,8 +1727,6 @@ fn install_aux_rvc_deps(
 ) -> Result<(), String> {
     let torch_dependent = [
         "torchfcpe",
-        "torchcrepe",
-        "resampy",
         "local-attention",
         "hyper-connections",
     ];
@@ -1692,13 +1736,10 @@ fn install_aux_rvc_deps(
         "sounddevice",
         "soundfile",
         "soxr",
-        "librosa",
         "webrtcvad-wheels",
-        "transformers",
         "faiss-cpu",
         "einops",
         "requests",
-        "onnxruntime",
     ];
 
     let need = |pkg: &str| -> bool {
@@ -1743,31 +1784,39 @@ fn install_aux_rvc_deps(
     Ok(())
 }
 
-fn run_reuse_pipeline(
-    candidate: &ReusableLocalTorch,
+struct UvWorkspace {
+    pending: PendingEnvironment,
+    venv_dir: PathBuf,
+    venv_py: PathBuf,
+    uv: PathBuf,
+    cache_dir: PathBuf,
+    temp_dir: PathBuf,
+    link_mode: &'static str,
+}
+
+fn prepare_uv_workspace(
     runtime_dir: &Path,
-    server: &Path,
+    backend: RuntimeBackend,
+    min_free_gib: u64,
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
-) -> Result<VerifiedRuntime, String> {
+) -> Result<UvWorkspace, String> {
     if !runtime_dir.is_absolute() {
         return Err("The runtime folder must be an absolute path".into());
     }
-    // Reusing local PyTorch only needs ~1 GiB for lightweight audio packages (instead of 10-14 GiB).
     if let Some(free) = available_gib(runtime_dir) {
-        if free < 1 {
+        if free < min_free_gib {
             return Err(format!(
-                "{}: {free} GiB free, at least 1 GiB required",
+                "{}: {free} GiB free, at least {min_free_gib} GiB required",
                 runtime_dir.display()
             ));
         }
     }
     std::fs::create_dir_all(runtime_dir)
         .map_err(|err| format!("{}: {err}", runtime_dir.display()))?;
-
     let venv_dir = runtime_dir.join(short_venv_tag());
-    check_rocm_path_budget(candidate.backend, &venv_dir)?;
-    let mut pending = PendingEnvironment(Some(venv_dir.clone()));
+    check_rocm_path_budget(backend, &venv_dir)?;
+    let pending = PendingEnvironment(Some(venv_dir.clone()));
     let venv_py = venv_dir.join("Scripts").join("python.exe");
     let cache_dir = resolve_uv_cache_dir(runtime_dir);
     let link_mode = if paths_share_drive(&cache_dir, &venv_dir) {
@@ -1782,15 +1831,60 @@ fn run_reuse_pipeline(
     let uv = ensure_uv(&runtime_dir.join("tools"), &temp_dir, state, cancel)?;
     let _ = std::fs::remove_file(temp_dir.join("uv.zip"));
 
+    Ok(UvWorkspace {
+        pending,
+        venv_dir,
+        venv_py,
+        uv,
+        cache_dir,
+        temp_dir,
+        link_mode,
+    })
+}
+
+fn finalize_verified_runtime(
+    mut ws: UvWorkspace,
+    runtime_dir: &Path,
+    backend: RuntimeBackend,
+    server: &Path,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Result<VerifiedRuntime, String> {
+    update_status(state, SetupPhase::Verifying);
+    let summary = verify_runtime(&ws.venv_py, server, Some(backend), state, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Installation cancelled".into());
+    }
+    let runtime = VerifiedRuntime {
+        root: runtime_dir.to_owned(),
+        python: ws.venv_py,
+        backend: Some(backend),
+        summary,
+    };
+    activate_runtime(&runtime)?;
+    ws.pending.0 = None;
+    cleanup_superseded_venvs(runtime_dir, &ws.venv_dir);
+    let _ = std::fs::remove_dir_all(&ws.temp_dir);
+    Ok(runtime)
+}
+
+fn run_reuse_pipeline(
+    candidate: &ReusableLocalTorch,
+    runtime_dir: &Path,
+    server: &Path,
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Result<VerifiedRuntime, String> {
+    let ws = prepare_uv_workspace(runtime_dir, candidate.backend, 1, state, cancel)?;
     let base_python = resolve_base_python_for_reuse(&candidate.python);
     let base_py_str = base_python.to_string_lossy();
-    let cache = cache_dir.to_string_lossy();
-    let temp = temp_dir.to_string_lossy();
-    let venv = venv_dir.to_string_lossy();
-    let venv_py_str = venv_py.to_string_lossy();
+    let cache = ws.cache_dir.to_string_lossy();
+    let temp = ws.temp_dir.to_string_lossy();
+    let venv = ws.venv_dir.to_string_lossy();
+    let venv_py_str = ws.venv_py.to_string_lossy();
     let uv_envs = [
         ("UV_CACHE_DIR", cache.as_ref()),
-        ("UV_LINK_MODE", link_mode),
+        ("UV_LINK_MODE", ws.link_mode),
         ("TEMP", temp.as_ref()),
         ("TMP", temp.as_ref()),
         ("UV_HTTP_TIMEOUT", "90"),
@@ -1800,7 +1894,7 @@ fn run_reuse_pipeline(
 
     update_status(state, SetupPhase::CreatingVenv);
     run_hidden_command(
-        &uv,
+        &ws.uv,
         &["venv", "--no-python-downloads", "--python", &base_py_str, &venv],
         &uv_envs,
         state,
@@ -1809,51 +1903,28 @@ fn run_reuse_pipeline(
 
     // Link existing local PyTorch + CUDA/ROCm site-packages via a `.pth` file so we reuse them
     // in place without copying or polluting the user's original environment.
-    let overlay_site = venv_dir.join("Lib").join("site-packages");
+    let overlay_site = ws.venv_dir.join("Lib").join("site-packages");
     std::fs::create_dir_all(&overlay_site).map_err(|err| err.to_string())?;
     let pth_path = overlay_site.join("easy_rvc_reused_torch.pth");
     std::fs::write(&pth_path, format!("{}\n", candidate.site_packages.display()))
         .map_err(|err| format!("Failed to link local PyTorch site-packages: {err}"))?;
 
-    // If the reused Python belongs to a Conda environment, also register its `Library/bin` DLL path.
     if let Some(env_root) = candidate.python.parent() {
         let conda_dll_dir = env_root.join("Library").join("bin");
         if conda_dll_dir.is_dir() {
-            let sitecustomize = overlay_site.join("sitecustomize.py");
             let escaped = conda_dll_dir.display().to_string().replace('\\', "\\\\");
             let code = format!(
                 "import os\nif hasattr(os, 'add_dll_directory') and os.path.isdir(r'{escaped}'):\n    os.add_dll_directory(r'{escaped}')\n"
             );
-            let _ = std::fs::write(sitecustomize, code);
+            let _ = std::fs::write(overlay_site.join("sitecustomize.py"), code);
         }
     }
 
-    // If `torchaudio` is missing from the local PyTorch env, install only matching `torchaudio`
-    // without touching the already-installed local `torch`.
-    if candidate
-        .missing
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case("torchaudio"))
-    {
+    if candidate.missing.iter().any(|m| m.eq_ignore_ascii_case("torchaudio")) {
         update_status(state, SetupPhase::InstallingTorch);
         let ta_spec = format!("torchaudio=={}", candidate.torch_version);
-        if candidate.backend == RuntimeBackend::Rocm {
-            run_hidden_command(
-                &uv,
-                &[
-                    "pip",
-                    "install",
-                    "--python",
-                    &venv_py_str,
-                    "--no-deps",
-                    "--index-url",
-                    "https://repo.amd.com/rocm/whl-multi-arch/",
-                    &ta_spec,
-                ],
-                &uv_envs,
-                state,
-                cancel,
-            )?;
+        let idx_url = if candidate.backend == RuntimeBackend::Rocm {
+            "https://repo.amd.com/rocm/whl-multi-arch/".to_string()
         } else {
             let cu_tag = candidate
                 .torch_version
@@ -1861,52 +1932,20 @@ fn run_reuse_pipeline(
                 .nth(1)
                 .filter(|t| t.starts_with("cu"))
                 .unwrap_or("cu128");
-            let idx_url = format!("https://download.pytorch.org/whl/{cu_tag}");
-            run_hidden_command(
-                &uv,
-                &[
-                    "pip",
-                    "install",
-                    "--python",
-                    &venv_py_str,
-                    "--no-deps",
-                    "--index-url",
-                    &idx_url,
-                    &ta_spec,
-                ],
-                &uv_envs,
-                state,
-                cancel,
-            )?;
-        }
+            format!("https://download.pytorch.org/whl/{cu_tag}")
+        };
+        run_hidden_command(
+            &ws.uv,
+            &["pip", "install", "--python", &venv_py_str, "--no-deps", "--index-url", &idx_url, &ta_spec],
+            &uv_envs,
+            state,
+            cancel,
+        )?;
     }
 
     update_status(state, SetupPhase::InstallingDeps);
-    install_aux_rvc_deps(
-        &uv,
-        &venv_py_str,
-        &uv_envs,
-        Some(&candidate.missing),
-        state,
-        cancel,
-    )?;
-
-    update_status(state, SetupPhase::Verifying);
-    let summary = verify_runtime(&venv_py, server, Some(candidate.backend), state, cancel)?;
-    if cancel.load(Ordering::SeqCst) {
-        return Err("Installation cancelled".into());
-    }
-    let runtime = VerifiedRuntime {
-        root: runtime_dir.to_owned(),
-        python: venv_py,
-        backend: Some(candidate.backend),
-        summary,
-    };
-    activate_runtime(&runtime)?;
-    pending.0 = None;
-    cleanup_superseded_venvs(runtime_dir, &venv_dir);
-    let _ = std::fs::remove_dir_all(&temp_dir);
-    Ok(runtime)
+    install_aux_rvc_deps(&ws.uv, &venv_py_str, &uv_envs, Some(&candidate.missing), state, cancel)?;
+    finalize_verified_runtime(ws, runtime_dir, candidate.backend, server, state, cancel)
 }
 
 fn run_install_pipeline(
@@ -1917,48 +1956,17 @@ fn run_install_pipeline(
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
 ) -> Result<VerifiedRuntime, String> {
-    if !runtime_dir.is_absolute() {
-        return Err("The runtime folder must be an absolute path".into());
-    }
-    let required = backend.required_gib();
-    if let Some(free) = available_gib(runtime_dir) {
-        if free < required {
-            return Err(format!(
-                "{}: {free} GiB free, {required} GiB required",
-                runtime_dir.display()
-            ));
-        }
-    }
-    // Use a short directory name (`<runtime_dir>\v<4-char>`) instead of deep nested timestamps so
-    // AMD ROCm 7's 184-character Tensile library paths stay safely below Windows MAX_PATH (260).
-    std::fs::create_dir_all(runtime_dir)
-        .map_err(|err| format!("{}: {err}", runtime_dir.display()))?;
-    let venv_dir = runtime_dir.join(short_venv_tag());
-    check_rocm_path_budget(backend, &venv_dir)?;
-    let mut pending = PendingEnvironment(Some(venv_dir.clone()));
-    let venv_py = venv_dir.join("Scripts").join("python.exe");
+    let ws = prepare_uv_workspace(runtime_dir, backend, backend.required_gib(), state, cancel)?;
     let python_dir = runtime_dir.join(".python");
-    let cache_dir = resolve_uv_cache_dir(runtime_dir);
-    let link_mode = if paths_share_drive(&cache_dir, &venv_dir) {
-        "hardlink"
-    } else {
-        "copy"
-    };
-    let temp_dir = runtime_dir.join(".tmp");
-    std::fs::create_dir_all(&temp_dir).map_err(|err| err.to_string())?;
-
-    update_status(state, SetupPhase::DownloadingUv);
-    let uv = ensure_uv(&runtime_dir.join("tools"), &temp_dir, state, cancel)?;
-    let _ = std::fs::remove_file(temp_dir.join("uv.zip"));
     let py_dir = python_dir.to_string_lossy();
-    let cache = cache_dir.to_string_lossy();
-    let temp = temp_dir.to_string_lossy();
-    let venv = venv_dir.to_string_lossy();
-    let venv_py_str = venv_py.to_string_lossy();
+    let cache = ws.cache_dir.to_string_lossy();
+    let temp = ws.temp_dir.to_string_lossy();
+    let venv = ws.venv_dir.to_string_lossy();
+    let venv_py_str = ws.venv_py.to_string_lossy();
     let uv_envs = [
         ("UV_PYTHON_INSTALL_DIR", py_dir.as_ref()),
         ("UV_CACHE_DIR", cache.as_ref()),
-        ("UV_LINK_MODE", link_mode),
+        ("UV_LINK_MODE", ws.link_mode),
         ("TEMP", temp.as_ref()),
         ("TMP", temp.as_ref()),
         ("UV_HTTP_TIMEOUT", "90"),
@@ -1968,7 +1976,7 @@ fn run_install_pipeline(
 
     update_status(state, SetupPhase::CreatingVenv);
     run_hidden_command(
-        &uv,
+        &ws.uv,
         &["venv", "--managed-python", "--python", "3.12", &venv],
         &uv_envs,
         state,
@@ -1978,16 +1986,10 @@ fn run_install_pipeline(
     match backend {
         RuntimeBackend::Cuda => {
             run_hidden_command(
-                &uv,
+                &ws.uv,
                 &[
-                    "pip",
-                    "install",
-                    "--python",
-                    &venv_py_str,
-                    "--index-url",
-                    "https://download.pytorch.org/whl/cu128",
-                    "torch",
-                    "torchaudio",
+                    "pip", "install", "--python", &venv_py_str, "--index-url",
+                    "https://download.pytorch.org/whl/cu128", "torch", "torchaudio",
                 ],
                 &uv_envs,
                 state,
@@ -1996,16 +1998,10 @@ fn run_install_pipeline(
         }
         RuntimeBackend::CudaLegacy => {
             run_hidden_command(
-                &uv,
+                &ws.uv,
                 &[
-                    "pip",
-                    "install",
-                    "--python",
-                    &venv_py_str,
-                    "--index-url",
-                    "https://download.pytorch.org/whl/cu126",
-                    "torch==2.7.1",
-                    "torchaudio==2.7.1",
+                    "pip", "install", "--python", &venv_py_str, "--index-url",
+                    "https://download.pytorch.org/whl/cu126", "torch==2.7.1", "torchaudio==2.7.1",
                 ],
                 &uv_envs,
                 state,
@@ -2017,21 +2013,12 @@ fn run_install_pipeline(
             let rocm_pkg = format!("rocm[libraries,device-{gfx}]==7.14.1");
             let torch_pkg = format!("torch[device-{gfx}]==2.11.0+rocm7.14.1");
             run_hidden_command(
-                &uv,
+                &ws.uv,
                 &[
-                    "pip",
-                    "install",
-                    "--python",
-                    &venv_py_str,
-                    "--index-url",
-                    "https://repo.amd.com/rocm/whl-multi-arch/",
-                    "--extra-index-url",
-                    "https://pypi.org/simple",
-                    "--index-strategy",
-                    "unsafe-best-match",
-                    &rocm_pkg,
-                    &torch_pkg,
-                    "torchaudio==2.11.0+rocm7.14.1",
+                    "pip", "install", "--python", &venv_py_str, "--index-url",
+                    "https://repo.amd.com/rocm/whl-multi-arch/", "--extra-index-url",
+                    "https://pypi.org/simple", "--index-strategy", "unsafe-best-match",
+                    &rocm_pkg, &torch_pkg, "torchaudio==2.11.0+rocm7.14.1",
                 ],
                 &uv_envs,
                 state,
@@ -2041,24 +2028,8 @@ fn run_install_pipeline(
     }
 
     update_status(state, SetupPhase::InstallingDeps);
-    install_aux_rvc_deps(&uv, &venv_py_str, &uv_envs, None, state, cancel)?;
-
-    update_status(state, SetupPhase::Verifying);
-    let summary = verify_runtime(&venv_py, server, Some(backend), state, cancel)?;
-    if cancel.load(Ordering::SeqCst) {
-        return Err("Installation cancelled".into());
-    }
-    let runtime = VerifiedRuntime {
-        root: runtime_dir.to_owned(),
-        python: venv_py,
-        backend: Some(backend),
-        summary,
-    };
-    activate_runtime(&runtime)?;
-    pending.0 = None;
-    cleanup_superseded_venvs(runtime_dir, &venv_dir);
-    let _ = std::fs::remove_dir_all(&temp_dir);
-    Ok(runtime)
+    install_aux_rvc_deps(&ws.uv, &venv_py_str, &uv_envs, None, state, cancel)?;
+    finalize_verified_runtime(ws, runtime_dir, backend, server, state, cancel)
 }
 
 #[cfg(test)]

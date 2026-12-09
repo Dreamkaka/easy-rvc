@@ -154,7 +154,10 @@ class AudioProcessorTorch:
 
 
 class IndexWrapper:
-    """Keep FAISS on the CPU and transfer only the blended feature frames."""
+    """Keep compact FAISS indices resident on GPU for CUDA-Graph-safe retrieval,
+    falling back to CPU FAISS for oversized indices or CPU inference."""
+
+    MAX_GPU_VECTORS = 250_000
 
     def __init__(self, index_path, dimensions):
         self.path = Path(index_path) if index_path else None
@@ -163,13 +166,25 @@ class IndexWrapper:
 
     @property
     def loaded(self):
-        return self.index is not None
+        return self._gpu_vecs is not None or self.index is not None
+
+    @property
+    def is_gpu(self):
+        return self._gpu_vecs is not None
+
+    @property
+    def d(self):
+        if self._gpu_vecs is not None:
+            return int(self._gpu_vecs.shape[1])
+        return int(self.index.d) if self.index is not None else 0
 
     def unload(self):
         self.index = None
+        self._gpu_vecs = None
+        self._gpu_norms = None
         self.load_attempted = False
 
-    def load(self):
+    def load(self, device=None, dtype=None):
         self.load_attempted = True
         if self.path is None:
             return
@@ -183,6 +198,27 @@ class IndexWrapper:
                 )
             if not index.is_trained or not index.ntotal:
                 raise ValueError("index has no searchable vectors")
+
+            if (
+                device is not None
+                and str(device).startswith("cuda")
+                and index.ntotal <= self.MAX_GPU_VECTORS
+            ):
+                try:
+                    vecs = index.reconstruct_n(0, index.ntotal)
+                    gpu_dtype = dtype if dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16
+                    gpu_vecs = torch.from_numpy(np.ascontiguousarray(vecs, dtype=np.float32)).to(
+                        device=device, dtype=gpu_dtype
+                    )
+                    self._gpu_vecs = gpu_vecs
+                    self._gpu_norms = (gpu_vecs.float() ** 2).sum(dim=1)
+                    self.index = None
+                    return
+                except Exception as gpu_err:
+                    print(f"GPU index preload fell back to CPU FAISS ({gpu_err})")
+                    self._gpu_vecs = None
+                    self._gpu_norms = None
+
             ivf = faiss.try_extract_index_ivf(index)
             if ivf is not None:
                 ivf.nprobe = min(48, ivf.nlist)
@@ -195,6 +231,19 @@ class IndexWrapper:
     def retrieve(self, query):
         if not query.numel():
             return None
+        if self._gpu_vecs is not None:
+            q = query.to(dtype=self._gpu_vecs.dtype)
+            q_norm = (q.float() ** 2).sum(dim=1, keepdim=True)
+            dists = (
+                q_norm + self._gpu_norms.unsqueeze(0) - 2.0 * (q @ self._gpu_vecs.T).float()
+            ).clamp_min_(1e-8)
+            k = min(8, int(self._gpu_vecs.shape[0]))
+            top_dists, top_idx = torch.topk(dists, k=k, dim=1, largest=False)
+            weights = top_dists.reciprocal().square()
+            weights = weights / weights.sum(dim=1, keepdim=True).clamp_min_(1e-12)
+            neighbors = self._gpu_vecs[top_idx].float()
+            return (neighbors * weights.unsqueeze(-1)).sum(dim=1).to(dtype=query.dtype)
+
         features = query.float().cpu().contiguous().numpy()
         try:
             scores, ids, vectors = self.index.search_and_reconstruct(

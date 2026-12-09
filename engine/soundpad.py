@@ -54,7 +54,7 @@ def _decode_audio_48k_mono(file_path: str) -> np.ndarray:
             f"无法解码音频文件 '{os.path.basename(file_path)}'（文件可能已损坏）: {sf_err}"
         ) from sf_err
 
-    # Fallback via PyAV (lightweight) or librosa for M4A / AAC / legacy MP3
+    # Fallback via PyAV (lightweight) for M4A / AAC / legacy MP3
     if audio is None:
         try:
             import av
@@ -75,18 +75,9 @@ def _decode_audio_48k_mono(file_path: str) -> np.ndarray:
                 raise RuntimeError("Decoded empty audio stream")
             audio = np.concatenate(chunks).astype(np.float32, copy=False)
             sr = TARGET_SR
-        except ImportError:
-            try:
-                import librosa
-
-                audio, sr = librosa.load(file_path, sr=TARGET_SR, mono=True)
-            except Exception as err:
-                raise RuntimeError(
-                    f"无法解码音频文件 '{os.path.basename(file_path)}': {err}"
-                ) from err
         except Exception as err:
             raise RuntimeError(
-                f"无法解码音频文件 '{os.path.basename(file_path)}': {err}"
+                f"无法解码音频文件 '{os.path.basename(file_path)}'（建议转换为 WAV/MP3/FLAC/OGG）: {err}"
             ) from err
 
     if audio is None or audio.size == 0:

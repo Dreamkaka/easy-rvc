@@ -281,18 +281,30 @@ impl EasyRvcApp {
         });
 
         cx.spawn(async move |weak_view, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
-
-            let keep_going = weak_view
+            let sleep_ms = weak_view
                 .update(cx, |this, cx| {
                     this.poll_tray_and_telemetry(cx);
+                    if this.minimized_to_tray && !this.enabled && !this.runtime_setup.phase.is_busy() {
+                        400
+                    } else if this.enabled
+                        || this.telemetry.running
+                        || this.telemetry.model_load.is_loading()
+                        || this.mic_test_snap.active
+                        || this.local_sfx_snap.playing
+                        || this.runtime_setup.phase.is_busy()
+                    {
+                        80
+                    } else {
+                        220
+                    }
                 })
-                .is_ok();
-            if !keep_going {
+                .ok();
+            let Some(ms) = sleep_ms else {
                 break;
-            }
+            };
+            cx.background_executor()
+                .timer(Duration::from_millis(ms))
+                .await;
         })
         .detach();
 
@@ -454,6 +466,7 @@ impl EasyRvcApp {
             match action {
                 TrayAction::ShowWindow => {
                     self.minimized_to_tray = false;
+                    self.gpu_monitor.set_paused(false);
                     show_window(self.hwnd_raw);
                     cx.notify();
                 }

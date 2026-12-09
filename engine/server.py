@@ -84,16 +84,11 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-t
             ("sounddevice", "sounddevice"),
             ("soundfile", "soundfile"),
             ("soxr", "soxr"),
-            ("librosa", "librosa"),
             ("webrtcvad", "webrtcvad-wheels"),
-            ("transformers", "transformers"),
             ("faiss", "faiss-cpu"),
             ("einops", "einops"),
             ("requests", "requests"),
-            ("onnxruntime", "onnxruntime"),
             ("torchfcpe", "torchfcpe"),
-            ("torchcrepe", "torchcrepe"),
-            ("resampy", "resampy"),
             ("local_attention", "local-attention"),
             ("hyper_connections", "hyper-connections"),
         )
@@ -108,7 +103,6 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--inspect-t
             import sounddevice as _sd
             import torchaudio as _ta  # noqa: F401
             import torchfcpe as _tf  # noqa: F401
-            import rvc.lib.zluda  # noqa: F401
             import rvc.realtime.core  # noqa: F401
             from rvc.lib.utils import get_hubert_model_class as _get_hubert
 
@@ -251,7 +245,6 @@ def _ensure_ml_imports(progress_cb=None) -> None:
         return
     if progress_cb is not None:
         progress_cb("正在初始化 PyTorch / GPU 运行时...")
-    import rvc.lib.zluda  # noqa: F401
     import rvc.realtime.core  # noqa: F401 - preload PyTorch and FAISS
     if progress_cb is not None:
         progress_cb("正在加载 HuBERT 语音编码组件...")
@@ -621,9 +614,18 @@ class VoiceWorker:
                     voice_was_enabled = True
                     if allowed:
                         start = time.perf_counter()
-                        voice, _ = vc.process_audio(
-                            audio, f0_up_key=engine.pitch, index_rate=rate, protect=0.33
-                        )
+                        try:
+                            voice, _ = vc.process_audio(
+                                audio,
+                                f0_up_key=engine.pitch,
+                                index_rate=rate,
+                                protect=0.33,
+                                audio_16k=audio_16k,
+                            )
+                        except TypeError:
+                            voice, _ = vc.process_audio(
+                                audio, f0_up_key=engine.pitch, index_rate=rate, protect=0.33
+                            )
                         perf_ms = (time.perf_counter() - start) * 1000
                         if not np.isfinite(voice).all():
                             raise RuntimeError("变声输出包含无效采样")
@@ -633,7 +635,10 @@ class VoiceWorker:
                         if had_tail:
                             voice = tail_audio
                     converter_active = True
-                    self.vram_mb = _read_model_vram_mb()
+                    now_vram = time.monotonic()
+                    if now_vram - getattr(self, "_last_vram_poll", 0.0) >= 1.0:
+                        self._last_vram_poll = now_vram
+                        self.vram_mb = _read_model_vram_mb()
                 else:
                     perf_ms = 0.0
                     if converter_active:

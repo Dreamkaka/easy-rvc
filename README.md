@@ -18,10 +18,9 @@
 
 ## 直接运行与打包单文件安装程序
 
-- **自动准备推理环境**：
-  - 启动后先检查已启用的环境和常用 Python 目录。仍未找到完整环境时，再在后台搜索本地固定磁盘。
-  - 找到完整环境后直接使用。找到可用的显卡版 PyTorch 时，只补齐缺少的配套依赖。确认没有可复用的环境后，才按显卡自动下载完整环境。新环境默认安装到 `%LOCALAPPDATA%\EasyRVC\runtime`。
-  - 可在「设置 → 运行环境」查看安装状态。安装失败或取消后可以重试。
+- **自动检测与一键安装推理环境**：
+  - 启动后先检测本地常见目录（含 `uv`、Conda、系统 Python）以及 VB-CABLE 驱动；若未找到则并行全盘扫描本地磁盘（支持查看进度和一键跳过）。
+  - 找到完整环境直接使用；找到可用的显卡版 PyTorch 时自动补齐缺失的轻量音频依赖；若全盘均未找到，则弹窗提示并提供「安装依赖」按钮，默认安装到 `%LOCALAPPDATA%\EasyRVC\runtime`（可自由更改目录，并自动复用本机 `uv` 与缓存）。
     - **NVIDIA 显卡**：现代 RTX / GTX 16 使用 CUDA 12.8，老款 GTX 10 / 9 使用 CUDA 12.6（PyTorch 2.7.1）。
     - **支持的 AMD 显卡**：按型号匹配 Windows ROCm 7 架构。
 - **一键打包标准单文件安装程序 `Easy-RVC-Setup-<version>.exe`**：
@@ -30,25 +29,11 @@
   .\scripts\build_installer.ps1
   ```
   编译完成后会在 `dist/` 生成单个标准安装程序，默认装入 `Program Files\Easy-RVC`。
-- **开发调试 / 便携目录运行**：也可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat) 或 [`setup-env.bat`](./setup-env.bat)。
+- **开发调试 / 便携目录运行**：可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat)。
 
-## 环境重建参考
+## 开发构建与首次使用
 
-### 1. 一键自动配置（推荐）
-
-直接双击根目录的 [`setup-env.bat`](./setup-env.bat)，或按需手动指定后端：
-
-```powershell
-# 自动检测显卡并配置
-.\setup-env.bat
-# 手动指定后端（auto / cuda / cuda-legacy / rocm / zluda / cpu）
-.\setup-env.bat -Backend cuda -Force
-.\setup-env.bat -Backend rocm -Gfx gfx1201 -Force
-```
-
-如需手动执行 `uv` 命令，可参考 [`scripts/setup_env.ps1`](./scripts/setup_env.ps1)。
-
-### 2. 重新编译 GPUI Release 正式版
+### 1. 重新编译 GPUI Release 正式版
 
 ```powershell
 # GPUI Release 构建需将 Windows SDK 的 fxc.exe 与 cargo 加入 PATH
@@ -57,7 +42,7 @@ $env:PATH = "$fxc;$env:USERPROFILE\.cargo\bin;$env:PATH"
 cargo build --release
 ```
 
-### 3. 首次使用步骤
+### 2. 首次使用步骤
 
 1. 若系统尚未安装虚拟声卡，在向导中点击 **安装驱动**，按提示确认管理员权限并运行 VB-CABLE 安装程序。按驱动提示重启 Windows 后，Easy-RVC 会自动重新检测。
 2. 在首页选择存放 `.pth` 模型的文件夹，或在「设置」里查看推荐下载地址。模型文件夹支持多级子文件夹。

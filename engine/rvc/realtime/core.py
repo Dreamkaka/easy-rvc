@@ -135,6 +135,7 @@ class Realtime:
         index_rate: float = 0.5,
         protect: float = 0.5,
         volume_envelope: float = 1,
+        audio_16k: np.ndarray = None,
     ):
         if self.pipeline is None:
             raise RuntimeError("Pipeline is not initialized.")
@@ -142,13 +143,21 @@ class Realtime:
         if index_rate <= 0:
             self.pipeline.prepare_index(index_rate)
 
-        audio_input_16k = self.resample_in(
-            torch.as_tensor(audio_input, dtype=torch.float32, device=self.device)
-        )
+        if audio_16k is not None and audio_16k.shape[0] == self.block_frame_16k:
+            audio_input_16k = torch.as_tensor(
+                audio_16k, dtype=torch.float32, device=self.device
+            )
+        else:
+            audio_input_16k = self.resample_in(
+                torch.as_tensor(audio_input, dtype=torch.float32, device=self.device)
+            )
 
-        vol = max(torch.sqrt(torch.square(audio_input_16k).mean()).item(), 0.0)
-        if vol < self.input_sensitivity:
-            return None, vol
+        if self.input_sensitivity > 1e-4:
+            vol = max(torch.sqrt(torch.square(audio_input_16k).mean()).item(), 0.0)
+            if vol < self.input_sensitivity:
+                return None, vol
+        else:
+            vol = 1.0
 
         circular_write(audio_input_16k, self.convert_buffer)
 
@@ -310,6 +319,7 @@ class VoiceChanger:
         index_rate: float = 0.5,
         protect: float = 0.5,
         volume_envelope: float = 1,
+        audio_16k: np.ndarray = None,
     ):
         block_size = audio_input.shape[0]
 
@@ -319,6 +329,7 @@ class VoiceChanger:
             index_rate,
             protect,
             volume_envelope,
+            audio_16k=audio_16k,
         )
 
         if audio is None:

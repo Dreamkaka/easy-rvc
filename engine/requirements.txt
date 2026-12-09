@@ -1,17 +1,14 @@
-# Easy-RVC 实时推理与 Soundpad 运行依赖
-# 注意：PyTorch 请根据显卡类型安装对应版本（NVIDIA 用 cu128，AMD 用 ROCm 或 ZLUDA）
+# Easy-RVC 实时推理与 Soundpad 极简核心依赖
+# PyTorch 由内置环境管理器按显卡自动安装（NVIDIA CUDA / AMD ROCm）
 numpy>=1.26.0
 scipy>=1.11.0
 sounddevice>=0.4.6
 soundfile>=0.12.1
 soxr>=0.3.7
-librosa>=0.10.1
 webrtcvad-wheels>=2.0.14
 torch>=2.5.0
 torchaudio>=2.5.0
 torchfcpe>=0.0.4
-transformers>=4.44.0
 faiss-cpu>=1.8.0
 einops>=0.7.0
 requests>=2.31.0
-onnxruntime>=1.17.0

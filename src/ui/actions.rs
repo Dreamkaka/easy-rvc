@@ -72,6 +72,7 @@ impl EasyRvcApp {
         self.mic_tester.stop();
         self.mic_test_snap = self.mic_tester.snapshot();
         self.minimized_to_tray = true;
+        self.gpu_monitor.set_paused(true);
         hide_window(self.hwnd_raw);
         cx.notify();
     }
@@ -520,48 +521,48 @@ impl EasyRvcApp {
         cx.notify();
     }
 
+    fn handle_removed_selected_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.strings();
+        self.config.selected_model_path = None;
+        self.selected_model_category = None;
+        let was_enabled = self.enabled;
+        let restore_error = if was_enabled {
+            let result = self.cleanup_audio_and_restore_mic();
+            self.enabled = false;
+            result.err()
+        } else {
+            self.engine.clear_model_failure();
+            None
+        };
+        self.telemetry = self.engine.snapshot();
+        self.tray
+            .set_model_status(model_load_label(self.telemetry.model_load, s));
+        self.config.save();
+        self.pitch_slider
+            .update(cx, |slider, cx| slider.set_value(0.0, window, cx));
+        self.banner_notice = Some(BannerNotice::error(restore_error.unwrap_or_else(|| {
+            if was_enabled {
+                s.t(
+                    "找不到当前模型文件，已停止变声。请重新选择音色。",
+                    "Voice changing stopped because the active model file is missing. Select another voice to continue.",
+                )
+            } else {
+                s.t(
+                    "当前目录中找不到上次选择的音色，请重新选择模型。",
+                    "The previously selected voice is missing. Select a model to continue.",
+                )
+            }
+            .into()
+        })));
+        cx.notify();
+    }
+
     pub fn rescan_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.strings();
         let previous = self.config.selected_model_path.clone();
         self.models = scan_models(Path::new(&self.config.models_dir));
-        let selection_removed = previous.is_some() && self.selected_model().is_none();
-        if selection_removed {
-            self.config.selected_model_path = None;
-            self.selected_model_category = None;
-            let was_enabled = self.enabled;
-            let restore_error = if was_enabled {
-                let result = self.cleanup_audio_and_restore_mic();
-                self.enabled = false;
-                self.telemetry = self.engine.snapshot();
-                self.tray
-                    .set_model_status(model_load_label(self.telemetry.model_load, s));
-                result.err()
-            } else {
-                self.engine.clear_model_failure();
-                self.telemetry = self.engine.snapshot();
-                self.tray
-                    .set_model_status(model_load_label(self.telemetry.model_load, s));
-                None
-            };
-            self.config.save();
-            self.pitch_slider.update(cx, |slider, cx| {
-                slider.set_value(0.0, window, cx);
-            });
-            self.banner_notice = Some(BannerNotice::error(restore_error.unwrap_or_else(|| {
-                if was_enabled {
-                    s.t(
-                        "找不到当前模型文件，已停止变声。请重新选择音色。",
-                        "Voice changing stopped because the active model file is missing. Select another voice to continue.",
-                    )
-                } else {
-                    s.t(
-                        "当前目录中找不到上次选择的音色，请重新选择模型。",
-                        "The previously selected voice is missing. Select a model to continue.",
-                    )
-                }
-                .into()
-            })));
-            cx.notify();
+        if previous.is_some() && self.selected_model().is_none() {
+            self.handle_removed_selected_model(window, cx);
             return;
         }
         if previous.is_none() && !self.models.is_empty() {
@@ -599,18 +600,16 @@ impl EasyRvcApp {
                 BannerAction::OpenSettings(SettingsSection::Folders),
             )
         } else {
-            let message = if s.is_zh() {
+            BannerNotice::info(if s.is_zh() {
                 format!("已扫描到 {} 个声音模型", self.models.len())
             } else {
                 format!("Found {} voice model(s)", self.models.len())
-            };
-            BannerNotice::info(message)
+            })
         });
         cx.notify();
     }
 
     pub(super) fn silent_rescan_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.strings();
         let previous = self.config.selected_model_path.clone();
         let scanned = scan_models(Path::new(&self.config.models_dir));
         let changed = scanned.len() != self.models.len()
@@ -622,44 +621,8 @@ impl EasyRvcApp {
             return;
         }
         self.models = scanned;
-        let selection_removed = previous.is_some() && self.selected_model().is_none();
-        if selection_removed {
-            self.config.selected_model_path = None;
-            self.selected_model_category = None;
-            let was_enabled = self.enabled;
-            let restore_error = if was_enabled {
-                let result = self.cleanup_audio_and_restore_mic();
-                self.enabled = false;
-                self.telemetry = self.engine.snapshot();
-                self.tray
-                    .set_model_status(model_load_label(self.telemetry.model_load, s));
-                result.err()
-            } else {
-                self.engine.clear_model_failure();
-                self.telemetry = self.engine.snapshot();
-                self.tray
-                    .set_model_status(model_load_label(self.telemetry.model_load, s));
-                None
-            };
-            self.config.save();
-            self.pitch_slider.update(cx, |slider, cx| {
-                slider.set_value(0.0, window, cx);
-            });
-            self.banner_notice = Some(BannerNotice::error(restore_error.unwrap_or_else(|| {
-                if was_enabled {
-                    s.t(
-                        "找不到当前模型文件，已停止变声。请重新选择音色。",
-                        "Voice changing stopped because the active model file is missing. Select another voice to continue.",
-                    )
-                } else {
-                    s.t(
-                        "当前目录中找不到上次选择的音色，请重新选择模型。",
-                        "The previously selected voice is missing. Select a model to continue.",
-                    )
-                }
-                .into()
-            })));
-            cx.notify();
+        if previous.is_some() && self.selected_model().is_none() {
+            self.handle_removed_selected_model(window, cx);
             return;
         }
         if previous.is_none() && !self.models.is_empty() {
@@ -708,35 +671,31 @@ impl EasyRvcApp {
         open_folder(&self.config.soundpad_dir);
     }
 
+    fn pick_folder_blocking(title: String, initial_dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if initial_dir.is_dir() {
+                dialog = dialog.set_directory(&initial_dir);
+            }
+            dialog.pick_folder()
+        })
+        .join()
+        .ok()
+        .flatten()
+    }
+
     pub fn pick_models_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.folder_picker_open {
             return;
         }
         self.folder_picker_open = true;
-        let title = self
-            .strings()
-            .t("选择声音模型目录", "Select Voice Models Folder")
-            .to_string();
-        let initial_dir = self.config.models_dir.clone();
-
+        let title = self.strings().t("选择声音模型目录", "Select Voice Models Folder").to_string();
+        let initial_dir = std::path::PathBuf::from(&self.config.models_dir);
         cx.spawn_in(window, async move |weak_view, cx| {
             let picked = cx
                 .background_executor()
-                .spawn(async move {
-                    std::thread::spawn(move || {
-                        let mut dialog = rfd::FileDialog::new().set_title(title);
-                        let p = Path::new(&initial_dir);
-                        if p.is_dir() {
-                            dialog = dialog.set_directory(p);
-                        }
-                        dialog.pick_folder()
-                    })
-                    .join()
-                    .ok()
-                    .flatten()
-                })
+                .spawn(async move { Self::pick_folder_blocking(title, initial_dir) })
                 .await;
-
             let _ = weak_view.update_in(cx, |this, window, cx| {
                 this.folder_picker_open = false;
                 if let Some(dir) = picked {
@@ -749,45 +708,45 @@ impl EasyRvcApp {
         .detach();
     }
 
-    pub fn pick_soundpad_folder(&mut self, cx: &mut Context<Self>) {
+    fn pick_folder_async(
+        &mut self,
+        title: String,
+        initial_dir: std::path::PathBuf,
+        on_picked: impl FnOnce(&mut Self, std::path::PathBuf, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.folder_picker_open {
             return;
         }
         self.folder_picker_open = true;
-        let title = self
-            .strings()
-            .t("选择音效文件目录", "Select Soundpad Folder")
-            .to_string();
-        let initial_dir = self.config.soundpad_dir.clone();
-
         cx.spawn(async move |weak_view, cx| {
             let picked = cx
                 .background_executor()
-                .spawn(async move {
-                    std::thread::spawn(move || {
-                        let mut dialog = rfd::FileDialog::new().set_title(title);
-                        let p = Path::new(&initial_dir);
-                        if p.is_dir() {
-                            dialog = dialog.set_directory(p);
-                        }
-                        dialog.pick_folder()
-                    })
-                    .join()
-                    .ok()
-                    .flatten()
-                })
+                .spawn(async move { Self::pick_folder_blocking(title, initial_dir) })
                 .await;
-
             let _ = weak_view.update(cx, |this, cx| {
                 this.folder_picker_open = false;
                 if let Some(dir) = picked {
-                    this.config.soundpad_dir = dir.to_string_lossy().to_string();
-                    this.config.save();
-                    this.rescan_sounds(cx);
+                    on_picked(this, dir, cx);
                 }
             });
         })
         .detach();
+    }
+
+    pub fn pick_soundpad_folder(&mut self, cx: &mut Context<Self>) {
+        let title = self.strings().t("选择音效文件目录", "Select Soundpad Folder").to_string();
+        let initial = std::path::PathBuf::from(&self.config.soundpad_dir);
+        self.pick_folder_async(
+            title,
+            initial,
+            |this, dir, cx| {
+                this.config.soundpad_dir = dir.to_string_lossy().to_string();
+                this.config.save();
+                this.rescan_sounds(cx);
+            },
+            cx,
+        );
     }
 
     fn collect_runtime_probe_roots(&self) -> Vec<std::path::PathBuf> {
@@ -838,43 +797,24 @@ impl EasyRvcApp {
     }
 
     pub fn pick_runtime_folder(&mut self, cx: &mut Context<Self>) {
-        if self.folder_picker_open || self.runtime_setup.phase.is_busy() {
+        if self.runtime_setup.phase.is_busy() {
             return;
         }
-        self.folder_picker_open = true;
         let title = self
             .strings()
             .t("选择运行环境安装目录", "Select Runtime Storage Folder")
             .to_string();
-        let initial_dir = self.runtime_root.clone();
-
-        cx.spawn(async move |weak_view, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    std::thread::spawn(move || {
-                        let mut dialog = rfd::FileDialog::new().set_title(title);
-                        if initial_dir.is_dir() {
-                            dialog = dialog.set_directory(&initial_dir);
-                        }
-                        dialog.pick_folder()
-                    })
-                    .join()
-                    .ok()
-                    .flatten()
-                })
-                .await;
-
-            let _ = weak_view.update(cx, |this, cx| {
-                this.folder_picker_open = false;
-                if let Some(dir) = picked {
-                    this.runtime_root = dir;
-                    this.runtime_free_gib = available_gib(&this.runtime_root);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        let initial = self.runtime_root.clone();
+        self.pick_folder_async(
+            title,
+            initial,
+            |this, dir, cx| {
+                this.runtime_root = dir;
+                this.runtime_free_gib = available_gib(&this.runtime_root);
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     pub fn trigger_vbcable_install(&mut self, cx: &mut Context<Self>) {

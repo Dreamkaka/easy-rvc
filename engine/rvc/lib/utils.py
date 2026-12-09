@@ -1,78 +1,231 @@
-import logging
+import json
 import os
+import types
 import warnings
 from pathlib import Path
 
-# Remove this to see warnings about transformers models
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
 warnings.filterwarnings("ignore")
 
-logging.getLogger("fairseq").setLevel(logging.ERROR)
-logging.getLogger("faiss.loader").setLevel(logging.ERROR)
-logging.getLogger("transformers").setLevel(logging.ERROR)
-logging.getLogger("torch").setLevel(logging.ERROR)
 
-_HubertModelWithFinalProj = None
+class _ConvLayer(nn.Module):
+    def __init__(self, in_ch, out_ch, kernel, stride, bias=False, norm_mode="none"):
+        super().__init__()
+        self.conv = nn.Conv1d(in_ch, out_ch, kernel, stride=stride, bias=bias)
+        self.norm_mode = norm_mode
+        if norm_mode == "group":
+            self.layer_norm = nn.GroupNorm(num_groups=out_ch, num_channels=out_ch, affine=True)
+        elif norm_mode == "layer":
+            self.layer_norm = nn.LayerNorm(out_ch, elementwise_affine=True)
+        else:
+            self.layer_norm = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x)
+        if self.norm_mode == "group":
+            x = self.layer_norm(x)
+        elif self.norm_mode == "layer":
+            x = self.layer_norm(x.transpose(-2, -1)).transpose(-2, -1)
+        return F.gelu(x)
+
+
+class _FeatureExtractor(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        conv_dim = cfg.conv_dim
+        conv_kernel = cfg.conv_kernel
+        conv_stride = cfg.conv_stride
+        layers = []
+        for i, (out_ch, k, s) in enumerate(zip(conv_dim, conv_kernel, conv_stride)):
+            in_ch = 1 if i == 0 else conv_dim[i - 1]
+            if cfg.feat_extract_norm == "layer":
+                norm_mode = "layer"
+            elif cfg.feat_extract_norm == "group" and i == 0:
+                norm_mode = "group"
+            else:
+                norm_mode = "none"
+            layers.append(_ConvLayer(in_ch, out_ch, k, s, bias=cfg.conv_bias, norm_mode=norm_mode))
+        self.conv_layers = nn.ModuleList(layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.unsqueeze(1)
+        for layer in self.conv_layers:
+            x = layer(x)
+        return x
+
+
+class _FeatureProjection(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.feat_proj_layer_norm = getattr(cfg, "feat_proj_layer_norm", True)
+        if self.feat_proj_layer_norm:
+            self.layer_norm = nn.LayerNorm(cfg.conv_dim[-1], eps=cfg.layer_norm_eps)
+        self.projection = nn.Linear(cfg.conv_dim[-1], cfg.hidden_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.feat_proj_layer_norm:
+            x = self.layer_norm(x)
+        return self.projection(x)
+
+
+class _PositionalConvEmbedding(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.conv = nn.Conv1d(
+            cfg.hidden_size,
+            cfg.hidden_size,
+            kernel_size=cfg.num_conv_pos_embeddings,
+            padding=cfg.num_conv_pos_embeddings // 2,
+            groups=cfg.num_conv_pos_embedding_groups,
+        )
+        self.num_pad_remove = 1 if cfg.num_conv_pos_embeddings % 2 == 0 else 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x.transpose(1, 2))
+        if self.num_pad_remove > 0:
+            x = x[:, :, : -self.num_pad_remove]
+        return F.gelu(x).transpose(1, 2)
+
+
+class _SelfAttention(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.num_heads = cfg.num_attention_heads
+        self.head_dim = cfg.hidden_size // cfg.num_attention_heads
+        self.q_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size)
+        self.k_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size)
+        self.v_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size)
+        self.out_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, c = x.shape
+        q = self.q_proj(x).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v)
+        return self.out_proj(out.transpose(1, 2).contiguous().view(b, t, c))
+
+
+class _FeedForward(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.intermediate_dense = nn.Linear(cfg.hidden_size, cfg.intermediate_size)
+        self.output_dense = nn.Linear(cfg.intermediate_size, cfg.hidden_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.output_dense(F.gelu(self.intermediate_dense(x)))
+
+
+class _EncoderLayer(nn.Module):
+    def __init__(self, cfg, stable_ln: bool):
+        super().__init__()
+        self.stable_ln = stable_ln
+        self.attention = _SelfAttention(cfg)
+        self.layer_norm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+        self.feed_forward = _FeedForward(cfg)
+        self.final_layer_norm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.stable_ln:
+            x = x + self.attention(self.layer_norm(x))
+            x = x + self.feed_forward(self.final_layer_norm(x))
+        else:
+            x = self.layer_norm(x + self.attention(x))
+            x = self.final_layer_norm(x + self.feed_forward(x))
+        return x
+
+
+class _Encoder(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.stable_ln = bool(getattr(cfg, "do_stable_layer_norm", False))
+        self.pos_conv_embed = _PositionalConvEmbedding(cfg)
+        self.layer_norm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+        self.layers = nn.ModuleList(
+            [_EncoderLayer(cfg, self.stable_ln) for _ in range(cfg.num_hidden_layers)]
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.pos_conv_embed(x)
+        if not self.stable_ln:
+            x = self.layer_norm(x)
+        for layer in self.layers:
+            x = layer(x)
+        if self.stable_ln:
+            x = self.layer_norm(x)
+        return x
+
+
+def _fold_weight_norm_keys(state_dict: dict) -> dict:
+    """Fold legacy `weight_g`/`weight_v` or new `parametrizations.weight.original0/1` into `weight`."""
+    folded = dict(state_dict)
+    for prefix in ("encoder.pos_conv_embed.conv.",):
+        g_new = f"{prefix}parametrizations.weight.original0"
+        v_new = f"{prefix}parametrizations.weight.original1"
+        g_old = f"{prefix}weight_g"
+        v_old = f"{prefix}weight_v"
+        if g_new in folded and v_new in folded:
+            g, v = folded.pop(g_new), folded.pop(v_new)
+            folded[f"{prefix}weight"] = torch._weight_norm(v, g, dim=2)
+        elif g_old in folded and v_old in folded:
+            g, v = folded.pop(g_old), folded.pop(v_old)
+            folded[f"{prefix}weight"] = torch._weight_norm(v, g, dim=2)
+    return folded
+
+
+class HubertModelWithFinalProj(nn.Module):
+    """Lightweight pure-PyTorch HuBERT/ContentVec inference model (zero `transformers` dependency)."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.feature_extractor = _FeatureExtractor(config)
+        self.feature_projection = _FeatureProjection(config)
+        self.encoder = _Encoder(config)
+        self.final_proj = nn.Linear(config.hidden_size, config.classifier_proj_size)
+
+    def forward(self, input_values: torch.Tensor):
+        x = self.feature_extractor(input_values).transpose(1, 2)
+        x = self.feature_projection(x)
+        x = self.encoder(x)
+        return types.SimpleNamespace(last_hidden_state=x)
+
+    @classmethod
+    def from_pretrained(cls, folder, local_files_only=True):
+        del local_files_only
+        folder = Path(folder)
+        raw_cfg = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        defaults = {
+            "hidden_size": 768,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 12,
+            "intermediate_size": 3072,
+            "classifier_proj_size": 256,
+            "conv_dim": [512, 512, 512, 512, 512, 512, 512],
+            "conv_stride": [5, 2, 2, 2, 2, 2, 2],
+            "conv_kernel": [10, 3, 3, 3, 3, 2, 2],
+            "conv_bias": False,
+            "feat_extract_norm": "group",
+            "feat_proj_layer_norm": True,
+            "num_conv_pos_embeddings": 128,
+            "num_conv_pos_embedding_groups": 16,
+            "do_stable_layer_norm": False,
+            "layer_norm_eps": 1e-5,
+        }
+        defaults.update(raw_cfg)
+        cfg = types.SimpleNamespace(**defaults)
+        model = cls(cfg)
+        weights_path = folder / "pytorch_model.bin"
+        state = torch.load(weights_path, map_location="cpu", weights_only=True)
+        model.load_state_dict(_fold_weight_norm_keys(state), strict=False)
+        return model
 
 
 def get_hubert_model_class():
-    global _HubertModelWithFinalProj
-    if _HubertModelWithFinalProj is None:
-        from torch import nn
-
-        # HuBERT is audio-only, but Transformers also probes optional vision
-        # packages. Some ROCm wheels leave torchvision installed without its
-        # native operators; do not let that unrelated dependency block audio.
-        from transformers import utils as transformers_utils
-        from transformers.utils import import_utils
-
-        if import_utils.is_torchvision_available():
-            try:
-                import torchvision  # noqa: F401
-            except (ImportError, OSError, RuntimeError) as error:
-                logging.getLogger(__name__).warning(
-                    "Ignoring unavailable optional torchvision for HuBERT: %s", error
-                )
-                import_utils._torchvision_available = False
-                import_utils.is_torchvision_available = lambda: False
-                import_utils.is_torchvision_v2_available = lambda: False
-                # Transformers re-exports these checks from utils, and image
-                # modules may import that alias rather than import_utils.
-                transformers_utils.is_torchvision_available = lambda: False
-                transformers_utils.is_torchvision_v2_available = lambda: False
-
-        from transformers import HubertModel
-
-        class _RealHubertModelWithFinalProj(HubertModel):
-            def __init__(self, config):
-                super().__init__(config)
-                self.final_proj = nn.Linear(
-                    config.hidden_size, config.classifier_proj_size
-                )
-
-        _HubertModelWithFinalProj = _RealHubertModelWithFinalProj
-    return _HubertModelWithFinalProj
-
-
-class _HubertModelMeta(type):
-    def __instancecheck__(cls, instance):
-        return isinstance(instance, get_hubert_model_class())
-
-    def __subclasscheck__(cls, subclass):
-        return issubclass(subclass, get_hubert_model_class())
-
-    def __getattr__(cls, name):
-        return getattr(get_hubert_model_class(), name)
-
-
-class HubertModelWithFinalProj(metaclass=_HubertModelMeta):
-    def __new__(cls, *args, **kwargs):
-        real_cls = get_hubert_model_class()
-        return real_cls(*args, **kwargs)
-
-    @classmethod
-    def from_pretrained(cls, *args, **kwargs):
-        real_cls = get_hubert_model_class()
-        return real_cls.from_pretrained(*args, **kwargs)
+    return HubertModelWithFinalProj
 
 
 def load_embedding(
@@ -82,10 +235,7 @@ def load_embedding(
 
     if embedder_model == "custom":
         if custom_embedder and Path(custom_embedder).is_dir():
-            return HubertModelWithFinalProj.from_pretrained(
-                custom_embedder, local_files_only=True
-            )
-        print(f"Custom embedder not found: {custom_embedder}, using ContentVec")
+            return HubertModelWithFinalProj.from_pretrained(custom_embedder)
         embedder_model = "contentvec"
 
     folders = {
@@ -109,10 +259,11 @@ def load_embedding(
         for name in ("config.json", "pytorch_model.bin")
     )
     cache_root = os.environ.get("EASY_RVC_CACHE_DIR", "").strip()
-    if bundled_ready or not cache_root:
-        folder = bundled_folder
-    else:
-        folder = Path(cache_root) / "embedders" / folders[embedder_model]
+    folder = (
+        bundled_folder
+        if (bundled_ready or not cache_root)
+        else Path(cache_root) / "embedders" / folders[embedder_model]
+    )
     remote = (
         "https://huggingface.co/IAHispano/Applio/resolve/main/"
         f"Resources/embedders/{embedder_model}"
@@ -120,8 +271,6 @@ def load_embedding(
     for name in ("config.json", "pytorch_model.bin"):
         path = folder / name
         if not path.is_file() or path.stat().st_size == 0:
-            print(f"Downloading {embedder_model}/{name}...", flush=True)
-
             def _on_progress(received, total, _name=name):
                 if progress_cb is None:
                     return
@@ -140,4 +289,4 @@ def load_embedding(
             )
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("已取消模型加载")
-    return HubertModelWithFinalProj.from_pretrained(folder, local_files_only=True)
+    return HubertModelWithFinalProj.from_pretrained(folder)

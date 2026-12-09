@@ -243,7 +243,7 @@ class Realtime_Pipeline:
             raw_index = (
                 self.version == "v1"
                 and use_index
-                and self.index.index.d != self.vc.text_enc_hidden_dim
+                and self.index.d != self.vc.text_enc_hidden_dim
             )
             if self.version == "v1" and not raw_index:
                 feats = self.hubert_model.final_proj(feats)
@@ -324,17 +324,18 @@ class Realtime_Pipeline:
                 self.index.unload()
         elif not self.index.load_attempted:
             self._graph_cache = None
-            self.index.load()
+            self.index.load(device=self.device, dtype=self.dtype)
 
     def voice_conversion(self, audio, pitch, pitchf, f0_up_key=0, **options):
         self._f0_scale.fill_(2.0 ** (f0_up_key / 12.0))
         index_rate = options.get("index_rate", 0.5)
         self.prepare_index(index_rate)
-        # CPU retrieval must run outside CUDA/HIP graph capture.
+        # Only CPU FAISS retrieval must run outside CUDA/HIP graph capture;
+        # GPU-resident index retrieval stays inside the captured graph.
         if (
             not self._graph_supported
             or self._graph_failed
-            or (index_rate > 0 and self.index.loaded)
+            or (index_rate > 0 and self.index.loaded and not self.index.is_gpu)
             or self.f0_method not in ("fcpe", "rmvpe")
         ):
             self._graph_cache = None
