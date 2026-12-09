@@ -10,10 +10,8 @@ pub enum TrayAction {
 
 pub struct TrayController {
     tray: Option<TrayIcon>,
-    item_show: MenuItem,
     item_toggle: MenuItem,
     item_quit: MenuItem,
-    id_show: MenuId,
     id_toggle: MenuId,
     id_quit: MenuId,
 }
@@ -91,11 +89,6 @@ fn load_app_tray_icon() -> Option<Icon> {
 impl TrayController {
     pub fn new(s: Strings) -> Self {
         let menu = Menu::new();
-        let item_show = MenuItem::new(
-            s.t("显示 Easy-RVC 主界面", "Show Easy-RVC"),
-            true,
-            None,
-        );
         let item_toggle = MenuItem::new(
             s.t("开启 / 关闭变声", "Toggle Voice Changer"),
             true,
@@ -107,11 +100,9 @@ impl TrayController {
             None,
         );
 
-        let id_show = item_show.id().clone();
         let id_toggle = item_toggle.id().clone();
         let id_quit = item_quit.id().clone();
 
-        let _ = menu.append(&item_show);
         let _ = menu.append(&item_toggle);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
@@ -119,6 +110,7 @@ impl TrayController {
         let tray = load_app_tray_icon().and_then(|icon| {
             TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
                 .with_tooltip(s.t("Easy-RVC 实时变声器", "Easy-RVC Voice Changer"))
                 .with_icon(icon)
                 .build()
@@ -127,18 +119,14 @@ impl TrayController {
 
         Self {
             tray,
-            item_show,
             item_toggle,
             item_quit,
-            id_show,
             id_toggle,
             id_quit,
         }
     }
 
     pub fn set_language(&self, s: Strings) {
-        self.item_show
-            .set_text(s.t("显示 Easy-RVC 主界面", "Show Easy-RVC"));
         self.item_toggle
             .set_text(s.t("开启 / 关闭变声", "Toggle Voice Changer"));
         self.item_quit
@@ -175,9 +163,7 @@ impl TrayController {
         }
 
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.id_show {
-                actions.push(TrayAction::ShowWindow);
-            } else if ev.id == self.id_toggle {
+            if ev.id == self.id_toggle {
                 actions.push(TrayAction::ToggleVoice);
             } else if ev.id == self.id_quit {
                 actions.push(TrayAction::Quit);
