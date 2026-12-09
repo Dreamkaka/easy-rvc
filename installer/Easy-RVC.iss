@@ -4,7 +4,7 @@
 
 #define MyAppName "Easy-RVC"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.5"
+  #define MyAppVersion "0.1.6"
 #endif
 #define MyAppPublisher "Easy-RVC"
 #define MyAppExeName "easy-rvc.exe"
