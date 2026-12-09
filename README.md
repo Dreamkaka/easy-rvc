@@ -8,7 +8,10 @@
   <b>简体中文</b> · <a href="./README_EN.md">English</a> · <a href="./README_JA.md">日本語</a>
 </p>
 
-基于 **Rust + GPUI** 原生桌面前端与深度优化 **RVC 实时推理引擎** 的轻量级实时变声器与 Soundpad 音效板。无需浏览器内核，开箱自动检测显卡与本地环境，兼顾极低显存、极低延迟与极简上手体验。
+<p align="center">
+  基于 <b>Rust + GPUI</b> 原生桌面前端与深度优化 <b>RVC 实时 GPU 推理引擎</b> 的轻量级实时变声器与 Soundpad 音效板。<br/>
+  零浏览器内核 · 自动识别 NVIDIA / AMD 显卡 · 极速冷启动 · 超低显存 · 中/英/日三语开箱即用
+</p>
 
 ![Easy-RVC 实时变声主界面（浅色 · 暖陶）](docs/screenshots/home-light.png)
 
@@ -16,91 +19,141 @@
 
 ## 核心特性
 
-- **原生 GPUI 桌面前端 + 中/英/日三语自动适配 + 14 套工作室主题**：
-  - 启动并行初始化、内存直读模型配置、零主线程磁盘抖动；支持 **简体中文 / English / 日本語** 按系统语言自动切换（安装程序同步三语自适配，并支持自定义安装目录）；
-  - 支持 **7 套配色（暖陶 / 松烟 / 琥珀 / 墨岩 / 钴蓝 / 绛红 / 绛紫）× 浅色 / 深色 / 跟随系统**，全部满足 WCAG AA 对比度标准；收进托盘后自动暂停 GPU 监控与高频刷新，待机占用近乎为零。
-- **全链路 GPU 实时推理加速 & 超低显存占用**：
-  - **纯 PyTorch INT8 + Fused-QKV HuBERT**：摆脱重型 `transformers` 依赖，融合 Q/K/V 线性投影并采用每通道对称 INT8 量化，冷启动提速 **140×+**；
-  - **GPU 常驻 INT8 `.index` 检索 + 共享 CUDA/HIP Graph Pool**：开启音色相似度融合（Index）时依然全程运行在 GPU 与 CUDA/HIP Graph 中，显存占用相比标准实现直降 **~204 MB**（默认预设约 **850 MB** 显存增量，稳态单帧推理 **~12–15 ms**）；
-  - **跨模型秒切缓存 + 停止零残留**：切换音色时在 GPU 显存中复用 HuBERT 与 F0 模型（切换提速 **3–5×**），点击停止变声时立即释放全部缓存与显存；
-  - 支持 **FCPE（低延迟聊天）** 与 **RMVPE（唱歌/转音）** 双音高提取算法，以及 `160ms / 280ms / 440ms` 三档延迟预设；支持 `mmap` 快速加载、Pinned Memory DMA、NVIDIA TF32 + cuDNN Benchmark 与 Phase Vocoder 常量预计算。
-- **拖放导入 `.zip` / `.pth` 模型 + 收藏置顶 + 单模型参数记忆**：
-  - 支持将 `.pth` / `.index` / `.zip` 模型包或文件夹直接拖入主界面自动解压导入（保留原始模型文件名不改名），按模型独立记住 **Pitch 音调** 与 **Index 相似度**，支持常用音色星标置顶与收藏筛选。
-- **智能环境检测、免驱动本机试听 & 一键诊断**：
-  - 首次启动并行检测本地常见目录（含 **`uv`、`Conda`、系统 Python 与虚拟环境**）以及 **VB-CABLE** 驱动（支持驱动级检测，准确区分未安装与禁用/远程桌面重定向）；
-  - 未装 VB-CABLE 前即可一键 **「本机试听变声（免装驱动）」**，直接用耳机试听音色与 Pitch 效果；
-  - 支持一键复制完整诊断报告（GPU、PyTorch/ROCm/CUDA、音频设备与最近日志）与静默 GitHub Release 新版本提醒。
-- **一键接管麦克风 & 崩溃安全恢复**：开启变声后自动切换 Windows 默认麦克风至 VB-CABLE；停止、异常退出或重启时自动还原原默认麦克风，不留脏状态。
-- **分贝门限 + WebRTC VAD 杂音过滤**：实时电平表与降噪门限红线 `1:1` 对齐，自动过滤呼吸声、键盘声和背景杂音并在静音时跳过推理。
-- **内置 Soundpad 音效板 + 应用音源 + 单曲独立音量 & 平滑淡出**：
-  - 支持 WAV / MP3 / FLAC / OGG / M4A 本地音效与任意软件音频捕获（如音乐播放器/浏览器）；支持为每个音效单独配置 `50%–200%` 增益，停止播放自带 35ms 平滑淡出无爆音；
-  - 三种清晰去向：**扬声器和麦克风** / **仅扬声器（免装推理环境即可试听）** / **仅麦克风**；
-  - 所有全局热键均可在 **「设置 → 快捷键」** 中直接按键录制并实时生效（默认 `Ctrl+Alt+M` 开关变声、`Ctrl+Alt+0` 停止音效、`Ctrl+Alt+1~9` 播放音效）。
+- **原生 Rust + GPUI 桌面端 · 三语自动适配 · 14 套工作室主题**：
+  - 并行冷启动与内存直读配置，无 Electron/WebView 内存开销；最小化到系统托盘后自动暂停高频刷新与 GPU 轮询，待机占用近乎为零。
+  - 应用界面与 Windows 安装程序均支持 **简体中文 / English / 日本語** 自动跟随系统语言切换，支持 **7 套配色（暖陶 / 松烟 / 琥珀 / 墨岩 / 钴蓝 / 绛红 / 绛紫）× 浅色 / 深色 / 跟随系统**（全套通过 WCAG AA 对比度校验）。
+- **全链路 GPU 实时加速 · 极速冷启动 · 超低显存**：
+  - **纯 PyTorch INT8 + Fused-QKV HuBERT**：彻底移除重型 `transformers` 依赖，冷导入提速 **140×+**；完整兼容标准 **RVC v1（第 9 层特征）** 与 **RVC v2（第 12 层特征）** `.pth` / `.index` 模型。
+  - **AMD ROCm 7 深度冷启动优化**：绕过 MIOpen 慢速在线卷积搜索并采用精确预计算 DFT/IDFT 矩阵替代 `rocFFT` 编译，叠加 `rocBLAS` 并行预热与 `ROCFFT_RTC_CACHE_PATH` 缓存，RX 9070 冷启动预热从 ~40s 直降至 **~8s**。
+  - **GPU 常驻 INT8 `.index` 检索 + 统一 CUDA/HIP Graph**：将特征提取、F0、Index 融合、合成网络、反射填充高阶重采样（32k/40k → 48k）与 SOLA 相位声码器合并为单次 Graph 回放，显存增量约 **~830 MB**，稳态推理 **~12–25 ms**；跨模型切换复用 HuBERT/F0 缓存实现秒切，停止变声后立刻释放全部显存。
+- **拖放导入模型 · 收藏置顶 · 单模型参数记忆**：
+  - 直接将 `.pth` / `.index` / `.zip` 模型包或文件夹拖进窗口即可自动解压导入（保留原始模型文件名不改名），按模型独立记住 **音调（Pitch）** 与 **音色相似度（Index）**，支持常用音色星标置顶。
+- **智能选麦 · 一键接管虚拟麦克风 · 崩溃安全恢复**：
+  - 自动过滤 Pico / Oculus / ALVR / Virtual Desktop / UU 远程 / ToDesk / 向日葵等 VR 与远控虚拟麦，并优先匹配当前默认耳机对应的同名物理麦克风。
+  - 开启变声自动接管 Windows 默认麦克风至 VB-CABLE；停止、退出或异常崩溃重启时自动还原原默认麦克风，不留脏状态；未安装驱动前也可一键 **「本机试听变声（免装驱动）」**。
+- **内置 Soundpad 音效板 + 应用音源捕获 + 免限流在线更新**：
+  - 支持 WAV / MP3 / FLAC / OGG / M4A 本地音效与任意软件音频捕获（如音乐播放器/浏览器），支持单曲独立音量（`50%–200%`）、停止 35ms 平滑淡出与自定义全局快捷键。
+  - 内置基于 GitHub Releases 302 跳转的**免 API 限流**版本检测与 SHA-256 校验安装器升级，并支持一键复制完整系统诊断报告。
 
 ---
 
 ## 界面预览
 
-### 1. 实时变声与多套工作室主题
+### 1. 实时变声与深浅工作室主题
 
 | 深色 · 钴蓝（Cobalt） | 深色 · 松烟（Sage） |
 | :---: | :---: |
 | ![深色钴蓝](docs/screenshots/home-dark-cobalt.png) | ![深色松烟](docs/screenshots/home-dark-sage.png) |
 
-| 外观、配色与三语语言设置 | 首次环境检测与配置（PyTorch + VB-CABLE） |
+| 新手空态与拖放导入引导 | Soundpad 音效板与应用音源 |
 | :---: | :---: |
-| ![外观与配色设置](docs/screenshots/settings-appearance.png) | ![首次环境检测向导](docs/screenshots/setup-wizard.png) |
+| ![新手引导与模型导入](docs/screenshots/setup-wizard.png) | ![Soundpad 音效板](docs/screenshots/soundpad.png) |
 
-### 2. Soundpad 音效板 & 偏好设置全览
+### 2. 偏好设置全览
 
-| Soundpad 音效板 & 应用音源 | 模型与音效目录（内置模型库直达） |
+| 模型与音效目录（内置国内直连模型库） | 显卡运行环境与一键诊断 |
 | :---: | :---: |
-| ![Soundpad 音效板](docs/screenshots/soundpad.png) | ![模型与音效目录](docs/screenshots/settings-folders.png) |
+| ![模型与音效目录](docs/screenshots/settings-folders.png) | ![显卡运行环境](docs/screenshots/settings-runtime.png) |
 
-| 显卡运行环境（CUDA / ROCm 状态） | 声音算法、延迟预设与音色相似度 |
+| 声音算法、延迟预设与音色相似度 | 麦克风智能选麦与 VB-CABLE 路由 |
 | :---: | :---: |
-| ![运行环境](docs/screenshots/settings-runtime.png) | ![算法与延迟](docs/screenshots/settings-engine.png) |
+| ![声音算法与延迟](docs/screenshots/settings-engine.png) | ![麦克风与 VB-CABLE](docs/screenshots/settings-microphone.png) |
 
-| 麦克风测试、虚拟声卡与路由说明 | 自定义全局快捷键（实时按键录入） |
+| 全局快捷键（实时按键录制） | 7 套配色、明暗模式与中/英/日三语 |
 | :---: | :---: |
-| ![麦克风与虚拟声卡](docs/screenshots/settings-microphone.png) | ![全局快捷键](docs/screenshots/settings-hotkeys.png) |
+| ![全局快捷键](docs/screenshots/settings-hotkeys.png) | ![外观与配色设置](docs/screenshots/settings-appearance.png) |
 
 ---
 
 ## 硬件与运行环境支持
 
-| 显卡类型 | 自动匹配方案 |
+| 显卡类型 | 自动匹配推理后端 |
 | :--- | :--- |
 | **NVIDIA RTX 20 / 30 / 40 / 50、GTX 16 系列** | PyTorch CUDA 12.8（`cu128`） |
 | **NVIDIA GTX 10 / 9、MX 等老卡** | PyTorch 2.7.1 + CUDA 12.6（`cu126`） |
 | **AMD RX 9000 (RDNA 4) / RX 7000 (RDNA 3) / Ryzen AI Max (RDNA 3.5)** | Windows 原生 AMD ROCm 7（按 `gfx` 架构自动匹配） |
-| **核显 / 无独显** | 本地 Soundpad 音效板试听与麦克风测试可正常使用 |
+| **核显 / 无独显** | 本地 Soundpad 音效板试听与麦克风测试开箱可用 |
 
-> 依赖默认安装在 `%LOCALAPPDATA%\EasyRVC\runtime`（支持在弹窗或「设置 → 运行环境」中自定义更短路径，自动满足 Windows ROCm `MAX_PATH` 安全上限）。
-
----
-
-## 快速开始
-
-1. 从 [Releases](https://github.com/lumia1998/easy-rvc/releases) 下载 `Easy-RVC-Setup-<version>.exe` 安装并启动。
-2. 首次启动会自动检测本机 PyTorch（含 `uv` / Conda / 全盘扫描）与 VB-CABLE 驱动：
-   - 已有本地 CUDA / ROCm PyTorch 时会自动复用并补齐轻量音频依赖；
-   - 若未检测到依赖，在弹窗或「设置 → 运行环境」点击 **安装依赖** 即可一键完成；
-   - 若尚未安装虚拟麦克风驱动，点击 **安装驱动**，在弹出的 VB-Audio 窗口中点击 `Install Driver`（如提示重启请先重启 Windows）。
-3. 将解压后的 `.pth` 模型（及可选 `.index` 文件）放入模型文件夹（支持多级子目录，按模型自动记忆音调 Pitch）。
-4. 回到 **实时变声** 页选择音色，点击 **开启实时变声**（或按 `Ctrl+Alt+M`）即可生效。若某款游戏或语音软件未跟随系统默认麦克风，在该软件语音设置中将输入设备选为 `CABLE Output` 即可。
+> 推理依赖默认安装在 `%LOCALAPPDATA%\EasyRVC\runtime`（可在向导或「设置 → 运行环境」中自定义更短路径，自动满足 Windows ROCm 路径长度安全上限）。
 
 ---
 
-## 从源码构建与打包安装程序
+## 详细使用指南
+
+### 第一步：安装与环境就绪
+
+1. 前往 [Releases](https://github.com/lumia1998/easy-rvc/releases) 下载最新 `Easy-RVC-Setup-<version>.exe`，按引导选择安装目录并启动（安装程序自动跟随系统语言显示中文 / English / 日本語）。
+2. 首次启动会自动检测本地 PyTorch（支持复用本机已有的 `uv` / Conda / 系统 Python CUDA 或 ROCm 环境）与 **VB-CABLE 虚拟麦克风驱动**：
+   - 未检测到 GPU 推理环境时，点击 **「安装依赖」** 一键自动配置；
+   - 未安装虚拟麦克风驱动时，点击 **「安装驱动」** 并在弹出的 VB-Audio 窗口点击 `Install Driver`（若提示重启请先重启系统）。
+   - 如果暂时不想装驱动，也完全可以先用 **「本机试听变声（免装驱动）」** 在耳机里体验变声效果。
+
+### 第二步：导入与管理 RVC 声音模型
+
+- **拖放导入（最推荐）**：直接把下载好的 `.pth`、`.index`、`.zip` 模型压缩包或整个模型文件夹拖进主窗口，软件会自动安全解压到模型目录并保留原始模型名称。
+- **点击导入 / 在线获取**：也可以点击顶部 **「+ 导入模型」** 选择文件，或通过「设置 → 模型与音效」直达 **魔搭 ModelScope（国内直连）** 与 **HuggingFace** RVC 模型库。
+- **收藏与分类**：点击模型卡片右上角的星标 `☆` 可置顶常用音色并通过顶部 `★ 收藏` 一键筛选；子文件夹会自动识别为顶部分类标签。
+
+### 第三步：开启实时变声、调音调与降噪门限
+
+1. 在左侧列表选中音色，右侧面板点击 **「开启实时变声」**（默认快捷键 `Ctrl+Alt+M`）。
+2. **调音调（Pitch，按模型自动记住）**：
+   - 男声 → 女声 / 二次元少女：通常设为 **`+10` ~ `+12` st**；
+   - 女声 → 男声：通常设为 **`-10` ~ `-12` st**；
+   - 同性别换音色：设为 **`0` st** 上下微调。
+3. **调降噪与门限（防键盘声/电流声）**：
+   - 保持 **「只传人声（VAD）」** 开启；
+   - 不说话时观察实时电平条跳动位置，将 **红线门限** 拖到环境底噪右侧一点点即可在安静时完全静音、节省 GPU 算力。
+4. **开启监听**：打开右侧 **「监听我的变声」** 开关，即可在自己的耳机里实时听到变声后的声音。
+5. **在游戏 / 语音软件中使用**：开启变声后 Easy-RVC 会自动把 Windows 默认麦克风切为 `Easy-RVC 虚拟麦克风 (VB-Audio Virtual Cable)`，绝大多数游戏与语音软件无需额外设置；若个别软件（如 Discord / QQ / YY / OBS）指定了固定设备，只需在其语音设置的**输入设备（麦克风）**中选择 `Easy-RVC 虚拟麦克风` 或 `CABLE Output`（**不要改输出扬声器**）。
+
+### 第四步：算法与延迟预设调优
+
+在 **「设置 → 算法与延迟」** 中按使用场景选择：
+- **音高提取算法**：日常开黑聊天选 **FCPE（低延迟、显存低）**；唱歌、戏腔或大跨度转音选 **RMVPE（音高更稳）**。
+- **处理间隔预设**：
+  - `极速 160ms`：极致跟手，适合快节奏 FPS / 对话；
+  - `均衡 280ms`（默认推荐）：延迟与音质最佳平衡；
+  - `高质 440ms`：更长语音上下文，适合录播、唱歌与朗读。
+- **音色相似度（Index）**：仅对带 `IDX` 徽标的模型生效，默认 `50%`；想更贴近目标角色原声可调高到 `65%–75%`，想咬字更自然可降到 `20%–35%`（同样按模型独立记忆）。
+
+### 第五步：Soundpad 音效板与软件音源
+
+1. 切换到左侧 **「音效板」**，点击 **「打开目录」** 放入 WAV / MP3 / FLAC / OGG / M4A 音频即可自动识别。
+2. 选择 **播放去向**：
+   - **扬声器和麦克风**：自己和语音频道里的队友同时听到；
+   - **仅扬声器**：仅本机试听（无需安装 Python 或 VB-CABLE 即可使用）；
+   - **仅麦克风**：只发给队友，不打扰自己。
+3. **单曲音量与快捷键**：点击每个音效卡片的 `...` 可单独调节 `50%–200%` 音量增益；点击 **「选择应用」** 可直接捕获浏览器、网易云、QQ 音乐等软件的声音发送到麦克风。
+4. **全局热键自定义**：前往 **「设置 → 快捷键」** 可直接按键录制开关变声、停止音效与 `1~9` 音效槽位快捷键（默认 `Ctrl+Alt+M` / `Ctrl+Alt+0` / `Ctrl+Alt+1~9`），冲突时会自动高亮提示。
+
+### 第六步：托盘待机与在线更新
+
+- 关闭窗口可选择收进系统托盘；**左键单击或双击**托盘图标直接唤回主界面，**右键**可快捷开关变声或退出并恢复原默认麦克风。
+- 前往 **「设置」** 顶部点击 **「检查更新」** 即可自动检测最新 GitHub Release、流式下载并通过 SHA-256 校验后一键启动安装升级。
+
+---
+
+## 常见问题（FAQ）
+
+- **Q：开了「监听我的变声」却听不到声音，电平一直是 `-90 dB`？**
+  - 前往 **「设置 → 麦克风」** 检查当前选中的「实际输入设备」是不是你的真实耳麦，点击右上角 **「测试麦克风」** 确认说话时电平条有跳动；同时确认门限红线没有拉得过高（一般 `-48 dB` ~ `-40 dB` 即可）。
+- **Q：队友听到的还是我的原声？**
+  - 先确认左下角显示绿色 **「虚拟麦已就绪」**，再进入对应游戏或语音软件（Discord / QQ / KOOK / YY）的音频设置，把**麦克风输入设备**手动选为 `Easy-RVC 虚拟麦克风 (VB-Audio Virtual Cable)`。
+- **Q：遇到环境报错如何快速反馈排查？**
+  - 进入 **「设置 → 运行环境」** 点击右上角 **「复制诊断信息」**，一键复制显卡、PyTorch/ROCm/CUDA、音频设备与最近日志到剪贴板，发 Issue 时粘贴即可快速定位。
+
+---
+
+## 从源码构建与测试
 
 ### 1. 编译 Release 版本
 
 ```powershell
-# GPUI Release 构建需将 Windows SDK 的 fxc.exe 与 cargo 加入 PATH
-$fxc = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter fxc.exe | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -Last 1).DirectoryName
-$env:PATH = "$fxc;$env:USERPROFILE\.cargo\bin;$env:PATH"
-cargo build --release
+# GPUI Release 构建与图标嵌入需将 Windows SDK x64 bin（含 fxc.exe 与 rc.exe）及 cargo 加入 PATH
+$sdk = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter fxc.exe | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -Last 1).DirectoryName
+$env:PATH = "$sdk;$env:USERPROFILE\.cargo\bin;$env:PATH"
+cargo build --release --locked
 ```
 
 ### 2. 打包单文件 Windows 安装程序
@@ -110,15 +163,15 @@ cargo build --release
 .\scripts\build_installer.ps1
 ```
 
-编译完成后会在 `dist/` 生成 `Easy-RVC-Setup-<version>.exe`。开发调试也可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat)。
+编译完成后会在 `dist/` 生成 `Easy-RVC-Setup-<version>.exe`。本地开发调试也可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat)。
 
-### 3. 运行测试
+### 3. 运行单元测试
 
 ```powershell
-# Rust 单元测试（含日语 i18n 100% 覆盖率校验）
-cargo test
+# Rust 单元测试（55 项，含日语 i18n 100% 覆盖率、ICO 解码、虚拟麦过滤与更新解析校验）
+cargo test --locked
 
-# Python 实时音频与声码器单元测试（21 项）
+# Python 引擎单元测试（23 项，含 RVC v1/v2、反射填充重采样、VAD 与 Soundpad 混音）
 $env:PYTHONPATH = "engine"
 .\engine\.venv\Scripts\python.exe -m unittest discover -s engine\tests -v
 ```
