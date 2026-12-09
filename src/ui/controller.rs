@@ -165,6 +165,22 @@ impl EasyRvcApp {
             cx.notify();
             return false;
         }
+        let preserve_mic_route = use_virtual_output
+            && self.mic_route_active
+            && self.config.mic_route_backup.is_some()
+            && playback.as_ref().is_some_and(|pb| {
+                matches!(pb.source, SoundpadSource::App(_)) && pb.output == SoundpadOutput::Mic
+            });
+        // Restore any previously hijacked Windows default mic BEFORE probing endpoints so
+        // auto-selection sees the user's real default physical microphone instead of Easy-RVC.
+        if !preserve_mic_route {
+            self.mic_route_active = false;
+            if let Err(error) = self.config.restore_recording_route() {
+                self.banner_notice = Some(BannerNotice::error(error));
+                cx.notify();
+                return false;
+            }
+        }
         self.audio_env = inspect_audio_environment();
 
         let preview_only = enable_rvc && !use_virtual_output;
@@ -213,20 +229,6 @@ impl EasyRvcApp {
             ));
             cx.notify();
             return false;
-        }
-        let preserve_mic_route = use_virtual_output
-            && self.mic_route_active
-            && self.config.mic_route_backup.is_some()
-            && playback.as_ref().is_some_and(|pb| {
-                matches!(pb.source, SoundpadSource::App(_)) && pb.output == SoundpadOutput::Mic
-            });
-        if !preserve_mic_route {
-            self.mic_route_active = false;
-            if let Err(error) = self.config.restore_recording_route() {
-                self.banner_notice = Some(BannerNotice::error(error));
-                cx.notify();
-                return false;
-            }
         }
         if use_virtual_output {
             self.pending_hide_vbcable_stop_id = None;

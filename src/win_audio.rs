@@ -71,37 +71,77 @@ impl AudioEnvironment {
     }
 
     pub fn default_physical_mic(&self) -> Option<&AudioEndpoint> {
-        let is_likely_virtual_or_dummy = |name: &str| {
-            let low = name.to_lowercase();
-            low.contains("virtual")
-                || low.contains("uu远程")
-                || low.contains("steam")
-                || low.contains("voicemeeter")
-                || low.contains("stereo mix")
-                || low.contains("立体声混音")
-                || low.contains("(mic device)")
-        };
+        let speaker_token = self
+            .default_physical_speaker()
+            .and_then(|d| device_hardware_token(&d.name));
 
         // 1. Prefer current Windows default capture device if it's a real physical mic
         self.capture_devices
             .iter()
             .find(|d| d.is_default && !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
-            // 2. Otherwise prefer any real hardware mic (e.g. HyperX / Realtek / USB headset)
+            // 2. Prefer a physical mic matching the current default headset/speaker (e.g. HyperX Cloud III)
+            .or_else(|| {
+                let token = speaker_token.as_deref()?;
+                self.capture_devices.iter().find(|d| {
+                    !d.is_virtual_cable
+                        && !is_likely_virtual_or_dummy(&d.name)
+                        && device_hardware_token(&d.name).as_deref() == Some(token)
+                })
+            })
+            // 3. Otherwise prefer any real hardware mic (e.g. HyperX / Realtek / USB headset)
             .or_else(|| {
                 self.capture_devices
                     .iter()
                     .find(|d| !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
             })
-            // 3. Fallback to any non-VB-CABLE capture device
+            // 4. Fallback to any non-VB-CABLE capture device
             .or_else(|| self.capture_devices.iter().find(|d| !d.is_virtual_cable))
     }
 
     pub fn default_physical_speaker(&self) -> Option<&AudioEndpoint> {
         self.render_devices
             .iter()
-            .find(|d| d.is_default && !d.is_virtual_cable)
+            .find(|d| d.is_default && !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
+            .or_else(|| {
+                self.render_devices
+                    .iter()
+                    .find(|d| d.is_default && !d.is_virtual_cable)
+            })
+            .or_else(|| {
+                self.render_devices
+                    .iter()
+                    .find(|d| !d.is_virtual_cable && !is_likely_virtual_or_dummy(&d.name))
+            })
             .or_else(|| self.render_devices.iter().find(|d| !d.is_virtual_cable))
     }
+}
+
+fn is_likely_virtual_or_dummy(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("virtual")
+        || low.contains("uu远程")
+        || low.contains("pico")
+        || low.contains("streaming speaker")
+        || low.contains("streaming microphone")
+        || low.contains("vdvad")
+        || low.contains("oculus")
+        || low.contains("alvr")
+        || low.contains("todesk")
+        || low.contains("sunlogin")
+        || low.contains("parsec")
+        || low.contains("steam")
+        || low.contains("voicemeeter")
+        || low.contains("stereo mix")
+        || low.contains("立体声混音")
+        || low.contains("(mic device)")
+}
+
+/// Extract the parenthesized hardware name (e.g. `"耳机 (HyperX Cloud III)"` -> `"hyperx cloud iii"`).
+fn device_hardware_token(name: &str) -> Option<String> {
+    let start = name.rfind('(')?;
+    let end = name[start + 1..].find(')')?;
+    let token = name[start + 1..start + 1 + end].trim().to_lowercase();
+    (!token.is_empty()).then_some(token)
 }
 
 fn is_vbcable_name(name: &str) -> bool {
@@ -906,5 +946,47 @@ mod tests {
         env.vbcable_driver_installed = true;
         assert!(!env.has_vbcable());
         assert!(env.vbcable_installed_but_unavailable());
+    }
+
+    #[test]
+    fn skips_vr_streaming_virtual_mics_and_prefers_matching_headset_mic() {
+        let env = AudioEnvironment {
+            capture_devices: vec![
+                AudioEndpoint {
+                    id: "cable".into(),
+                    name: "Easy-RVC 虚拟麦克风 (VB-Audio Virtual Cable)".into(),
+                    is_default: true,
+                    is_virtual_cable: true,
+                },
+                AudioEndpoint {
+                    id: "pico".into(),
+                    name: "麦克风阵列 (Pico Streaming Speaker)".into(),
+                    is_default: false,
+                    is_virtual_cable: false,
+                },
+                AudioEndpoint {
+                    id: "realtek".into(),
+                    name: "麦克风 (Realtek High Definition Audio)".into(),
+                    is_default: false,
+                    is_virtual_cable: false,
+                },
+                AudioEndpoint {
+                    id: "hyperx".into(),
+                    name: "麦克风 (HyperX Cloud III)".into(),
+                    is_default: false,
+                    is_virtual_cable: false,
+                },
+            ],
+            render_devices: vec![AudioEndpoint {
+                id: "spk".into(),
+                name: "耳机 (HyperX Cloud III)".into(),
+                is_default: true,
+                is_virtual_cable: false,
+            }],
+            ..Default::default()
+        };
+
+        let picked = env.default_physical_mic().expect("should pick headset mic");
+        assert_eq!(picked.id, "hyperx");
     }
 }

@@ -14,7 +14,11 @@ from rvc.configs.config import inference_config
 from rvc.lib.algorithm.synthesizers import Synthesizer
 from rvc.lib.predictors.f0 import FCPE, RMVPE
 from rvc.lib.utils import HubertModelWithFinalProj, load_embedding
-from rvc.realtime.precision import enable_experimental_tf32, realtime_model_dtype
+from rvc.realtime.precision import (
+    configure_rocm_fast_backend,
+    enable_experimental_tf32,
+    realtime_model_dtype,
+)
 from rvc.realtime.utils.fcpe import RealtimeMel, local_decoder
 from rvc.realtime.utils.torch import AudioProcessorTorch, IndexWrapper
 
@@ -40,6 +44,7 @@ class RealtimeVoiceConverter:
         if device is not None:
             self.config.device = device
         enable_experimental_tf32(self.config.device, self.config.gpu_name)
+        configure_rocm_fast_backend(self.config.device)
         self.tgt_sr = None
         self.net_g = None
         self.cpt = None
@@ -481,7 +486,22 @@ def create_pipeline(
     embedder_model = embedder_model or "contentvec"
     cfg = inference_config()
     target_device = device if device is not None else cfg.device
+    configure_rocm_fast_backend(target_device)
     dtype = realtime_model_dtype(target_device)
+
+    def _warm_gpu_blas():
+        if not str(target_device).startswith("cuda") or not torch.cuda.is_available():
+            return
+        try:
+            with torch.no_grad():
+                a32 = torch.zeros((32, 32), device=target_device, dtype=torch.float32)
+                _ = a32 @ a32
+                if dtype == torch.float16:
+                    a16 = torch.zeros((32, 32), device=target_device, dtype=torch.float16)
+                    _ = a16 @ a16
+        except Exception:
+            pass
+
     use_int8_hubert = (
         dtype in (torch.float16, torch.bfloat16)
         and os.environ.get("EASY_RVC_DISABLE_INT8_HUBERT") != "1"
@@ -496,7 +516,8 @@ def create_pipeline(
         hubert_model = cached_hubert
     else:
         _step(f"正在并行加载合成网络与语音编码器 ({embedder_model})...")
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            blas_future = pool.submit(_warm_gpu_blas)
             hubert_future = pool.submit(
                 load_embedding,
                 embedder_model,
@@ -506,6 +527,7 @@ def create_pipeline(
             )
             vc = RealtimeVoiceConverter(model_path, device=device)
             hubert_model = hubert_future.result()
+            blas_future.result()
         _step("正在优化语音编码器并移至计算设备...")
         strip_parametrizations(hubert_model)
         if isinstance(hubert_model, HubertModelWithFinalProj):

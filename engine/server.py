@@ -20,24 +20,32 @@ if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 os.chdir(ENGINE_DIR)
 
-if cache_dir := os.environ.get("EASY_RVC_CACHE_DIR"):
+_cache_root = os.environ.get("EASY_RVC_CACHE_DIR")
+if not _cache_root and sys.platform == "win32":
+    _local = os.environ.get("LOCALAPPDATA")
+    if _local:
+        _cache_root = os.path.join(_local, "EasyRVC", "cache")
+if _cache_root:
     for setting, folder in (
         ("NUMBA_CACHE_DIR", "numba"),
         ("MIOPEN_USER_DB_PATH", "miopen-db"),
         ("MIOPEN_CUSTOM_CACHE_DIR", "miopen-kernels"),
     ):
         if setting not in os.environ:
-            path = os.path.join(cache_dir, folder)
+            path = os.path.join(_cache_root, folder)
             os.makedirs(path, exist_ok=True)
             os.environ[setting] = path
+    if "ROCFFT_RTC_CACHE_PATH" not in os.environ:
+        rocfft_dir = os.path.join(_cache_root, "rocfft")
+        os.makedirs(rocfft_dir, exist_ok=True)
+        os.environ["ROCFFT_RTC_CACHE_PATH"] = os.path.join(rocfft_dir, "rocfft_cache.db")
 
-# Inherited by spawned RVC worker: skip slow MIOpen exhaustive search & log spam on AMD ROCm
+# Inherited by spawned RVC worker: use fast MIOpen mode (when enabled) and suppress log spam on AMD ROCm.
+# Keep MIOpen find-db and AMD COMGR disk caches ENABLED so cold starts never recompile kernels from scratch.
 os.environ.setdefault("MIOPEN_FIND_MODE", "2")
-os.environ.setdefault("MIOPEN_DEBUG_DISABLE_FIND_DB", "1")
 os.environ.setdefault("MIOPEN_LOG_LEVEL", "0")
 os.environ.setdefault("MIOPEN_ENABLE_LOGGING", "0")
 os.environ.setdefault("DISABLE_ADDMM_CUDA_LT", "1")
-os.environ.setdefault("AMD_COMGR_CACHE", "0")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:64")
 
 # Ensure UTF-8 stdio on Chinese/non-UTF8 Windows locales before anything reads/writes
@@ -227,28 +235,40 @@ def _find_device_by_name(sd, name: str | None, kind: str) -> int | None:
     # - input: skip virtual cables & dummy mics
     # - output: pick VB-CABLE internal render endpoint (skip 16ch)
     # - monitor: pick real physical headset/speaker (skip virtual cables)
+    def is_virtual_or_streaming(low: str) -> bool:
+        return any(
+            tag in low
+            for tag in (
+                "cable output",
+                "vb-audio",
+                "easy-rvc",
+                "(mic device)",
+                "virtual",
+                "uu远程",
+                "pico",
+                "streaming speaker",
+                "streaming microphone",
+                "vdvad",
+                "oculus",
+                "alvr",
+                "todesk",
+                "sunlogin",
+                "parsec",
+                "steam",
+                "voicemeeter",
+                "stereo mix",
+                "立体声混音",
+            )
+        )
+
     if kind == "input":
         for idx, d in candidates:
-            low = d["name"].lower()
-            if (
-                "cable output" not in low
-                and "vb-audio" not in low
-                and "easy-rvc" not in low
-                and "(mic device)" not in low
-                and "virtual" not in low
-                and "uu远程" not in low
-            ):
+            if not is_virtual_or_streaming(d["name"].lower()):
                 return idx
     elif kind == "monitor":
         for idx, d in candidates:
             low = d["name"].lower()
-            if (
-                "vb-audio" not in low
-                and "cable " not in low
-                and "easy-rvc" not in low
-                and "virtual" not in low
-                and "uu远程" not in low
-            ):
+            if "cable " not in low and not is_virtual_or_streaming(low):
                 return idx
     else:
         for idx, d in candidates:

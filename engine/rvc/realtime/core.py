@@ -26,6 +26,7 @@ def phase_vocoder(
     fade_in_sq=None,
     inv_orders=None,
     time_pows=None,
+    dft_tables=None,
 ):
     """Crossfade overlap samples using phase-aligned sinusoidal synthesis."""
     if a.device.type == "mps":
@@ -35,9 +36,33 @@ def phase_vocoder(
 
     if window is None:
         window = (fade_out * fade_in).sqrt()
+    n = a.shape[0]
+    if dft_tables is not None:
+        rfft_cos, rfft_sin, irfft_cos, irfft_sin, orders_f, inv_fact = dft_tables
+        aw = a * window
+        bw = b * window
+        fa_re = aw @ rfft_cos
+        fa_im = aw @ rfft_sin
+        fb_re = bw @ rfft_cos
+        fb_im = bw @ rfft_sin
+        phia = torch.atan2(fa_im, fa_re)
+        delta = torch.atan2(fb_im, fb_re) - phia
+        delta -= 2 * torch.pi * (delta / (2 * torch.pi) + 0.5).floor()
+        mag = torch.hypot(fa_re, fa_im) + torch.hypot(fb_re, fb_im)
+        ang_mid = phia + delta * 0.5
+        d_pows = delta[None, :].pow(orders_f) * inv_fact
+        phase_k = ang_mid[None, :] + orders_f * (0.5 * torch.pi)
+        amp_k = mag[None, :] * d_pows
+        terms = (amp_k * torch.cos(phase_k)) @ irfft_cos + (
+            amp_k * torch.sin(phase_k)
+        ) @ irfft_sin
+        overlap = (terms * time_pows).sum(0)
+        fo_sq = fade_out_sq if fade_out_sq is not None else fade_out.square()
+        fi_sq = fade_in_sq if fade_in_sq is not None else fade_in.square()
+        return a * fo_sq + b * fi_sq + overlap * window
+
     fa = torch.fft.rfft(a * window)
     fb = torch.fft.rfft(b * window)
-    n = a.shape[0]
     phia = fa.angle()
     delta = fb.angle() - phia
     delta -= 2 * torch.pi * (delta / (2 * torch.pi) + 0.5).floor()
@@ -291,6 +316,45 @@ class VoiceChanger:
             - 0.5
         )
         self._pv_time_pows = _time.pow(_orders)
+        # On AMD ROCm/HIP, precompute exact real DFT/IDFT matrices for crossfade_frame
+        # to bypass 1.2s+ rocFFT JIT compilation on cold start with identical audio output.
+        is_hip = (
+            str(self.device).startswith("cuda")
+            and getattr(torch.version, "hip", None) is not None
+        )
+        if (
+            is_hip
+            and self.crossfade_frame <= 4096
+            and os.environ.get("EASY_RVC_DISABLE_MATRIX_DFT") != "1"
+        ):
+            n_cf = int(self.crossfade_frame)
+            n_bins = n_cf // 2 + 1
+            k_f64 = torch.arange(n_bins, dtype=torch.float64)[:, None]
+            n_f64 = torch.arange(n_cf, dtype=torch.float64)[None, :]
+            ang = (2.0 * torch.pi / n_cf) * (k_f64 @ n_f64)
+            rfft_cos = torch.cos(ang).T.to(device=self.device, dtype=torch.float32).contiguous()
+            rfft_sin = (-torch.sin(ang)).T.to(device=self.device, dtype=torch.float32).contiguous()
+            scale = torch.full((n_bins, 1), 2.0 / n_cf, dtype=torch.float64)
+            scale[0, 0] = 1.0 / n_cf
+            if n_cf % 2 == 0:
+                scale[-1, 0] = 1.0 / n_cf
+            irfft_cos = (torch.cos(ang) * scale).to(device=self.device, dtype=torch.float32).contiguous()
+            irfft_sin = (-torch.sin(ang) * scale).to(device=self.device, dtype=torch.float32).contiguous()
+            orders_f = torch.arange(13, device=self.device, dtype=torch.float32)[:, None]
+            inv_fact = torch.ones(13, 1, dtype=torch.float64)
+            for j in range(1, 13):
+                inv_fact[j, 0] = inv_fact[j - 1, 0] / j
+            inv_fact = inv_fact.to(device=self.device, dtype=torch.float32)
+            self._pv_dft_tables = (
+                rfft_cos,
+                rfft_sin,
+                irfft_cos,
+                irfft_sin,
+                orders_f,
+                inv_fact,
+            )
+        else:
+            self._pv_dft_tables = None
         self._sola_base_positions = torch.arange(
             self.block_frame + self.crossfade_frame, device=self.device
         )
@@ -344,6 +408,7 @@ class VoiceChanger:
             fade_in_sq=self._pv_fade_in_sq,
             inv_orders=self._pv_inv_orders,
             time_pows=self._pv_time_pows,
+            dft_tables=self._pv_dft_tables,
         )
         self.sola_buffer.copy_(aligned[block_size:needed])
         return aligned[:block_size]
@@ -650,6 +715,11 @@ class VoiceChanger:
             2 * np.pi * 220 / AUDIO_SAMPLE_RATE
         )
         tone = 0.08 * np.sin(phase)
+        if "audio_16k" not in kwargs and model.block_frame_16k > 0:
+            phase_16k = np.arange(model.block_frame_16k, dtype=np.float32) * (
+                2 * np.pi * 220 / SAMPLE_RATE
+            )
+            kwargs["audio_16k"] = (0.08 * np.sin(phase_16k)).astype(np.float32)
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("已取消模型预热")

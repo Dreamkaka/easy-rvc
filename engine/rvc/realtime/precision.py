@@ -45,3 +45,20 @@ def enable_experimental_tf32(device, gpu_name):
         torch.backends.cudnn.benchmark = True
     print("[Precision] NVIDIA TF32 + cuDNN benchmark enabled for this realtime process.", flush=True)
     return True
+
+
+def configure_rocm_fast_backend(device):
+    """Bypass slow MIOpen conv solver search/JIT on AMD ROCm so cold starts stay fast."""
+    if (
+        getattr(torch.version, "hip", None) is None
+        or not str(device).startswith("cuda")
+        or os.environ.get("EASY_RVC_ROCM_MIOPEN") == "1"
+    ):
+        return False
+    if torch.backends.cudnn.enabled:
+        torch.backends.cudnn.enabled = False
+        print(
+            "[Precision] AMD ROCm fast cold-start: routing 1D convs via rocBLAS (bypassing MIOpen JIT).",
+            flush=True,
+        )
+    return True
