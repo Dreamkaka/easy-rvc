@@ -37,8 +37,11 @@ def enable_experimental_tf32(device, gpu_name):
         or torch.cuda.get_device_capability(device)[0] < 8
     ):
         return False
-    # Configure before model warmup/capture. This affects all CUDA matmul in
+    # Configure before model warmup/capture. This affects all CUDA matmul/conv in
     # this process; it must not be toggled around asynchronous graph replay.
     torch.backends.cuda.matmul.allow_tf32 = True
-    print("[Precision] NVIDIA TF32 matmul enabled for this realtime process.", flush=True)
+    torch.backends.cudnn.allow_tf32 = True
+    if os.environ.get("EASY_RVC_CUDNN_BENCHMARK") != "0":
+        torch.backends.cudnn.benchmark = True
+    print("[Precision] NVIDIA TF32 + cuDNN benchmark enabled for this realtime process.", flush=True)
     return True

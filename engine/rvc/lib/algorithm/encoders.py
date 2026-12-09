@@ -63,9 +63,12 @@ class Encoder(torch.nn.Module):
             [LayerNorm(hidden_channels) for _ in range(n_layers)]
         )
 
-    def forward(self, x, x_mask):
-        attn_mask = x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)
-        x = x * x_mask
+    def forward(self, x, x_mask=None):
+        if x_mask is not None:
+            attn_mask = x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)
+            x = x * x_mask
+        else:
+            attn_mask = None
 
         for i in range(self.n_layers):
             y = self.attn_layers[i](x, x, attn_mask)
@@ -74,7 +77,7 @@ class Encoder(torch.nn.Module):
             y = self.ffn_layers[i](x, x_mask)
             x = self.norm_layers_2[i](x + y)
 
-        return x * x_mask
+        return x * x_mask if x_mask is not None else x
 
 
 class TextEncoder(torch.nn.Module):
@@ -116,7 +119,11 @@ class TextEncoder(torch.nn.Module):
         self.proj = torch.nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
     def forward(
-        self, phone: torch.Tensor, pitch: Optional[torch.Tensor], lengths: torch.Tensor
+        self,
+        phone: torch.Tensor,
+        pitch: Optional[torch.Tensor],
+        lengths: torch.Tensor,
+        unpadded: bool = False,
     ):
         x = self.emb_phone(phone)
         if pitch is not None and self.emb_pitch:
@@ -125,6 +132,12 @@ class TextEncoder(torch.nn.Module):
         x *= math.sqrt(self.hidden_channels)
         x = self.lrelu(x)
         x = x.transpose(1, -1)  # [B, H, T]
+
+        if unpadded:
+            x = self.encoder(x, None)
+            stats = self.proj(x)
+            m, logs = torch.split(stats, self.out_channels, dim=1)
+            return m, logs, None
 
         x_mask = sequence_mask(lengths, x.size(2)).unsqueeze(1).to(x.dtype)
         x = self.encoder(x, x_mask)

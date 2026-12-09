@@ -11,7 +11,6 @@ pub mod hotkeys;
 pub mod inspector_view;
 pub mod mic_view;
 pub mod overlays;
-pub mod palette_popover;
 pub mod runtime_view;
 pub mod settings_view;
 pub mod setup_wizard;

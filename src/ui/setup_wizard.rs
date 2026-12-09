@@ -23,6 +23,7 @@ impl EasyRvcApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let vb_ok = self.audio_env.has_vbcable();
+        let vb_unavailable = self.audio_env.vbcable_installed_but_unavailable();
         let rt_ok = self.runtime_ready;
         let all_ready = vb_ok && rt_ok;
 
@@ -50,7 +51,7 @@ impl EasyRvcApp {
                             this.dismiss_setup_wizard(window, cx);
                         }
                     }))
-                    .w(px(600.0))
+                    .w(px(620.0))
                     .max_w_full()
                     .max_h(px(680.0))
                     .overflow_hidden()
@@ -123,6 +124,7 @@ impl EasyRvcApp {
                     .child(
                         v_flex()
                             .w_full()
+                            .overflow_hidden()
                             .p(px(16.0))
                             .rounded(px(8.0))
                             .bg(sp.layer_1)
@@ -132,23 +134,23 @@ impl EasyRvcApp {
                             } else {
                                 sp.border_subtle
                             })
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(sp.text_primary)
-                                    .child(s.t(
-                                        "显卡推理依赖（PyTorch CUDA / ROCm）",
-                                        "GPU Inference Dependencies (PyTorch CUDA / ROCm)",
-                                    )),
-                            )
-                            .child(self.render_runtime_activity(1, s, sp, cx)),
+                            .gap(px(8.0))
+                            .child(self.render_runtime_activity(
+                                1,
+                                Some(s.t(
+                                    "显卡推理依赖（PyTorch CUDA / ROCm）",
+                                    "GPU Inference Dependencies (PyTorch CUDA / ROCm)",
+                                )),
+                                s,
+                                sp,
+                                cx,
+                            )),
                     )
                     // Step 2: VB-CABLE Virtual Audio Driver
                     .child(
                         v_flex()
                             .w_full()
+                            .overflow_hidden()
                             .p(px(16.0))
                             .rounded(px(8.0))
                             .bg(sp.layer_1)
@@ -158,63 +160,45 @@ impl EasyRvcApp {
                             } else {
                                 sp.border_subtle
                             })
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .child(
                                 h_flex()
                                     .w_full()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(10.0))
+                                    .gap(px(8.0))
+                                    .flex_wrap()
                                     .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(4.0))
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(14.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(sp.text_primary)
-                                                            .child(s.t(
-                                                                "虚拟麦克风驱动（VB-CABLE）",
-                                                                "Virtual Microphone Driver (VB-CABLE)",
-                                                            )),
-                                                    )
-                                                    .child(status_badge(
-                                                        sp,
-                                                        if vb_ok {
-                                                            StatusTone::Positive
-                                                        } else {
-                                                            StatusTone::Notice
-                                                        },
-                                                        true,
-                                                        if vb_ok {
-                                                            s.t("已就绪", "Ready")
-                                                        } else {
-                                                            s.t("未安装", "Missing")
-                                                        },
-                                                    )),
-                                            )
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .flex_wrap()
                                             .child(
                                                 div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(sp.text_muted)
-                                                    .child(if vb_ok {
-                                                        s.t(
-                                                            "已检测到虚拟麦克风驱动，开启变声后会自动接管系统默认麦克风",
-                                                            "Virtual cable detected and ready for automatic mic routing",
-                                                        )
-                                                    } else {
-                                                        s.t(
-                                                            "用于将变声后的声音输出到虚拟麦克风（游戏、语音软件与直播工具使用）",
-                                                            "Routes transformed voice to a virtual microphone for games and voice apps",
-                                                        )
-                                                    }),
-                                            ),
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(sp.text_primary)
+                                                    .child(s.t(
+                                                        "虚拟麦克风驱动（VB-CABLE）",
+                                                        "Virtual Microphone Driver (VB-CABLE)",
+                                                    )),
+                                            )
+                                            .child(status_badge(
+                                                sp,
+                                                if vb_ok {
+                                                    StatusTone::Positive
+                                                } else {
+                                                    StatusTone::Notice
+                                                },
+                                                true,
+                                                if vb_ok {
+                                                    s.t("已就绪", "Ready")
+                                                } else if vb_unavailable {
+                                                    s.t("已安装未启用", "Installed · Inactive")
+                                                } else {
+                                                    s.t("未安装", "Missing")
+                                                },
+                                            )),
                                     )
                                     .children((!vb_ok).then(|| {
                                         h_flex()
@@ -235,10 +219,20 @@ impl EasyRvcApp {
                                             .child(pill_button(
                                                 "wizard-install-vb",
                                                 sp,
-                                                PillTone::Accent,
-                                                Some(IconName::Download),
+                                                if vb_unavailable {
+                                                    PillTone::Secondary
+                                                } else {
+                                                    PillTone::Accent
+                                                },
+                                                Some(if vb_unavailable {
+                                                    IconName::Wrench
+                                                } else {
+                                                    IconName::Download
+                                                }),
                                                 if self.vbcable_installing {
-                                                    s.t("安装中…", "Installing…")
+                                                    s.t("处理中…", "Working…")
+                                                } else if vb_unavailable {
+                                                    s.t("管理驱动", "Manage Driver")
                                                 } else {
                                                     s.t("安装驱动", "Install Driver")
                                                 },
@@ -248,6 +242,28 @@ impl EasyRvcApp {
                                                 }),
                                             ))
                                     })),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(12.0))
+                                    .text_color(sp.text_muted)
+                                    .child(if vb_ok {
+                                        s.t(
+                                            "已检测到虚拟麦克风驱动，开启变声后会自动接管系统默认麦克风",
+                                            "Virtual cable detected and ready for automatic mic routing",
+                                        )
+                                    } else if vb_unavailable {
+                                        s.t(
+                                            "检测到本机已安装 VB-CABLE 驱动，但当前未找到可用录制端点（可能被系统禁用、处于远程桌面音频模式，或刚安装尚未重启电脑）。请启用或重启后点「刷新」，无需重复安装。",
+                                            "VB-CABLE driver is installed, but no active endpoint is visible (disabled in Windows Sound, redirected by Remote Desktop, or pending reboot). Enable or restart, then click Check.",
+                                        )
+                                    } else {
+                                        s.t(
+                                            "用于将变声后的声音输出到虚拟麦克风（游戏、语音软件与直播工具使用）",
+                                            "Routes transformed voice to a virtual microphone for games and voice apps",
+                                        )
+                                    }),
                             ),
                     )
                     .children(self.vbcable_installing.then(|| {

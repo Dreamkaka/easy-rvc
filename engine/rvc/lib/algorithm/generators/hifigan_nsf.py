@@ -162,20 +162,18 @@ class HiFiGANNSFGenerator(torch.nn.Module):
             x = x + self.cond(g)
 
         for i, (ups, noise_convs) in enumerate(zip(self.ups, self.noise_convs)):
-            x = torch.nn.functional.leaky_relu(x, self.lrelu_slope)
-            x = ups(x) + noise_convs(har_source)
+            x = torch.nn.functional.leaky_relu(x, self.lrelu_slope, inplace=True)
+            x = ups(x)
+            x.add_(noise_convs(har_source))
             start = i * self.num_kernels
-            xs = sum(
-                resblock(x)
-                for j, resblock in enumerate(self.resblocks)
-                if start <= j < start + self.num_kernels
-            )
-            x = xs / self.num_kernels
+            xs = self.resblocks[start](x)
+            for j in range(start + 1, start + self.num_kernels):
+                xs.add_(self.resblocks[j](x))
+            x = xs.mul_(1.0 / self.num_kernels)
 
-        x = torch.nn.functional.leaky_relu(x)
-        x = torch.tanh(self.conv_post(x))
-
-        return x
+        x = torch.nn.functional.leaky_relu(x, inplace=True)
+        x = self.conv_post(x)
+        return torch.tanh_(x)
 
     def remove_weight_norm(self):
         for l in self.ups:

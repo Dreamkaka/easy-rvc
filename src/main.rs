@@ -5,10 +5,13 @@ mod config;
 mod engine_bridge;
 mod gpu_monitor;
 mod i18n;
+mod i18n_ja;
 mod local_audio;
+mod model_import;
 mod runtime_setup;
 mod scanner;
 mod ui;
+mod update_check;
 mod win_audio;
 
 use gpui_kit::assets::{Assets as DefaultAssets, icon_assets};
@@ -31,6 +34,7 @@ icon_assets!(
         CircleAlert,
         CircleCheck,
         Clock,
+        Copy,
         Cpu,
         Download,
         Ellipsis,
@@ -47,6 +51,7 @@ icon_assets!(
         Palette,
         PanelLeft,
         Play,
+        Plus,
         Power,
         RefreshCw,
         RotateCcw,
@@ -55,6 +60,8 @@ icon_assets!(
         SlidersHorizontal,
         Sparkles,
         Square,
+        Star,
+        StarFill,
         Sun,
         Volume2,
         VolumeX,

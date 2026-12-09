@@ -6,16 +6,17 @@ import torch.nn.functional as F
 
 @torch.no_grad()
 def local_decoder(self, y, threshold=0.05, mask=True):
-    """The same nine-bin decoder, with all index construction on the device."""
+    """The same nine-bin decoder, with all index construction on the device in FP32."""
+    y = y.float()
     batch, frames, _ = y.shape
-    cents = self.cent_table[None, None, :].expand(batch, frames, -1)
+    cents = self.cent_table.float()[None, None, :].expand(batch, frames, -1)
     confidence, peak = torch.max(y, dim=-1, keepdim=True)
     indices = (torch.arange(9, device=y.device) + peak - 4).clamp(0, self.out_dims - 1)
     selected_cents = torch.gather(cents, -1, indices)
     selected = torch.gather(y, -1, indices)
     result = torch.sum(selected_cents * selected, dim=-1, keepdim=True) / torch.sum(
         selected, dim=-1, keepdim=True
-    )
+    ).clamp_min(1e-9)
     if mask:
         result = result * torch.where(confidence <= threshold, float("-inf"), 1.0)
     return result

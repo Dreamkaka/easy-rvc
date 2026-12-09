@@ -1,6 +1,10 @@
 # Easy-RVC
 
-基于 **Rust + GPUI** 原生桌面前端与深度优化 **RVC 实时推理引擎** 的轻量级实时变声器与 Soundpad 音效板。无需浏览器内核，开箱自动检测显卡与本地环境，兼顾极低延迟与极简上手体验。
+<p align="center">
+  <b>简体中文</b> · <a href="./README_EN.md">English</a> · <a href="./README_JA.md">日本語</a>
+</p>
+
+基于 **Rust + GPUI** 原生桌面前端与深度优化 **RVC 实时推理引擎** 的轻量级实时变声器与 Soundpad 音效板。无需浏览器内核，开箱自动检测显卡与本地环境，兼顾极低显存、极低延迟与极简上手体验。
 
 ![Easy-RVC 实时变声主界面（浅色 · 暖陶）](docs/screenshots/home-light.png)
 
@@ -8,19 +12,24 @@
 
 ## 核心特性
 
-- **原生 GPUI 桌面前端 + 14 套工作室主题**：启动秒开、低内存占用；支持 **7 套配色（暖陶 / 松烟 / 琥珀 / 墨岩 / 钴蓝 / 绛红 / 绛紫）× 浅色 / 深色 / 跟随系统**，全部满足 WCAG AA 对比度标准；收进托盘后自动暂停 GPU 监控与高频刷新，待机占用近乎为零。
-- **全链路 GPU 实时推理加速**：
-  - **纯 PyTorch HuBERT / ContentVec**：摆脱重型 `transformers` 依赖，冷启动导入提速 **140×+**，100% 兼容标准 RVC v1/v2 `.pth` 与 `.index` 模型；
-  - **GPU 常驻 `.index` 检索 + 全链路 CUDA / HIP Graph**：开启音色相似度融合（Index）时依然全程运行在 GPU 与 CUDA Graph / SOLA Graph 中，消除 CPU↔GPU 反复同步；
-  - 支持 **FCPE（低延迟聊天）** 与 **RMVPE（唱歌/转音）** 双音高提取算法，以及 `160ms / 280ms / 440ms` 三档延迟预设。
-- **智能环境检测与一键安装（NVIDIA CUDA + AMD 原生 ROCm 7）**：
-  - 首次启动先检测本地常见目录（含 **`uv`、`Conda`、系统 Python 与虚拟环境**）以及 **VB-CABLE** 虚拟声卡驱动；
-  - 常见目录未命中时自动**多线程并行全盘扫描**（实时展示磁盘进度与目录数，支持一键「跳过扫描」）；
-  - 若已有 GPU 版 PyTorch 仅缺音频小依赖，自动 `.pth` 复用并补齐；若全盘均未安装，弹窗提示并提供 **「安装依赖」** 按钮，自动复用本机 `uv` 与缓存。
+- **原生 GPUI 桌面前端 + 中/英/日三语自动适配 + 14 套工作室主题**：
+  - 启动并行初始化、内存直读模型配置、零主线程磁盘抖动；支持 **简体中文 / English / 日本語** 按系统语言自动切换（安装程序同步三语自适配，并支持自定义安装目录）；
+  - 支持 **7 套配色（暖陶 / 松烟 / 琥珀 / 墨岩 / 钴蓝 / 绛红 / 绛紫）× 浅色 / 深色 / 跟随系统**，全部满足 WCAG AA 对比度标准；收进托盘后自动暂停 GPU 监控与高频刷新，待机占用近乎为零。
+- **全链路 GPU 实时推理加速 & 超低显存占用**：
+  - **纯 PyTorch INT8 + Fused-QKV HuBERT**：摆脱重型 `transformers` 依赖，融合 Q/K/V 线性投影并采用每通道对称 INT8 量化，冷启动提速 **140×+**；
+  - **GPU 常驻 INT8 `.index` 检索 + 共享 CUDA/HIP Graph Pool**：开启音色相似度融合（Index）时依然全程运行在 GPU 与 CUDA/HIP Graph 中，显存占用相比标准实现直降 **~204 MB**（默认预设约 **850 MB** 显存增量，稳态单帧推理 **~12–15 ms**）；
+  - **跨模型秒切缓存 + 停止零残留**：切换音色时在 GPU 显存中复用 HuBERT 与 F0 模型（切换提速 **3–5×**），点击停止变声时立即释放全部缓存与显存；
+  - 支持 **FCPE（低延迟聊天）** 与 **RMVPE（唱歌/转音）** 双音高提取算法，以及 `160ms / 280ms / 440ms` 三档延迟预设；支持 `mmap` 快速加载、Pinned Memory DMA、NVIDIA TF32 + cuDNN Benchmark 与 Phase Vocoder 常量预计算。
+- **拖放导入 `.zip` / `.pth` 模型 + 收藏置顶 + 单模型参数记忆**：
+  - 支持将 `.pth` / `.index` / `.zip` 模型包或文件夹直接拖入主界面自动解压导入（保留原始模型文件名不改名），按模型独立记住 **Pitch 音调** 与 **Index 相似度**，支持常用音色星标置顶与收藏筛选。
+- **智能环境检测、免驱动本机试听 & 一键诊断**：
+  - 首次启动并行检测本地常见目录（含 **`uv`、`Conda`、系统 Python 与虚拟环境**）以及 **VB-CABLE** 驱动（支持驱动级检测，准确区分未安装与禁用/远程桌面重定向）；
+  - 未装 VB-CABLE 前即可一键 **「本机试听变声（免装驱动）」**，直接用耳机试听音色与 Pitch 效果；
+  - 支持一键复制完整诊断报告（GPU、PyTorch/ROCm/CUDA、音频设备与最近日志）与静默 GitHub Release 新版本提醒。
 - **一键接管麦克风 & 崩溃安全恢复**：开启变声后自动切换 Windows 默认麦克风至 VB-CABLE；停止、异常退出或重启时自动还原原默认麦克风，不留脏状态。
 - **分贝门限 + WebRTC VAD 杂音过滤**：实时电平表与降噪门限红线 `1:1` 对齐，自动过滤呼吸声、键盘声和背景杂音并在静音时跳过推理。
-- **内置 Soundpad 音效板 + 应用音源 + 自定义全局快捷键**：
-  - 支持 WAV / MP3 / FLAC / OGG / M4A 本地音效与任意软件音频捕获（如音乐播放器/浏览器）；
+- **内置 Soundpad 音效板 + 应用音源 + 单曲独立音量 & 平滑淡出**：
+  - 支持 WAV / MP3 / FLAC / OGG / M4A 本地音效与任意软件音频捕获（如音乐播放器/浏览器）；支持为每个音效单独配置 `50%–200%` 增益，停止播放自带 35ms 平滑淡出无爆音；
   - 三种清晰去向：**扬声器和麦克风** / **仅扬声器（免装推理环境即可试听）** / **仅麦克风**；
   - 所有全局热键均可在 **「设置 → 快捷键」** 中直接按键录制并实时生效（默认 `Ctrl+Alt+M` 开关变声、`Ctrl+Alt+0` 停止音效、`Ctrl+Alt+1~9` 播放音效）。
 
@@ -34,29 +43,23 @@
 | :---: | :---: |
 | ![深色钴蓝](docs/screenshots/home-dark-cobalt.png) | ![深色松烟](docs/screenshots/home-dark-sage.png) |
 
-| 快捷明暗 / 配色浮窗 | 外观、配色与关闭行为设置 |
+| 外观、配色与三语语言设置 | 首次环境检测与配置（PyTorch + VB-CABLE） |
 | :---: | :---: |
-| ![快捷配色浮窗](docs/screenshots/theme-palette-popover.png) | ![外观与配色设置](docs/screenshots/settings-appearance.png) |
+| ![外观与配色设置](docs/screenshots/settings-appearance.png) | ![首次环境检测向导](docs/screenshots/setup-wizard.png) |
 
-### 2. 首次环境检测向导 & Soundpad 音效板
+### 2. Soundpad 音效板 & 偏好设置全览
 
-| 首次环境检测与配置（PyTorch + VB-CABLE） | Soundpad 音效板 & 应用音源 |
+| Soundpad 音效板 & 应用音源 | 模型与音效目录（内置模型库直达） |
 | :---: | :---: |
-| ![首次环境检测向导](docs/screenshots/setup-wizard.png) | ![Soundpad 音效板](docs/screenshots/soundpad.png) |
+| ![Soundpad 音效板](docs/screenshots/soundpad.png) | ![模型与音效目录](docs/screenshots/settings-folders.png) |
 
-### 3. 偏好设置全览
-
-| 模型与音效目录（内置模型库直达） | 显卡运行环境（CUDA / ROCm 状态） |
+| 显卡运行环境（CUDA / ROCm 状态） | 声音算法、延迟预设与音色相似度 |
 | :---: | :---: |
-| ![模型与音效目录](docs/screenshots/settings-folders.png) | ![运行环境](docs/screenshots/settings-runtime.png) |
+| ![运行环境](docs/screenshots/settings-runtime.png) | ![算法与延迟](docs/screenshots/settings-engine.png) |
 
-| 声音算法、延迟预设与音色相似度 | 麦克风测试、虚拟声卡与路由说明 |
+| 麦克风测试、虚拟声卡与路由说明 | 自定义全局快捷键（实时按键录入） |
 | :---: | :---: |
-| ![算法与延迟](docs/screenshots/settings-engine.png) | ![麦克风与虚拟声卡](docs/screenshots/settings-microphone.png) |
-
-| 自定义全局快捷键（实时按键录入） |
-| :---: |
-| ![全局快捷键](docs/screenshots/settings-hotkeys.png) |
+| ![麦克风与虚拟声卡](docs/screenshots/settings-microphone.png) | ![全局快捷键](docs/screenshots/settings-hotkeys.png) |
 
 ---
 
@@ -108,7 +111,7 @@ cargo build --release
 ### 3. 运行测试
 
 ```powershell
-# Rust 单元测试（42 项）
+# Rust 单元测试（含日语 i18n 100% 覆盖率校验）
 cargo test
 
 # Python 实时音频与声码器单元测试（21 项）

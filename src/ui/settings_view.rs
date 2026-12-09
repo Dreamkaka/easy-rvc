@@ -83,6 +83,49 @@ impl EasyRvcApp {
 
         inner = inner.child(nav);
         bar = bar.child(inner);
+        if let Some(upd) = self.available_update.clone() {
+            let msg = if s.is_zh() {
+                format!("发现新版本 v{}（当前 v{}）", upd.version, env!("CARGO_PKG_VERSION"))
+            } else if s.is_ja() {
+                format!("新しいバージョン v{} が利用可能です（現在 v{}）", upd.version, env!("CARGO_PKG_VERSION"))
+            } else {
+                format!("New version v{} available (current v{})", upd.version, env!("CARGO_PKG_VERSION"))
+            };
+            let url = upd.url.clone();
+            bar = bar.child(
+                h_flex()
+                    .w_full()
+                    .max_w(px(960.0))
+                    .mx_auto()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(sp.accent_soft)
+                    .border(px(0.5))
+                    .border_color(sp.accent)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(sp.accent_text)
+                            .child(msg),
+                    )
+                    .child(action_button(
+                        "settings-download-update",
+                        sp,
+                        ActionTone::Selected,
+                        Some(IconName::ExternalLink),
+                        s.t("前往下载", "Download Update"),
+                        true,
+                        cx.listener(move |this, _, _, _| {
+                            this.open_external_link(&url);
+                        }),
+                    )),
+            );
+        }
         bar
     }
 
@@ -137,6 +180,8 @@ impl EasyRvcApp {
                                     .text_color(sp.text_secondary)
                                     .child(if s.is_zh() {
                                         format!("声音模型目录（已发现 {} 个）", self.models.len())
+                                    } else if s.is_ja() {
+                                        format!("音声モデルフォルダ（{} 件）", self.models.len())
                                     } else {
                                         format!("Voice Models Folder ({} found)", self.models.len())
                                     }),
@@ -259,6 +304,8 @@ impl EasyRvcApp {
                                     .text_color(sp.text_secondary)
                                     .child(if s.is_zh() {
                                         format!("音效板目录（已扫描 {} 个音频文件）", self.sounds.len())
+                                    } else if s.is_ja() {
+                                        format!("効果音フォルダ（{} 件の音声）", self.sounds.len())
                                     } else {
                                         format!("Soundpad Audio Folder ({} clips)", self.sounds.len())
                                     }),
@@ -385,6 +432,8 @@ impl EasyRvcApp {
                                             false,
                                             if s.is_zh() {
                                                 format!("{current} 被占用")
+                                            } else if s.is_ja() {
+                                                format!("{current} 競合")
                                             } else {
                                                 format!("{current} In Use")
                                             },
@@ -467,6 +516,17 @@ impl EasyRvcApp {
             ("Alt+Shift", "Alt+Shift+1..9"),
             ("", s.t("关闭", "Disabled")),
         ];
+        let conflicted_slots: Vec<String> = (0..9)
+            .filter_map(|slot| {
+                self.config.soundpad_hotkeys[slot].as_ref()?;
+                if self.hotkeys.sound_available[slot] {
+                    None
+                } else {
+                    self.config.hotkeys.soundpad_slot_label(slot)
+                }
+            })
+            .collect();
+
         let mut mod_row = h_flex().items_center().gap(px(6.0)).flex_wrap();
         for (idx, (val, label)) in modifier_presets.into_iter().enumerate() {
             let active = self.config.hotkeys.soundpad_modifier.eq_ignore_ascii_case(val);
@@ -487,6 +547,20 @@ impl EasyRvcApp {
                 }),
             ));
         }
+
+        let slot_conflict_note = (!conflicted_slots.is_empty()).then(|| {
+            let joined = conflicted_slots.join("、");
+            div()
+                .text_size(px(12.0))
+                .text_color(sp.notice)
+                .child(if s.is_zh() {
+                    format!("以下音效槽位快捷键当前被占用：{joined}，建议切换其他前缀。")
+                } else if s.is_ja() {
+                    format!("次の効果音スロットのショートカットが競合しています：{joined}。別の修飾キーに変更してください。")
+                } else {
+                    format!("These Soundpad slot shortcuts are currently in use: {}. Try another modifier.", conflicted_slots.join(", "))
+                })
+        });
 
         let voice_row = build_row(
             "hotkey-voice",
@@ -584,7 +658,8 @@ impl EasyRvcApp {
                                 "Press the selected modifier + 1..9 anywhere to trigger the first 9 clips.",
                             )),
                     )
-                    .child(mod_row),
+                    .child(mod_row)
+                    .children(slot_conflict_note),
             )
     }
 }

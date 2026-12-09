@@ -498,30 +498,34 @@ class VoiceWorker:
             progress_cb=lambda detail: _report("loading", detail),
             cancel_event=self.stopped,
         )
-        if self.stopped.is_set():
-            return
-        _report("warming_up", "正在预热 GPU 推理图 (1/2)...")
-        vc.warmup(
-            index_rate=self.engine.effective_index_rate,
-            protect=0.33,
-            progress_cb=lambda detail: _report("warming_up", detail),
-            cancel_event=self.stopped,
-        )
-        # Drop mic samples captured during model loading.
-        while not self.stopped.is_set():
-            try:
-                self.inputs.get_nowait()
-            except queue.Empty:
-                break
-        if self.stopped.is_set():
-            return
-        self.vram_mb = _read_model_vram_mb()
-        self.engine.worker_event(self, {
-            "type": "state", "running": True, "rvc_ready": True,
-            "model_vram_mb": self.vram_mb, "message": "变声模型已就绪",
-        })
-        self.engine.worker_event(self, {"type": "model_progress", "stage": "ready"})
-        self.process_inputs(vc)
+        try:
+            if self.stopped.is_set():
+                return
+            _report("warming_up", "正在预热 GPU 推理图...")
+            vc.warmup(
+                index_rate=self.engine.effective_index_rate,
+                protect=0.33,
+                progress_cb=lambda detail: _report("warming_up", detail),
+                cancel_event=self.stopped,
+            )
+            # Drop mic samples captured during model loading.
+            while not self.stopped.is_set():
+                try:
+                    self.inputs.get_nowait()
+                except queue.Empty:
+                    break
+            if self.stopped.is_set():
+                return
+            self.vram_mb = _read_model_vram_mb()
+            self.engine.worker_event(self, {
+                "type": "state", "running": True, "rvc_ready": True,
+                "model_vram_mb": self.vram_mb, "message": "变声模型已就绪",
+            })
+            self.engine.worker_event(self, {"type": "model_progress", "stage": "ready"})
+            self.process_inputs(vc)
+        finally:
+            with suppress(Exception):
+                vc.close()
 
     def model_failed(self, error):
         self.output.clear()
@@ -669,8 +673,9 @@ class VoiceWorker:
                         mon_active = False
                     break
                 if not self.stopped.is_set() and engine.voice_enabled and voice is not None:
-                    self.output.write(self._out_resampler.process(voice))
-                    output_active = True
+                    if engine._out_stream is not None:
+                        self.output.write(self._out_resampler.process(voice))
+                        output_active = True
                     if engine.monitor_enabled and engine._mon_stream is not None:
                         self.monitor.write(self._mon_resampler.process(voice))
                         mon_active = True
@@ -788,7 +793,8 @@ class RealtimeAudioEngine:
         return np.interp(x_new, x_old, data).astype(np.float32)
 
     def start(self, cfg: dict) -> None:
-        self.stop(emit_state=False)
+        # Keep shared HuBERT/F0 caches warm across rapid model/preset switches.
+        self.stop(emit_state=False, release_cache=False)
         self._request_id = cfg.get("request_id")
         if cfg.get("model_path"):
             self.stream_event({"type": "model_progress", "stage": "preparing"})
@@ -982,7 +988,15 @@ class RealtimeAudioEngine:
     def _on_monitor(self, outdata, frames, time_info, status):
         self._render(outdata, monitor=True)
 
-    def play_sfx(self, path, playback_id=None, *, local_only=False, monitor=None):
+    def play_sfx(
+        self,
+        path,
+        playback_id=None,
+        *,
+        local_only=False,
+        monitor=None,
+        clip_gain: float = 1.0,
+    ):
         if not self.running:
             raise RuntimeError("音频输出未启动，无法播放音效。")
         self.soundpad.stop()
@@ -995,7 +1009,14 @@ class RealtimeAudioEngine:
             raise RuntimeError("本地试听设备不可用，请检查耳机或扬声器。")
         if not local_only and self._out_stream is None:
             raise RuntimeError("虚拟麦克风输出未启动。")
-        return self.soundpad.play(path, self._output_sr, monitor_rate, playback_id, local_only=local_only)
+        return self.soundpad.play(
+            path,
+            self._output_sr,
+            monitor_rate,
+            playback_id,
+            local_only=local_only,
+            clip_gain=clip_gain,
+        )
 
     def play_app_audio(self, helper, pid, name, playback_id):
         if not self.running or self._out_stream is None:
@@ -1037,7 +1058,7 @@ class RealtimeAudioEngine:
         if "sfx_monitor" in cfg:
             self.soundpad.monitor_enabled = bool(cfg["sfx_monitor"])
 
-    def stop(self, request_id=None, *, emit_state=True) -> None:
+    def stop(self, request_id=None, *, emit_state=True, release_cache: bool = True) -> None:
         with self._state_lock:
             if request_id is not None:
                 self._request_id = request_id
@@ -1056,6 +1077,16 @@ class RealtimeAudioEngine:
         self.soundpad.stop()
         self._out_buf.clear()
         self._mon_buf.clear()
+        if release_cache:
+            pipeline_mod = sys.modules.get("rvc.realtime.pipeline")
+            if pipeline_mod is not None and hasattr(pipeline_mod, "clear_runtime_caches"):
+                with suppress(Exception):
+                    pipeline_mod.clear_runtime_caches()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None:
+                with suppress(Exception):
+                    gc.collect()
+                    torch_mod.cuda.empty_cache()
         if emit_state:
             self.stream_event(
                 {
@@ -1136,7 +1167,10 @@ def main() -> None:
             elif cmd == "update":
                 engine.update(msg)
             elif cmd == "stop":
-                engine.stop(msg.get("request_id"))
+                engine.stop(
+                    msg.get("request_id"),
+                    release_cache=not bool(msg.get("keep_cache", False)),
+                )
             elif cmd in ("play_sfx", "play_app_audio"):
                 playback_id = msg.get("sfx_playback_id")
                 try:
@@ -1150,6 +1184,7 @@ def main() -> None:
                             path, playback_id,
                             local_only=bool(msg.get("local_only", False)),
                             monitor=msg.get("monitor"),
+                            clip_gain=float(msg.get("clip_gain", 1.0)),
                         )
                     engine.stream_event({
                         "type": "sfx_started", "name": name, "path": path,
@@ -1160,7 +1195,7 @@ def main() -> None:
                         "type": "sfx_failed", "message": str(err), "sfx_playback_id": playback_id,
                     })
             elif cmd == "stop_sfx":
-                engine.soundpad.stop()
+                engine.soundpad.stop(fade=True)
                 emit({"type": "sfx_stopped"})
             elif cmd == "quit":
                 break

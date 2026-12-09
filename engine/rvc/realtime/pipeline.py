@@ -1,6 +1,8 @@
 import math
 import os
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -15,6 +17,19 @@ from rvc.lib.utils import HubertModelWithFinalProj, load_embedding
 from rvc.realtime.precision import enable_experimental_tf32, realtime_model_dtype
 from rvc.realtime.utils.fcpe import RealtimeMel, local_decoder
 from rvc.realtime.utils.torch import AudioProcessorTorch, IndexWrapper
+
+# In-process caches keep shared HuBERT & F0 models hot across rapid voice model switches.
+# Explicitly cleared via clear_runtime_caches() when the user stops voice changing.
+_CACHE_LOCK = threading.Lock()
+_HUBERT_CACHE: dict[tuple, torch.nn.Module] = {}
+_F0_CACHE: dict[tuple, object] = {}
+
+
+def clear_runtime_caches() -> None:
+    """Release cached shared HuBERT and F0 models to return GPU VRAM when idle."""
+    with _CACHE_LOCK:
+        _HUBERT_CACHE.clear()
+        _F0_CACHE.clear()
 
 
 class RealtimeVoiceConverter:
@@ -40,7 +55,10 @@ class RealtimeVoiceConverter:
             raise FileNotFoundError(f"Voice model not found: {weight_root}")
         if not weight_root.lower().endswith(".pth"):
             raise ValueError(f"Unsupported voice model file: {weight_root}")
-        self.cpt = torch.load(weight_root, map_location="cpu", weights_only=True)
+        try:
+            self.cpt = torch.load(weight_root, map_location="cpu", weights_only=True, mmap=True)
+        except (TypeError, RuntimeError):
+            self.cpt = torch.load(weight_root, map_location="cpu", weights_only=True)
 
     def setup_network(self):
         if self.cpt is None:
@@ -62,6 +80,8 @@ class RealtimeVoiceConverter:
 
         self.net_g.load_state_dict(self.cpt["weight"], strict=False)
         strip_parametrizations(self.net_g)
+        for attn in self.net_g.enc_p.encoder.attn_layers:
+            attn.fuse_qkv()
         self.cpt = None
         self.net_g.to(device=self.config.device, dtype=self.dtype).eval()
         # Keep NSF harmonic sine-wave phase accumulation in FP32 to prevent phase drift.
@@ -87,6 +107,7 @@ class RealtimeVoiceConverter:
             sid,
             rate,
             skip_head,
+            unpadded=True,
         )[0][0, 0]
         return torch.clip(output, -1.0, 1.0, out=output)
 
@@ -99,6 +120,7 @@ class Realtime_Pipeline:
         index=None,
         f0_method: str = "fcpe",
         sid: int = 0,
+        cancel_event=None,
     ):
         self.vc = vc
         self.hubert_model = hubert_model
@@ -117,7 +139,7 @@ class Realtime_Pipeline:
         self.device = vc.config.device
         self.sid = sid
         self.torch_sid = torch.tensor([sid], device=self.device, dtype=torch.int64)
-        self.f0_model = self.setup_f0(self.f0_method)
+        self.f0_model = self.setup_f0(self.f0_method, cancel_event=cancel_event)
         self.dtype = vc.dtype
         # Reusable GPU scalar tensors keep pitch changes and p_len graph-safe with zero recapture.
         self._p_len_tensor = torch.zeros(1, device=self.device, dtype=torch.int64)
@@ -143,17 +165,31 @@ class Realtime_Pipeline:
             and (is_nvidia_cuda or is_amd_rdna4_hip)
             and not graphs_disabled
         )
+        self._graph_pool = (
+            torch.cuda.graph_pool_handle() if self._graph_supported else None
+        )
 
-    def setup_f0(self, f0_method: str = "fcpe"):
+    def setup_f0(self, f0_method: str = "fcpe", cancel_event=None):
         if not self.use_f0:
             return None
+        model_dtype = realtime_model_dtype(self.device)
+        cache_key = (f0_method, str(self.device), model_dtype)
+        with _CACHE_LOCK:
+            cached = _F0_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         if f0_method == "rmvpe":
-            return RMVPE(
+            model = RMVPE(
                 device=self.device,
                 sample_rate=self.sample_rate,
                 hop_size=self.window,
-                model_dtype=realtime_model_dtype(self.device),
+                model_dtype=model_dtype,
             )
+            with _CACHE_LOCK:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("已取消模型加载")
+                _F0_CACHE[cache_key] = model
+            return model
         if f0_method == "fcpe":
             f0_model = FCPE(
                 device=self.device,
@@ -168,6 +204,10 @@ class Realtime_Pipeline:
                 local_decoder, f0_model.model.model
             )
             strip_parametrizations(f0_model.model)
+            with _CACHE_LOCK:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("已取消模型加载")
+                _F0_CACHE[cache_key] = f0_model
             return f0_model
         raise ValueError(f"Unsupported pitch predictor: {f0_method}")
 
@@ -229,7 +269,9 @@ class Realtime_Pipeline:
                     pitch[:-shift] = pitch[shift:].clone()
                     pitchf[:-shift] = pitchf[shift:].clone()
                 interior_coarse = (
-                    f0_coarse_new[3:-1] if f0_coarse_new.shape[0] > 4 else f0_coarse_new
+                    f0_coarse_new[3:-1]
+                    if f0_coarse_new.shape[0] > 4
+                    else f0_coarse_new
                 )
                 interior_f = f0_new[3:-1] if f0_new.shape[0] > 4 else f0_new
                 pitch[-interior_coarse.shape[0] :] = interior_coarse
@@ -362,17 +404,19 @@ class Realtime_Pipeline:
             saved_pitch = pitch.clone() if pitch is not None else None
             saved_pitchf = pitchf.clone() if pitchf is not None else None
             original_stream = torch.cuda.current_stream(self.device)
+            warmup_stream = None
             try:
                 warmup_stream = torch.cuda.Stream(device=self.device)
                 warmup_stream.wait_stream(original_stream)
                 with torch.cuda.stream(warmup_stream):
-                    for _ in range(3):
+                    for _ in range(2):
                         self._voice_conversion(audio, pitch, pitchf, **options)
                 original_stream.wait_stream(warmup_stream)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+                with torch.cuda.graph(graph, pool=self._graph_pool):
                     output = self._voice_conversion(audio, pitch, pitchf, **options)
                 self._graph_cache = (key, graph, output)
+                torch.cuda.empty_cache()
             except (RuntimeError, torch.OutOfMemoryError) as error:
                 print(
                     f"[!] Warning: CUDA/HIP graph capture failed ({error}); "
@@ -382,6 +426,8 @@ class Realtime_Pipeline:
                 self._graph_failed = True
                 self._graph_cache = None
             finally:
+                if warmup_stream is not None:
+                    original_stream.wait_stream(warmup_stream)
                 torch.cuda.set_stream(original_stream)
                 if saved_pitch is not None:
                     pitch.copy_(saved_pitch)
@@ -391,6 +437,21 @@ class Realtime_Pipeline:
 
         self._graph_cache[1].replay()
         return self._graph_cache[2]
+
+    def close(self) -> None:
+        """Explicitly release captured CUDA/HIP graphs and index buffers so VRAM returns to 0."""
+        cache = self._graph_cache
+        self._graph_cache = None
+        if cache is not None:
+            graph = cache[1]
+            if hasattr(graph, "reset"):
+                try:
+                    graph.reset()
+                except Exception:
+                    pass
+        if self.index is not None:
+            self.index.unload()
+        self._graph_pool = None
 
 
 def create_pipeline(
@@ -412,33 +473,64 @@ def create_pipeline(
         if progress_cb is not None:
             progress_cb(msg)
 
-    _step("正在读取模型权重与构建合成网络...")
-    vc = RealtimeVoiceConverter(model_path, device=device)
     embedder_model = embedder_model or "contentvec"
-    _step(f"正在加载语音编码器 ({embedder_model})...")
-    hubert_model = load_embedding(
-        embedder_model,
-        embedder_model_custom,
-        progress_cb=progress_cb,
-        cancel_event=cancel_event,
+    cfg = inference_config()
+    target_device = device if device is not None else cfg.device
+    dtype = realtime_model_dtype(target_device)
+    use_int8_hubert = (
+        dtype in (torch.float16, torch.bfloat16)
+        and os.environ.get("EASY_RVC_DISABLE_INT8_HUBERT") != "1"
     )
+    hubert_key = (embedder_model, embedder_model_custom, str(target_device), dtype, use_int8_hubert)
+    with _CACHE_LOCK:
+        cached_hubert = _HUBERT_CACHE.get(hubert_key)
+
+    if cached_hubert is not None:
+        _step("正在读取模型权重与构建合成网络...")
+        vc = RealtimeVoiceConverter(model_path, device=device)
+        hubert_model = cached_hubert
+    else:
+        _step(f"正在并行加载合成网络与语音编码器 ({embedder_model})...")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            hubert_future = pool.submit(
+                load_embedding,
+                embedder_model,
+                embedder_model_custom,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            vc = RealtimeVoiceConverter(model_path, device=device)
+            hubert_model = hubert_future.result()
+        _step("正在优化语音编码器并移至计算设备...")
+        strip_parametrizations(hubert_model)
+        if isinstance(hubert_model, HubertModelWithFinalProj):
+            if use_int8_hubert:
+                hubert_model.quantize_int8(dtype)
+            else:
+                hubert_model.fuse_qkv()
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("已取消模型加载")
+        hubert_model.to(device=vc.config.device, dtype=dtype).eval()
+        with _CACHE_LOCK:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消模型加载")
+            _HUBERT_CACHE[hubert_key] = hubert_model
+        mode_tag = "INT8 Fused-QKV" if use_int8_hubert else "Fused-QKV"
+        print(f"HuBERT weights: {dtype} ({mode_tag}).", flush=True)
+
     dimensions = (vc.text_enc_hidden_dim,)
     if vc.version == "v1" and hubert_model.config.hidden_size != vc.text_enc_hidden_dim:
         dimensions += (hubert_model.config.hidden_size,)
     index = IndexWrapper(index_path, dimensions)
-    _step("正在将语音编码器移至计算设备...")
-    strip_parametrizations(hubert_model)
-    dtype = realtime_model_dtype(vc.config.device)
-    hubert_model.to(device=vc.config.device, dtype=dtype).eval()
-    print(f"HuBERT weights: {dtype}.", flush=True)
 
-    _step(f"正在加载音高提取模型 ({str(f0_method).upper()})...")
+    _step(f"正在准备音高提取模型 ({str(f0_method).upper()})...")
     return Realtime_Pipeline(
         vc,
         hubert_model,
         index,
         f0_method,
         sid,
+        cancel_event=cancel_event,
     )
 
 

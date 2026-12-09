@@ -1,0 +1,37 @@
+name: CI Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test-windows:
+    name: Rust & i18n Unit Tests (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Add Windows SDK fxc.exe to PATH
+        shell: pwsh
+        run: |
+          $fxc = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Select-Object -Last 1).DirectoryName
+          if (-not $fxc) {
+            throw "Windows SDK x64 fxc.exe not found on runner."
+          }
+          echo $fxc >> $env:GITHUB_PATH
+
+      - name: Run Rust unit tests (includes 100% Japanese i18n coverage check)
+        shell: pwsh
+        run: cargo test --locked

@@ -44,11 +44,23 @@ pub struct AudioEnvironment {
     pub render_devices: Vec<AudioEndpoint>,
     pub vbcable_render: Option<AudioEndpoint>,
     pub vbcable_capture: Option<AudioEndpoint>,
+    pub vbcable_capture_disabled: bool,
+    pub vbcable_driver_installed: bool,
 }
 
 impl AudioEnvironment {
     pub fn has_vbcable(&self) -> bool {
         self.vbcable_render.is_some() && self.vbcable_capture.is_some()
+    }
+
+    /// True when the VB-CABLE driver appears installed on Windows even though its
+    /// active audio endpoints are currently disabled, unplugged, or redirected (e.g. RDP).
+    pub fn vbcable_installed_but_unavailable(&self) -> bool {
+        !self.has_vbcable()
+            && (self.vbcable_driver_installed
+                || self.vbcable_capture_disabled
+                || self.vbcable_render.is_some()
+                || self.vbcable_capture.is_some())
     }
 
     pub fn physical_mics(&self) -> Vec<&AudioEndpoint> {
@@ -118,6 +130,7 @@ mod win_impl {
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
         IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
+        DEVICE_STATE_UNPLUGGED,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -239,23 +252,55 @@ mod win_impl {
         out
     }
 
+    fn detect_vbcable_driver_installed() -> bool {
+        if std::path::Path::new(r"C:\Windows\System32\drivers\vbaudio_cable64_win7.sys").is_file()
+            || std::path::Path::new(r"C:\Windows\System32\drivers\vbaudio_cable64_win10.sys").is_file()
+        {
+            return true;
+        }
+        unsafe {
+            use windows::Win32::System::Registry::{
+                HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+            };
+            let subkey = to_wide(r"SYSTEM\CurrentControlSet\Services\VBAudioVACWDM");
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let _ = RegCloseKey(hkey);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn inspect_audio_environment() -> AudioEnvironment {
+        let driver_installed = detect_vbcable_driver_installed();
         unsafe {
             let _com = ComApartment::enter();
             let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
-                return AudioEnvironment::default();
+                return AudioEnvironment {
+                    vbcable_driver_installed: driver_installed,
+                    ..AudioEnvironment::default()
+                };
             };
 
             let capture_devices = enum_flow_with_mask(&enumerator, eCapture, DEVICE_STATE_ACTIVE.0);
             let render_devices = enum_flow_with_mask(&enumerator, eRender, DEVICE_STATE_ACTIVE.0);
-            // Include disabled render endpoints when locating VB-CABLE internal channel,
+            // Include disabled & unplugged render endpoints when locating VB-CABLE internal channel,
             // because it is auto-hidden while voice changer is idle.
             let all_render = enum_flow_with_mask(
                 &enumerator,
                 eRender,
-                DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0,
+                DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0,
             );
 
             let vbcable_render = all_render
@@ -284,12 +329,30 @@ mod win_impl {
                         .find(|d| d.is_virtual_cable && !is_vbcable_16ch(&d.name))
                 })
                 .cloned();
+            let vbcable_capture_disabled = if vbcable_capture.is_some() {
+                false
+            } else {
+                let inactive_capture = enum_flow_with_mask(
+                    &enumerator,
+                    eCapture,
+                    DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0,
+                );
+                inactive_capture.iter().any(|d| {
+                    let low = d.name.to_lowercase();
+                    !is_vbcable_16ch(&d.name)
+                        && (d.is_virtual_cable
+                            || low.contains("cable output")
+                            || low.contains("easy-rvc"))
+                })
+            };
 
             AudioEnvironment {
                 capture_devices,
                 render_devices,
                 vbcable_render,
                 vbcable_capture,
+                vbcable_capture_disabled,
+                vbcable_driver_installed: driver_installed,
             }
         }
     }
@@ -787,5 +850,16 @@ mod tests {
         let current = [Some("cable".into()), Some("external-speaker".into()), Some("cable".into())];
         let restored: Vec<_> = defaults_to_restore(&previous, &current, "cable").collect();
         assert_eq!(restored, [(0, "desktop"), (2, "headset")]);
+    }
+
+    #[test]
+    fn distinguishes_driver_installed_but_unavailable_from_missing() {
+        let mut env = AudioEnvironment::default();
+        assert!(!env.has_vbcable());
+        assert!(!env.vbcable_installed_but_unavailable());
+
+        env.vbcable_driver_installed = true;
+        assert!(!env.has_vbcable());
+        assert!(env.vbcable_installed_but_unavailable());
     }
 }

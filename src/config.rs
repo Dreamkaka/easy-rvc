@@ -375,6 +375,10 @@ pub struct AppConfig {
     pub selected_model_path: Option<String>,
     /// Fallback pitch cache if a model directory is read-only
     pub model_pitches: HashMap<String, i32>,
+    #[serde(default)]
+    pub model_index_rates: HashMap<String, f32>,
+    #[serde(default)]
+    pub favorite_models: Vec<String>,
     pub latency_mode: LatencyMode,
     pub f0_method: F0Method,
     pub index_rate: f32,
@@ -383,6 +387,8 @@ pub struct AppConfig {
     pub monitor_enabled: bool,
     pub sfx_volume: f32,
     pub sfx_monitor: bool,
+    #[serde(default)]
+    pub soundpad_clip_volumes: HashMap<String, f32>,
     #[serde(default)]
     pub soundpad_output: SoundpadOutput,
     #[serde(default)]
@@ -526,6 +532,8 @@ impl Default for AppConfig {
             soundpad_dir: sounds_dir.to_string_lossy().to_string(),
             selected_model_path: None,
             model_pitches: HashMap::new(),
+            model_index_rates: HashMap::new(),
+            favorite_models: Vec::new(),
             latency_mode: LatencyMode::Balanced,
             f0_method: F0Method::Fcpe,
             index_rate: 0.5,
@@ -534,6 +542,7 @@ impl Default for AppConfig {
             monitor_enabled: false,
             sfx_volume: 0.85,
             sfx_monitor: true,
+            soundpad_clip_volumes: HashMap::new(),
             soundpad_output: SoundpadOutput::Speakers,
             soundpad_hotkeys: std::array::from_fn(|_| None),
             hotkeys: HotkeyConfig::default(),
@@ -702,25 +711,87 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Reads pitch from `<model_stem>.easyrvc.json` inside the model's folder first,
-    /// falling back to the global cache.
+    /// Hydrates cached pitches from `<model_stem>.easyrvc.json` sidecars once after scanning
+    /// so UI rendering never performs synchronous disk I/O per card.
+    pub fn hydrate_model_sidecars(&mut self, models: &[crate::scanner::VoiceModel]) {
+        for m in models {
+            let key = m.pth_path.to_string_lossy().to_string();
+            if let Some(sidecar) = ModelSidecarConfig::load_for(&m.pth_path) {
+                self.model_pitches
+                    .insert(key, sidecar.pitch.clamp(-24, 24));
+            }
+        }
+    }
+
+    /// Reads pitch from the in-memory model map (O(1), zero disk I/O during UI render).
     pub fn pitch_for_model(&self, model_path: Option<&str>) -> i32 {
         let Some(p) = model_path else {
             return 0;
         };
-        if let Some(sidecar) = ModelSidecarConfig::load_for(Path::new(p)) {
-            return sidecar.pitch.clamp(-24, 24);
-        }
         self.model_pitches.get(p).copied().unwrap_or(0).clamp(-24, 24)
     }
 
     /// Saves pitch both into `<model_stem>.easyrvc.json` inside the model's directory
-    /// and into the fallback global map.
+    /// and into the in-memory map.
     pub fn set_pitch_for_model(&mut self, model_path: Option<&str>, pitch: i32) {
         let clamped = pitch.clamp(-24, 24);
         if let Some(p) = model_path {
             self.model_pitches.insert(p.to_string(), clamped);
             ModelSidecarConfig { pitch: clamped }.save_for(Path::new(p));
+        }
+    }
+
+    pub fn index_rate_for_model(&self, model_path: Option<&str>) -> f32 {
+        model_path
+            .and_then(|p| self.model_index_rates.get(p).copied())
+            .unwrap_or(self.index_rate)
+            .clamp(0.0, 1.0)
+    }
+
+    pub fn set_index_rate_for_model(&mut self, model_path: Option<&str>, rate: f32) {
+        let clamped = rate.clamp(0.0, 1.0);
+        if let Some(p) = model_path {
+            self.model_index_rates.insert(p.to_string(), clamped);
+        } else {
+            self.index_rate = clamped;
+        }
+    }
+
+    pub fn is_favorite_model(&self, pth_path: &str) -> bool {
+        self.favorite_models
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(pth_path))
+    }
+
+    pub fn toggle_favorite_model(&mut self, pth_path: &str) -> bool {
+        if let Some(pos) = self
+            .favorite_models
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(pth_path))
+        {
+            self.favorite_models.remove(pos);
+            false
+        } else {
+            self.favorite_models.push(pth_path.to_string());
+            true
+        }
+    }
+
+    pub fn clip_volume_for(&self, clip_path: &str) -> f32 {
+        self.soundpad_clip_volumes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(clip_path))
+            .map(|(_, &v)| v.clamp(0.2, 2.0))
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_clip_volume_for(&mut self, clip_path: &str, gain: f32) {
+        let clamped = gain.clamp(0.2, 2.0);
+        self.soundpad_clip_volumes
+            .retain(|k, _| !k.eq_ignore_ascii_case(clip_path));
+        if (clamped - 1.0).abs() > 0.01 {
+            self.soundpad_clip_volumes
+                .insert(clip_path.to_string(), clamped);
         }
     }
 
@@ -787,6 +858,9 @@ impl AppConfig {
         self.f0_method = F0Method::Fcpe;
         self.latency_mode = LatencyMode::Balanced;
         self.index_rate = 0.5;
+        if let Some(selected) = self.selected_model_path.as_deref() {
+            self.model_index_rates.remove(selected);
+        }
         self.threshold_db = -45.0;
         self.vad_enabled = true;
     }

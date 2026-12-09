@@ -30,19 +30,11 @@ pub enum RuntimeBackend {
 }
 
 impl RuntimeBackend {
-    pub fn short_label(self) -> &'static str {
+    pub fn label(self, s: crate::i18n::Strings) -> &'static str {
         match self {
             Self::Cuda => "NVIDIA CUDA 12.8",
-            Self::CudaLegacy => "NVIDIA CUDA 12.6（旧卡兼容）",
-            Self::Rocm => "AMD 原生 ROCm 7",
-        }
-    }
-
-    pub fn short_label_en(self) -> &'static str {
-        match self {
-            Self::Cuda => "NVIDIA CUDA 12.8",
-            Self::CudaLegacy => "NVIDIA CUDA 12.6 (Legacy)",
-            Self::Rocm => "AMD Native ROCm 7",
+            Self::CudaLegacy => s.t("NVIDIA CUDA 12.6（旧卡兼容）", "NVIDIA CUDA 12.6 (Legacy)"),
+            Self::Rocm => s.t("AMD 原生 ROCm 7", "AMD Native ROCm 7"),
         }
     }
 }
@@ -105,6 +97,7 @@ pub struct RuntimeSetupSnapshot {
     pub scan_drive_total: usize,
     pub scan_dirs_visited: u64,
     pub scan_current_path: String,
+    pub scan_skipped: bool,
 }
 
 pub struct RuntimeManager {
@@ -223,11 +216,13 @@ impl RuntimeManager {
                     }
                     Ok(WorkerOutcome::NeedsInstall) => {
                         st.phase = SetupPhase::NeedsInstall;
+                        st.scan_skipped = false;
                         st.last_log.clear();
                         st.scan_current_path.clear();
                     }
                     Err(_) if skip_scan.load(Ordering::SeqCst) => {
                         st.phase = SetupPhase::NeedsInstall;
+                        st.scan_skipped = true;
                         st.error = None;
                         st.last_log.clear();
                         st.scan_current_path.clear();
@@ -279,34 +274,48 @@ impl Drop for RuntimeManager {
 }
 
 impl SetupPhase {
-    pub fn label(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (Self::CheckingLocal, true) => "正在检测本地常见目录（含 uv）的 PyTorch 环境…",
-            (Self::CheckingLocal, false) => {
-                "Checking common local directories (including uv) for PyTorch…"
-            }
-            (Self::ScanningDisks, true) => "常见目录未找到，正在全盘扫描 CUDA / ROCm 环境…",
-            (Self::ScanningDisks, false) => "Scanning local drives for CUDA / ROCm PyTorch…",
-            (Self::NeedsInstall, true) => "未检测到本地 CUDA / ROCm PyTorch 环境，请点击安装依赖。",
-            (Self::NeedsInstall, false) => {
-                "No local CUDA / ROCm PyTorch found. Click Install Dependencies to set up."
-            }
-            (Self::Preparing, true) => "检查安装目录和可用空间",
-            (Self::Preparing, false) => "Checking the destination and free space",
-            (Self::DownloadingUv, true) => "准备依赖管理工具 (uv)",
-            (Self::DownloadingUv, false) => "Preparing the package manager (uv)",
-            (Self::CreatingVenv, true) => "准备 Python 并创建隔离环境",
-            (Self::CreatingVenv, false) => "Preparing Python and creating the environment",
-            (Self::InstallingTorch, true) => "下载并安装 PyTorch",
-            (Self::InstallingTorch, false) => "Downloading and installing PyTorch",
-            (Self::InstallingDeps, true) => "安装音频和推理依赖",
-            (Self::InstallingDeps, false) => "Installing audio and inference dependencies",
-            (Self::Verifying, true) => "验证音频引擎和推理设备",
-            (Self::Verifying, false) => "Testing the audio engine and inference device",
-            (Self::Cancelled, true) => "已取消。可重新扫描或直接安装依赖，已缓存的依赖会复用。",
-            (Self::Cancelled, false) => {
-                "Cancelled. Rescan or install dependencies; cached downloads are reused."
-            }
+    pub fn label(self, s: crate::i18n::Strings) -> &'static str {
+        match self {
+            Self::CheckingLocal => s.t(
+                "正在检测本地常见目录（含 uv）的 PyTorch 环境…",
+                "Checking common local directories (including uv) for PyTorch…",
+            ),
+            Self::ScanningDisks => s.t(
+                "常见目录未找到，正在全盘扫描 CUDA / ROCm 环境…",
+                "Scanning local drives for CUDA / ROCm PyTorch…",
+            ),
+            Self::NeedsInstall => s.t(
+                "未检测到本地 CUDA / ROCm PyTorch 环境，请点击安装依赖。",
+                "No local CUDA / ROCm PyTorch found. Click Install Dependencies to set up.",
+            ),
+            Self::Preparing => s.t(
+                "检查安装目录和可用空间",
+                "Checking the destination and free space",
+            ),
+            Self::DownloadingUv => s.t(
+                "准备依赖管理工具 (uv)",
+                "Preparing the package manager (uv)",
+            ),
+            Self::CreatingVenv => s.t(
+                "准备 Python 并创建隔离环境",
+                "Preparing Python and creating the environment",
+            ),
+            Self::InstallingTorch => s.t(
+                "下载并安装 PyTorch",
+                "Downloading and installing PyTorch",
+            ),
+            Self::InstallingDeps => s.t(
+                "安装音频和推理依赖",
+                "Installing audio and inference dependencies",
+            ),
+            Self::Verifying => s.t(
+                "验证音频引擎和推理设备",
+                "Testing the audio engine and inference device",
+            ),
+            Self::Cancelled => s.t(
+                "已取消。可重新扫描或直接安装依赖，已缓存的依赖会复用。",
+                "Cancelled. Rescan or install dependencies; cached downloads are reused.",
+            ),
             _ => "",
         }
     }
@@ -1676,6 +1685,38 @@ fn check_rocm_path_budget(backend: RuntimeBackend, venv_dir: &Path) -> Result<()
     Ok(())
 }
 
+const MANAGED_VENV_MARKER: &str = ".easyrvc-managed-venv";
+const RUNTIME_ROOT_MARKER: &str = ".easyrvc-runtime-root";
+
+/// Ensures user-selected runtime storage paths never dump managed venvs or cleanup logic
+/// directly into a general folder such as `D:\` or `Downloads`. Appends a short dedicated
+/// `EasyRVC-rt` subfolder unless the path already targets an Easy-RVC runtime directory.
+pub fn normalize_runtime_root(dir: PathBuf) -> PathBuf {
+    if dir.join(RUNTIME_ROOT_MARKER).is_file() {
+        return dir;
+    }
+    let already_dedicated = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| {
+            let low = name.to_ascii_lowercase();
+            low == "easyrvc-rt"
+                || low == "easy-rvc-rt"
+                || (low == "runtime"
+                    && dir
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|p| p.eq_ignore_ascii_case("easyrvc")))
+        })
+        .unwrap_or(false);
+    if already_dedicated {
+        dir
+    } else {
+        dir.join("EasyRVC-rt")
+    }
+}
+
 fn cleanup_superseded_venvs(runtime_dir: &Path, keep_venv: &Path) {
     let keep_lower = keep_venv.to_string_lossy().to_ascii_lowercase();
     if let Ok(entries) = std::fs::read_dir(runtime_dir) {
@@ -1684,17 +1725,15 @@ fn cleanup_superseded_venvs(runtime_dir: &Path, keep_venv: &Path) {
             if !p.is_dir() {
                 continue;
             }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('v') && p.to_string_lossy().to_ascii_lowercase() != keep_lower {
+            if p.to_string_lossy().to_ascii_lowercase() == keep_lower {
+                continue;
+            }
+            // Safety: ONLY remove directories explicitly owned by Easy-RVC via marker file.
+            // Never delete arbitrary user folders such as `videos/` or `environments/`.
+            if p.join(MANAGED_VENV_MARKER).is_file() {
                 let _ = std::fs::remove_dir_all(&p);
             }
         }
-    }
-    // Remove legacy deep `environments/` folders that could exceed MAX_PATH.
-    let legacy_envs = runtime_dir.join("environments");
-    if legacy_envs.is_dir() && !keep_lower.starts_with(&legacy_envs.to_string_lossy().to_ascii_lowercase()) {
-        let _ = std::fs::remove_dir_all(&legacy_envs);
     }
 }
 
@@ -1814,6 +1853,7 @@ fn prepare_uv_workspace(
     }
     std::fs::create_dir_all(runtime_dir)
         .map_err(|err| format!("{}: {err}", runtime_dir.display()))?;
+    let _ = std::fs::write(runtime_dir.join(RUNTIME_ROOT_MARKER), b"easy-rvc\n");
     let venv_dir = runtime_dir.join(short_venv_tag());
     check_rocm_path_budget(backend, &venv_dir)?;
     let pending = PendingEnvironment(Some(venv_dir.clone()));
@@ -1861,6 +1901,7 @@ fn finalize_verified_runtime(
         backend: Some(backend),
         summary,
     };
+    let _ = std::fs::write(ws.venv_dir.join(MANAGED_VENV_MARKER), b"easy-rvc\n");
     activate_runtime(&runtime)?;
     ws.pending.0 = None;
     cleanup_superseded_venvs(runtime_dir, &ws.venv_dir);
@@ -2197,6 +2238,57 @@ mod tests {
         )
         .unwrap();
         assert!(python_has_torch_installed(&overlay_py));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_runtime_root_creates_dedicated_subfolder_for_general_dirs() {
+        assert_eq!(
+            normalize_runtime_root(PathBuf::from(r"D:\")),
+            PathBuf::from(r"D:\EasyRVC-rt")
+        );
+        assert_eq!(
+            normalize_runtime_root(PathBuf::from(r"C:\Users\alice\Downloads")),
+            PathBuf::from(r"C:\Users\alice\Downloads\EasyRVC-rt")
+        );
+        // Already-dedicated paths remain idempotent
+        assert_eq!(
+            normalize_runtime_root(PathBuf::from(r"D:\EasyRVC-rt")),
+            PathBuf::from(r"D:\EasyRVC-rt")
+        );
+        assert_eq!(
+            normalize_runtime_root(PathBuf::from(r"C:\Users\alice\AppData\Local\EasyRVC\runtime")),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\EasyRVC\runtime")
+        );
+    }
+
+    #[test]
+    fn cleanup_superseded_venvs_never_deletes_unrelated_user_folders() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("easy-rvc-cleanup-safe-{suffix}"));
+        let videos = root.join("videos");
+        let user_envs = root.join("environments");
+        let old_managed = root.join("v0001");
+        let keep_managed = root.join("v0002");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::create_dir_all(&user_envs).unwrap();
+        std::fs::create_dir_all(&old_managed).unwrap();
+        std::fs::create_dir_all(&keep_managed).unwrap();
+        std::fs::write(videos.join("clip.mp4"), b"user-data").unwrap();
+        std::fs::write(user_envs.join("important.txt"), b"user-data").unwrap();
+        std::fs::write(old_managed.join(MANAGED_VENV_MARKER), b"easy-rvc\n").unwrap();
+        std::fs::write(keep_managed.join(MANAGED_VENV_MARKER), b"easy-rvc\n").unwrap();
+
+        cleanup_superseded_venvs(&root, &keep_managed);
+
+        assert!(videos.join("clip.mp4").is_file(), "must never delete user videos/");
+        assert!(user_envs.join("important.txt").is_file(), "must never delete user environments/");
+        assert!(keep_managed.is_dir(), "must keep active venv");
+        assert!(!old_managed.exists(), "should clean up superseded Easy-RVC-managed venv");
 
         let _ = std::fs::remove_dir_all(&root);
     }

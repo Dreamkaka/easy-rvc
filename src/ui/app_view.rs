@@ -10,6 +10,7 @@ use crate::runtime_setup::{
     detect_gpu_plan, preferred_runtime_root,
 };
 use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
+use crate::update_check::{ReleaseUpdate, spawn_update_check};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
 use crate::ui::spectrum::{
     ActionTone, STATUS_BAR_HEIGHT, Spectrum, action_button, icon_button,
@@ -36,7 +37,7 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct EasyRvcApp {
@@ -76,7 +77,6 @@ pub struct EasyRvcApp {
     pub vbcable_install_notice: Option<(String, bool)>,
     pub show_setup_wizard: bool,
     pub(super) pending_focus_setup_wizard: bool,
-    pub show_palette_popover: bool,
     pub show_driver_maintenance: bool,
     pub show_engine_logs_dialog: bool,
     pub active_settings_section: SettingsSection,
@@ -86,7 +86,10 @@ pub struct EasyRvcApp {
     pub(super) hotkey_capture_focus: FocusHandle,
 
     pub enabled: bool,
+    pub preview_only: bool,
     pub mic_route_active: bool,
+    pub update_handle: Arc<Mutex<Option<ReleaseUpdate>>>,
+    pub available_update: Option<ReleaseUpdate>,
     pub(super) pending_audio_start: Option<PendingAudioStart>,
     pub(super) pending_soundpad_cleanup: Option<Instant>,
     pub(super) folder_picker_open: bool,
@@ -97,7 +100,6 @@ pub struct EasyRvcApp {
     pub(super) close_dialog_focus: FocusHandle,
     pub(super) setup_wizard_focus: FocusHandle,
     pub(super) engine_logs_focus: FocusHandle,
-    pub(super) palette_popover_focus: FocusHandle,
     pub(super) close_return_focus: Option<FocusHandle>,
     pub(super) overlay_return_focus: Option<FocusHandle>,
     pub allow_real_close: bool,
@@ -125,8 +127,23 @@ impl EasyRvcApp {
         let mut config = AppConfig::load();
         let app_recovery = config.restore_app_output().err();
         let recovery_error = config.restore_recording_route().err().or(app_recovery);
-        let models = scan_models(Path::new(&config.models_dir));
-        let sounds = scan_sounds(Path::new(&config.soundpad_dir));
+
+        // Parallelize cold-start disk scanning, audio endpoint probing, and DXGI GPU detection.
+        let models_dir = PathBuf::from(&config.models_dir);
+        let soundpad_dir = PathBuf::from(&config.soundpad_dir);
+        let (models, sounds, audio_env, gpu_plan) = std::thread::scope(|s| {
+            let h_models = s.spawn(|| scan_models(&models_dir));
+            let h_sounds = s.spawn(|| scan_sounds(&soundpad_dir));
+            let h_audio = s.spawn(inspect_audio_environment);
+            let h_gpu = s.spawn(detect_gpu_plan);
+            (
+                h_models.join().unwrap_or_default(),
+                h_sounds.join().unwrap_or_default(),
+                h_audio.join().unwrap_or_default(),
+                h_gpu.join().unwrap_or_else(|_| detect_gpu_plan()),
+            )
+        });
+        config.hydrate_model_sidecars(&models);
         let mut config_dirty = config.sync_soundpad_hotkeys(&sounds);
 
         let valid_selected = config
@@ -146,7 +163,6 @@ impl EasyRvcApp {
 
         theme::apply_theme(config.theme_mode, config.color_scheme, Some(window), cx);
 
-        let audio_env = inspect_audio_environment();
         if audio_env.has_vbcable() {
             let _ = set_vbcable_render_visible(false);
         }
@@ -155,7 +171,7 @@ impl EasyRvcApp {
         let mic_tester = LocalMicTester::new();
         let gpu_monitor = GpuMonitor::start();
         let gpu_stats = gpu_monitor.snapshot();
-        let gpu_plan = detect_gpu_plan();
+        let update_handle = spawn_update_check(env!("CARGO_PKG_VERSION"));
         let runtime_manager = RuntimeManager::new();
         let runtime_root = preferred_runtime_root();
         let runtime_free_gib = available_gib(&runtime_root);
@@ -173,16 +189,17 @@ impl EasyRvcApp {
             EngineBridge::resolve_server_script(),
             extra_probe_roots,
         );
-        let tray = TrayController::new();
+        let initial_strings = Strings::new(config.language.resolve());
+        let tray = TrayController::new(initial_strings);
         let hotkeys = GlobalHotkeyListener::start(&config.hotkeys);
         let hwnd_raw = Self::extract_hwnd(window);
 
-        let initial_strings = Strings::new(config.language.resolve());
         let initial_soundpad_output = config.soundpad_output;
         let initial_pitch = config.pitch_for_model(config.selected_model_path.as_deref()) as f32;
         let initial_threshold = config.threshold_db;
         let initial_sfx_vol = (config.sfx_volume * 100.0).round();
-        let initial_index_rate = (config.index_rate * 100.0).round();
+        let initial_index_rate =
+            (config.index_rate_for_model(config.selected_model_path.as_deref()) * 100.0).round();
 
         let model_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(initial_strings.t(
@@ -345,7 +362,6 @@ impl EasyRvcApp {
             vbcable_install_notice: None,
             show_setup_wizard,
             pending_focus_setup_wizard: false,
-            show_palette_popover: false,
             show_driver_maintenance: false,
             show_engine_logs_dialog: false,
             active_settings_section: SettingsSection::Folders,
@@ -354,7 +370,10 @@ impl EasyRvcApp {
             hotkey_capture: None,
             hotkey_capture_focus: cx.focus_handle(),
             enabled: false,
+            preview_only: false,
             mic_route_active: false,
+            update_handle,
+            available_update: None,
             pending_audio_start: None,
             pending_soundpad_cleanup: None,
             folder_picker_open: false,
@@ -371,7 +390,6 @@ impl EasyRvcApp {
                 handle
             },
             engine_logs_focus: cx.focus_handle(),
-            palette_popover_focus: cx.focus_handle(),
             close_return_focus: None,
             overlay_return_focus: None,
             allow_real_close: false,
@@ -515,6 +533,8 @@ impl EasyRvcApp {
                 let target = file.map(|name| format!(" {}", name.to_string_lossy())).unwrap_or_default();
                 let mut message = if s.is_zh() {
                     format!("无法加载模型{target}。请重新下载该文件，或选择其他模型。")
+                } else if s.is_ja() {
+                    format!("モデル{target} を読み込めませんでした。再ダウンロードするか、別のモデルを選択してください。")
                 } else {
                     format!("Could not load model{target}. Download it again or choose another model.")
                 };
@@ -583,7 +603,6 @@ impl EasyRvcApp {
             self.runtime_prompted_install = true;
             self.runtime_free_gib = available_gib(&self.runtime_root);
             if !self.show_close_dialog && !self.show_engine_logs_dialog {
-                self.show_palette_popover = false;
                 self.show_setup_wizard = true;
                 self.pending_focus_setup_wizard = true;
             }
@@ -608,6 +627,14 @@ impl EasyRvcApp {
             let mic_test_changed = mic_test_snap.active != self.mic_test_snap.active
                 || (mic_test_snap.rms_db - self.mic_test_snap.rms_db).abs() > 0.3
                 || mic_test_snap.error != self.mic_test_snap.error;
+            if mic_test_snap.error != self.mic_test_snap.error {
+                if let Some(err) = &mic_test_snap.error {
+                    self.banner_notice = Some(BannerNotice::error_with_action(
+                        err.clone(),
+                        BannerAction::OpenSettings(SettingsSection::Microphone),
+                    ));
+                }
+            }
 
             let engine_changed = (snap.rms_db - self.telemetry.rms_db).abs() > 0.3
                 || snap.gated != self.telemetry.gated
@@ -633,11 +660,31 @@ impl EasyRvcApp {
             self.local_sfx_snap = local_sfx_snap;
             self.mic_test_snap = mic_test_snap;
 
+            let banner_expired = self
+                .banner_notice
+                .as_ref()
+                .is_some_and(|n| !n.is_error && n.created_at.elapsed() >= Duration::from_secs(4));
+            if banner_expired {
+                self.banner_notice = None;
+            }
+
+            let mut update_changed = false;
+            if self.available_update.is_none() {
+                if let Ok(guard) = self.update_handle.try_lock() {
+                    if let Some(upd) = guard.clone() {
+                        self.available_update = Some(upd);
+                        update_changed = true;
+                    }
+                }
+            }
+
             if engine_changed
                 || gpu_changed
                 || rt_changed
                 || local_sfx_changed
                 || mic_test_changed
+                || banner_expired
+                || update_changed
             {
                 cx.notify();
             }
@@ -659,6 +706,7 @@ impl EasyRvcApp {
         let disconnected = self.telemetry.running && !telemetry.connected && !telemetry.running;
         if start_failed || model_failed || disconnected {
             self.enabled = false;
+            self.preview_only = false;
             self.mic_route_active = false;
             self.pending_audio_start = None;
             self.pending_soundpad_cleanup = None;
@@ -874,7 +922,7 @@ impl Render for EasyRvcApp {
                         s.t("配置运行环境", "Set Up Runtime")
                     }
                     BannerAction::OpenSettings(SettingsSection::Microphone) => {
-                        s.t("检查虚拟声卡", "Check Audio Setup")
+                        s.t("检查 VB-CABLE", "Check VB-CABLE")
                     }
                     BannerAction::OpenSettings(SettingsSection::Folders) => {
                         s.t("前往目录设置", "Open Folder Settings")
@@ -1023,14 +1071,6 @@ impl Render for EasyRvcApp {
             .text_color(sp.text_primary)
             .child(self.render_sidebar(s, sp, sidebar_collapsed, cx))
             .child(right_pane);
-
-        if self.show_palette_popover
-            && !self.show_close_dialog
-            && !self.show_setup_wizard
-            && !self.show_engine_logs_dialog
-        {
-            root = root.child(self.render_palette_popover(s, sp, sidebar_w, cx));
-        }
 
         if self.show_close_dialog {
             root = root.child(self.render_close_dialog(s, sp, cx));

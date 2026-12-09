@@ -26,7 +26,7 @@ impl EasyRvcApp {
             LatencyMode::Balanced => 1,
             LatencyMode::Quality => 2,
         };
-        let sim_pct = (self.config.index_rate * 100.0).round() as i32;
+        let sim_pct = (self.current_index_rate() * 100.0).round() as i32;
 
         let latency_guide = match self.config.latency_mode {
             LatencyMode::Fast => s.t(

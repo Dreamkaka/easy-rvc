@@ -25,7 +25,6 @@ impl EasyRvcApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let vb_ok = self.audio_env.has_vbcable();
-        let is_dark = sp.is_dark;
         let voice_ready = self.telemetry.model_load == ModelLoadState::Ready;
         let voice_loading = self.telemetry.model_load.is_loading();
 
@@ -37,7 +36,12 @@ impl EasyRvcApp {
                 s.t("音效板", "Soundpad"),
                 self.local_sfx_snap.playing || self.telemetry.sfx_playing || self.soundpad_app.is_some(),
             ),
-            (ActiveTab::Settings, IconName::Settings, s.t("设置", "Settings"), false),
+            (
+                ActiveTab::Settings,
+                IconName::Settings,
+                s.t("设置", "Settings"),
+                self.available_update.is_some(),
+            ),
         ];
 
         let brand_badge = div()
@@ -106,7 +110,13 @@ impl EasyRvcApp {
             let bg = if is_active { sp.layer_2 } else { gpui_kit::transparent_black() };
             let hover_bg = if is_active { sp.layer_2 } else { sp.control_bg };
             let icon_color = if is_active { sp.accent } else { sp.text_muted };
-            let dot_color = if voice_loading && tab == ActiveTab::Home { sp.accent } else { sp.positive };
+            let dot_color = if (voice_loading && tab == ActiveTab::Home)
+                || tab == ActiveTab::Settings
+            {
+                sp.accent
+            } else {
+                sp.positive
+            };
 
             let mut item = h_flex()
                 .id((if collapsed { "nav-rail" } else { "nav-item" }, idx))
@@ -159,40 +169,16 @@ impl EasyRvcApp {
             nav = nav.child(built);
         }
 
-        let swatch = self.config.color_scheme.swatch(is_dark);
-        let theme_label = if is_dark { s.t("切换到浅色", "Switch to Light") } else { s.t("切换到深色", "Switch to Dark") };
-        let theme_icon = if is_dark { IconName::Sun } else { IconName::Moon };
-        let vb_label = if vb_ok { s.t("虚拟麦已就绪", "Virtual Mic Ready") } else { s.t("需安装 VB-CABLE", "Install VB-CABLE") };
-
-        let theme_btn = icon_button(
-            "sidebar-theme-toggle",
-            sp,
-            theme_label,
-            false,
-            false,
-            if collapsed { 36.0 } else { 32.0 },
-            Icon::new(theme_icon).size(px(if collapsed { 15.0 } else { 14.0 })).text_color(sp.text_primary),
-            cx.listener(|this, _, window, cx| this.toggle_quick_theme(window, cx)),
-        );
+        let vb_label = if vb_ok {
+            s.t("虚拟麦已就绪", "Virtual Mic Ready")
+        } else if self.audio_env.vbcable_installed_but_unavailable() {
+            s.t("VB-CABLE 未启用", "VB-CABLE Inactive")
+        } else {
+            s.t("需安装 VB-CABLE", "Install VB-CABLE")
+        };
 
         let footer = if collapsed {
-            let palette_tip = if s.is_zh() { format!("配色方案：{}", self.config.color_scheme.label(s)) } else { format!("Color Palette: {}", self.config.color_scheme.label(s)) };
-            let theme_tip = theme_label.to_string();
             let vb_tip = vb_label.to_string();
-            let palette_btn = div()
-                .id("sidebar-palette-toggle")
-                .size(px(36.0))
-                .rounded(px(9.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(if self.show_palette_popover { sp.layer_2 } else { sp.control_bg })
-                .border(px(0.5))
-                .border_color(if self.show_palette_popover { sp.accent } else { sp.border_subtle })
-                .cursor_pointer()
-                .hover(move |st| st.bg(sp.control_hover))
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_palette_popover(window, cx)))
-                .child(div().size(px(11.0)).rounded_full().bg(swatch));
             let vb_btn = div()
                 .id("sidebar-vb-dot")
                 .relative()
@@ -213,46 +199,16 @@ impl EasyRvcApp {
                 .items_center()
                 .px(px(10.0))
                 .py(px(12.0))
-                .gap(px(8.0))
                 .border_t(px(0.5))
                 .border_color(sp.border_subtle)
-                .child(button_semantics(palette_btn, sp, s.t("切换配色与外观", "Theme & Palette")).tooltip(move |w, cx| Tooltip::new(palette_tip.clone()).build(w, cx)))
-                .child(theme_btn.rounded(px(9.0)).border(px(0.5)).border_color(sp.border_subtle).tooltip(move |w, cx| Tooltip::new(theme_tip.clone()).build(w, cx)))
                 .child(button_semantics(vb_btn, sp, vb_label).tooltip(move |w, cx| Tooltip::new(vb_tip.clone()).build(w, cx)))
         } else {
-            let palette_btn = h_flex()
-                .id("sidebar-palette-toggle")
-                .flex_1()
-                .min_w_0()
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .bg(if self.show_palette_popover { sp.layer_2 } else { sp.control_bg })
-                .border(px(0.5))
-                .border_color(if self.show_palette_popover { sp.accent } else { sp.border_subtle })
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .hover(move |st| st.bg(sp.control_hover))
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_palette_popover(window, cx)))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .min_w_0()
-                        .child(div().size(px(10.0)).rounded_full().flex_shrink_0().bg(swatch))
-                        .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(sp.text_primary).overflow_hidden().child(self.config.color_scheme.label(s))),
-                )
-                .child(Icon::new(IconName::Palette).size(px(13.0)).text_color(sp.text_muted));
             v_flex()
                 .w_full()
                 .px(px(12.0))
                 .py(px(12.0))
-                .gap(px(8.0))
                 .border_t(px(0.5))
                 .border_color(sp.border_subtle)
-                .child(h_flex().w_full().items_center().gap(px(6.0)).child(button_semantics(palette_btn, sp, s.t("配色方案", "Color Palette"))).child(theme_btn))
                 .child(
                     div()
                         .id("sidebar-vb-status")
@@ -303,16 +259,32 @@ impl EasyRvcApp {
             s.t("显存加载中", "VRAM ...").into()
         } else if self.telemetry.model_vram_mb >= 1024.0 {
             let gb = self.telemetry.model_vram_mb / 1024.0;
-            if s.is_zh() { format!("模型 {gb:.2}G") } else { format!("Model {gb:.2}G") }
+            if s.is_zh() {
+                format!("模型 {gb:.2}G")
+            } else if s.is_ja() {
+                format!("モデル {gb:.2}G")
+            } else {
+                format!("Model {gb:.2}G")
+            }
         } else if self.telemetry.model_vram_mb > 0.5 {
-            if s.is_zh() { format!("模型 {:.0}M", self.telemetry.model_vram_mb) } else { format!("Model {:.0}M", self.telemetry.model_vram_mb) }
+            if s.is_zh() {
+                format!("模型 {:.0}M", self.telemetry.model_vram_mb)
+            } else if s.is_ja() {
+                format!("モデル {:.0}M", self.telemetry.model_vram_mb)
+            } else {
+                format!("Model {:.0}M", self.telemetry.model_vram_mb)
+            }
         } else {
             s.t("模型 0M", "Model 0M").into()
         };
 
         let total_vram_text = if self.gpu_stats.vram_total_gb > 0.1 {
             let (p, u, t) = (self.gpu_stats.vram_pct, self.gpu_stats.vram_used_gb, self.gpu_stats.vram_total_gb);
-            if s.is_zh() { format!("显存 {p:.0}% ({u:.1}/{t:.0}G)") } else { format!("VRAM {p:.0}% ({u:.1}/{t:.0}G)") }
+            if s.is_zh() {
+                format!("显存 {p:.0}% ({u:.1}/{t:.0}G)")
+            } else {
+                format!("VRAM {p:.0}% ({u:.1}/{t:.0}G)")
+            }
         } else {
             s.t("显存 --", "VRAM --").into()
         };
@@ -413,7 +385,7 @@ impl EasyRvcApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(status_dot_color))
-                    .child(div().min_w_0().overflow_hidden().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(sp.text_secondary).child(model_or_gpu))
+                    .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(sp.text_secondary).child(model_or_gpu))
                     .child(div().px(px(6.0)).py(px(1.0)).rounded(px(4.0)).bg(sp.control_bg).text_size(px(12.0)).text_color(sp.text_muted).flex_shrink_0().child(engine_spec)),
             )
             .child(

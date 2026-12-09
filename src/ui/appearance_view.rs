@@ -29,6 +29,7 @@ impl EasyRvcApp {
             LanguageSetting::Auto => 0,
             LanguageSetting::ZhCn => 1,
             LanguageSetting::EnUs => 2,
+            LanguageSetting::JaJp => 3,
         };
         let close_idx = match self.config.close_action {
             CloseAction::Ask => 0,
@@ -146,6 +147,7 @@ impl EasyRvcApp {
                     SharedString::from(s.t("自动", "Auto")),
                     SharedString::from("简体中文"),
                     SharedString::from("English"),
+                    SharedString::from("日本語"),
                 ],
                 Some(lang_idx),
                 true,
@@ -153,7 +155,8 @@ impl EasyRvcApp {
                     let lang = match *ix {
                         0 => LanguageSetting::Auto,
                         1 => LanguageSetting::ZhCn,
-                        _ => LanguageSetting::EnUs,
+                        2 => LanguageSetting::EnUs,
+                        _ => LanguageSetting::JaJp,
                     };
                     this.set_language(lang, window, cx);
                 }),
@@ -192,12 +195,17 @@ impl EasyRvcApp {
             ));
 
         let controls = if wide {
-            h_flex()
+            v_flex()
                 .w_full()
                 .gap(px(14.0))
-                .child(theme_col)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(14.0))
+                        .child(theme_col)
+                        .child(close_col),
+                )
                 .child(lang_col)
-                .child(close_col)
                 .into_any_element()
         } else {
             v_flex()

@@ -218,7 +218,7 @@ impl Spectrum {
                 border_strong: hsla(h, ns, 0.70, 1.0),
                 text_primary,
                 text_secondary: hsla(h, ns, 0.28, 1.0),
-                text_muted: hsla(h, ns, 0.42, 1.0),
+                text_muted: hsla(h, ns, 0.38, 1.0),
                 accent,
                 accent_hover,
                 accent_active,

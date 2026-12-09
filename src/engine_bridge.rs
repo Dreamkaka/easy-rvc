@@ -691,9 +691,19 @@ impl EngineBridge {
         let _ = self.send(Value::Object(map));
     }
 
-    pub fn play_sfx(&self, path: &str, local_only: bool, monitor: bool) -> Result<(), String> {
+    pub fn play_sfx(
+        &self,
+        path: &str,
+        local_only: bool,
+        monitor: bool,
+        clip_gain: f32,
+    ) -> Result<(), String> {
         self.play_soundpad(json!({
-            "cmd": "play_sfx", "path": path, "local_only": local_only, "monitor": monitor,
+            "cmd": "play_sfx",
+            "path": path,
+            "local_only": local_only,
+            "monitor": monitor,
+            "clip_gain": clip_gain.clamp(0.2, 2.0),
         }))
     }
 
@@ -740,8 +750,8 @@ impl EngineBridge {
         }
     }
 
-    pub fn stop_stream(&self) {
-        let _ = self.stop_stream_inner(false);
+    pub fn stop_stream_keep_cache(&self) {
+        let _ = self.stop_stream_inner(false, true);
     }
 
     pub fn stop_stream_and_wait(&self, timeout: Duration) -> (u64, StopOutcome) {
@@ -757,7 +767,7 @@ impl EngineBridge {
         preserve_model_status: bool,
         timeout: Duration,
     ) -> (u64, StopOutcome) {
-        match self.stop_stream_inner(preserve_model_status) {
+        match self.stop_stream_inner(preserve_model_status, false) {
             StopDispatch::Sent(request_id) => {
                 let mut outcome = self.wait_for_stop(request_id, timeout);
                 if outcome == StopOutcome::TimedOut {
@@ -854,7 +864,7 @@ impl EngineBridge {
         }
     }
 
-    fn stop_stream_inner(&self, preserve_model_status: bool) -> StopDispatch {
+    fn stop_stream_inner(&self, preserve_model_status: bool, keep_cache: bool) -> StopDispatch {
         let request_id = {
             let Ok(mut t) = self.telemetry.lock() else {
                 return StopDispatch::Done(0, StopOutcome::WriteFailed);
@@ -897,7 +907,10 @@ impl EngineBridge {
             }
             Ok(None) => {}
         }
-        match Self::write_command(handle, json!({ "cmd": "stop", "request_id": request_id })) {
+        match Self::write_command(
+            handle,
+            json!({ "cmd": "stop", "request_id": request_id, "keep_cache": keep_cache }),
+        ) {
             Ok(()) => StopDispatch::Sent(request_id),
             Err(_) => {
                 if matches!(handle.child.try_wait(), Ok(Some(_))) {

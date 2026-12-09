@@ -166,22 +166,24 @@ class IndexWrapper:
 
     @property
     def loaded(self):
-        return self._gpu_vecs is not None or self.index is not None
+        return self._gpu_vecs_q is not None or self.index is not None
 
     @property
     def is_gpu(self):
-        return self._gpu_vecs is not None
+        return self._gpu_vecs_q is not None
 
     @property
     def d(self):
-        if self._gpu_vecs is not None:
-            return int(self._gpu_vecs.shape[1])
+        if self._gpu_vecs_q is not None:
+            return int(self._gpu_vecs_q.shape[1])
         return int(self.index.d) if self.index is not None else 0
 
     def unload(self):
         self.index = None
-        self._gpu_vecs = None
+        self._gpu_vecs_q = None
+        self._gpu_scales = None
         self._gpu_norms = None
+        self._gpu_dtype = torch.float16
         self.load_attempted = False
 
     def load(self, device=None, dtype=None):
@@ -205,18 +207,33 @@ class IndexWrapper:
                 and index.ntotal <= self.MAX_GPU_VECTORS
             ):
                 try:
-                    vecs = index.reconstruct_n(0, index.ntotal)
-                    gpu_dtype = dtype if dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16
-                    gpu_vecs = torch.from_numpy(np.ascontiguousarray(vecs, dtype=np.float32)).to(
-                        device=device, dtype=gpu_dtype
+                    vecs = np.ascontiguousarray(index.reconstruct_n(0, index.ntotal), dtype=np.float32)
+                    # Per-row symmetric INT8 quantization cuts GPU index VRAM by 50% while
+                    # keeping retrieval accurate and 100% CUDA/HIP Graph compatible.
+                    max_abs = np.maximum(np.max(np.abs(vecs), axis=1, keepdims=True), 1e-6)
+                    scales = (max_abs / 127.0).astype(np.float32)
+                    vecs_q = np.clip(np.rint(vecs / scales), -127, 127).astype(np.int8)
+                    # Compute norms from the quantized vectors so L2 distances stay exact & non-negative.
+                    norms = np.sum((vecs_q.astype(np.float32) * scales) ** 2, axis=1).astype(np.float32)
+                    gpu_dtype = (
+                        dtype
+                        if dtype in (torch.float16, torch.bfloat16, torch.float32)
+                        else torch.float16
                     )
-                    self._gpu_vecs = gpu_vecs
-                    self._gpu_norms = (gpu_vecs.float() ** 2).sum(dim=1)
+                    self._gpu_dtype = gpu_dtype
+                    self._gpu_vecs_q = torch.from_numpy(vecs_q).to(device=device)
+                    self._gpu_scales = torch.from_numpy(scales.squeeze(1)).to(
+                        device=device, dtype=torch.float32
+                    )
+                    self._gpu_norms = torch.from_numpy(norms).to(
+                        device=device, dtype=torch.float32
+                    )
                     self.index = None
                     return
                 except Exception as gpu_err:
                     print(f"GPU index preload fell back to CPU FAISS ({gpu_err})")
-                    self._gpu_vecs = None
+                    self._gpu_vecs_q = None
+                    self._gpu_scales = None
                     self._gpu_norms = None
 
             ivf = faiss.try_extract_index_ivf(index)
@@ -231,17 +248,46 @@ class IndexWrapper:
     def retrieve(self, query):
         if not query.numel():
             return None
-        if self._gpu_vecs is not None:
-            q = query.to(dtype=self._gpu_vecs.dtype)
-            q_norm = (q.float() ** 2).sum(dim=1, keepdim=True)
-            dists = (
-                q_norm + self._gpu_norms.unsqueeze(0) - 2.0 * (q @ self._gpu_vecs.T).float()
-            ).clamp_min_(1e-8)
-            k = min(8, int(self._gpu_vecs.shape[0]))
-            top_dists, top_idx = torch.topk(dists, k=k, dim=1, largest=False)
+        if self._gpu_vecs_q is not None:
+            # Compute INT8 dot products in FP32 so 768-dim sums (up to ~127*768) never overflow FP16.
+            q_f32 = query.float()
+            q_norm = (q_f32 * q_f32).sum(dim=1, keepdim=True)
+            total = int(self._gpu_vecs_q.shape[0])
+            k = min(8, total)
+            chunk_rows = 8192
+
+            if total <= chunk_rows:
+                dots = (q_f32 @ self._gpu_vecs_q.float().T) * self._gpu_scales.unsqueeze(0)
+                dists = (q_norm + self._gpu_norms.unsqueeze(0) - 2.0 * dots).clamp_min_(1e-8)
+                top_dists, top_idx = torch.topk(dists, k=k, dim=1, largest=False)
+            else:
+                # Chunked exact top-k avoids materializing the full [N, D] FP32 matrix on VRAM.
+                top_dists = None
+                top_idx = None
+                for start in range(0, total, chunk_rows):
+                    end = min(start + chunk_rows, total)
+                    c_q = self._gpu_vecs_q[start:end]
+                    c_s = self._gpu_scales[start:end]
+                    c_n = self._gpu_norms[start:end]
+                    dots = (q_f32 @ c_q.float().T) * c_s.unsqueeze(0)
+                    dists = (q_norm + c_n.unsqueeze(0) - 2.0 * dots).clamp_min_(1e-8)
+                    ck = min(k, end - start)
+                    cd, ci = torch.topk(dists, k=ck, dim=1, largest=False)
+                    ci = ci + start
+                    if top_dists is None:
+                        top_dists, top_idx = cd, ci
+                    else:
+                        cat_d = torch.cat((top_dists, cd), dim=1)
+                        cat_i = torch.cat((top_idx, ci), dim=1)
+                        top_dists, sel = torch.topk(cat_d, k=k, dim=1, largest=False)
+                        top_idx = torch.gather(cat_i, 1, sel)
+
             weights = top_dists.reciprocal().square()
             weights = weights / weights.sum(dim=1, keepdim=True).clamp_min_(1e-12)
-            neighbors = self._gpu_vecs[top_idx].float()
+            neighbors = (
+                self._gpu_vecs_q[top_idx].float()
+                * self._gpu_scales[top_idx].unsqueeze(-1)
+            )
             return (neighbors * weights.unsqueeze(-1)).sum(dim=1).to(dtype=query.dtype)
 
         features = query.float().cpu().contiguous().numpy()

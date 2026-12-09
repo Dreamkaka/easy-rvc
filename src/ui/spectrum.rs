@@ -12,11 +12,8 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
-/// Shared layout geometry constants so floating popovers align deterministically
-/// with the sidebar and bottom telemetry bar without magic numbers.
+/// Height of the bottom telemetry status bar.
 pub const STATUS_BAR_HEIGHT: f32 = 34.0;
-pub const POPOVER_SIDEBAR_GAP: f32 = 8.0;
-pub const POPOVER_BOTTOM_OFFSET: f32 = STATUS_BAR_HEIGHT + 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillTone {

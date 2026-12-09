@@ -15,32 +15,49 @@ SAMPLE_RATE = 16000
 AUDIO_SAMPLE_RATE = 48000
 
 
-def phase_vocoder(a, b, fade_out, fade_in):
+def phase_vocoder(
+    a,
+    b,
+    fade_out,
+    fade_in,
+    *,
+    window=None,
+    fade_out_sq=None,
+    fade_in_sq=None,
+    inv_orders=None,
+    time_pows=None,
+):
     """Crossfade overlap samples using phase-aligned sinusoidal synthesis."""
     if a.device.type == "mps":
         return phase_vocoder(a.cpu(), b.cpu(), fade_out.cpu(), fade_in.cpu()).to(
             a.device
         )
 
-    window = (fade_out * fade_in).sqrt()
+    if window is None:
+        window = (fade_out * fade_in).sqrt()
     fa = torch.fft.rfft(a * window)
     fb = torch.fft.rfft(b * window)
     n = a.shape[0]
     phia = fa.angle()
     delta = fb.angle() - phia
-    delta -= 2 * torch.pi * (delta / 2 / torch.pi + 0.5).floor()
+    delta -= 2 * torch.pi * (delta / (2 * torch.pi) + 0.5).floor()
 
     # Center the phase interpolation at the midpoint. The residual rotation
     # is at most pi/2, so 13 Taylor terms give an error below 6e-8 before
     # roundoff. Each term is a regular inverse FFT over the original bins.
     spectrum = torch.polar(fa.abs() + fb.abs(), phia + delta * 0.5)
     rotation = torch.complex(torch.zeros_like(delta), delta)
-    orders = torch.arange(13, device=a.device)[:, None]
-    factors = torch.cat((spectrum[None, :], rotation / orders[1:]), dim=0)
+    if inv_orders is None or time_pows is None:
+        orders = torch.arange(13, device=a.device)[:, None]
+        inv_orders = 1.0 / orders[1:]
+        time = torch.arange(n, device=a.device, dtype=a.dtype) / n - 0.5
+        time_pows = time.pow(orders)
+    factors = torch.cat((spectrum[None, :], rotation * inv_orders), dim=0)
     terms = torch.fft.irfft(factors.cumprod(dim=0), n=n)
-    time = torch.arange(n, device=a.device, dtype=a.dtype) / n - 0.5
-    overlap = (terms * time.pow(orders)).sum(0)
-    return a * fade_out.square() + b * fade_in.square() + overlap * window
+    overlap = (terms * time_pows).sum(0)
+    fo_sq = fade_out_sq if fade_out_sq is not None else fade_out.square()
+    fi_sq = fade_in_sq if fade_in_sq is not None else fade_in.square()
+    return a * fo_sq + b * fi_sq + overlap * window
 
 
 class Realtime:
@@ -84,11 +101,15 @@ class Realtime:
         self.resample_in = tat.Resample(
             orig_freq=AUDIO_SAMPLE_RATE, new_freq=self.sample_rate, dtype=torch.float32
         ).to(self.device)
-        self.resample_out = tat.Resample(
-            orig_freq=self.pipeline.tgt_sr,
-            new_freq=AUDIO_SAMPLE_RATE,
-            dtype=torch.float32,
-        ).to(self.device)
+        self.resample_out = (
+            None
+            if self.pipeline.tgt_sr == AUDIO_SAMPLE_RATE
+            else tat.Resample(
+                orig_freq=self.pipeline.tgt_sr,
+                new_freq=AUDIO_SAMPLE_RATE,
+                dtype=torch.float32,
+            ).to(self.device)
+        )
 
     def realloc(
         self,
@@ -127,6 +148,19 @@ class Realtime:
         self.pitchf_buffer = torch.zeros(
             self.convert_feature_size_16k + 1, dtype=torch.float32, device=self.device
         )
+        # Pinned host DMA is fast on NVIDIA CUDA, but hurts latency on Windows AMD ROCm (HIP).
+        is_nvidia_cuda = (
+            str(self.device).startswith("cuda")
+            and getattr(torch.version, "hip", None) is None
+        )
+        self._gpu_in_16k = torch.empty(
+            block_frame_16k, dtype=torch.float32, device=self.device
+        )
+        self._pinned_in_16k = (
+            torch.empty(block_frame_16k, dtype=torch.float32, pin_memory=True)
+            if is_nvidia_cuda
+            else None
+        )
 
     def inference(
         self,
@@ -144,9 +178,14 @@ class Realtime:
             self.pipeline.prepare_index(index_rate)
 
         if audio_16k is not None and audio_16k.shape[0] == self.block_frame_16k:
-            audio_input_16k = torch.as_tensor(
-                audio_16k, dtype=torch.float32, device=self.device
-            )
+            if self._pinned_in_16k is not None:
+                self._pinned_in_16k.copy_(torch.from_numpy(np.ascontiguousarray(audio_16k, dtype=np.float32)))
+                self._gpu_in_16k.copy_(self._pinned_in_16k, non_blocking=True)
+                audio_input_16k = self._gpu_in_16k
+            else:
+                audio_input_16k = torch.as_tensor(
+                    audio_16k, dtype=torch.float32, device=self.device
+                )
         else:
             audio_input_16k = self.resample_in(
                 torch.as_tensor(audio_input, dtype=torch.float32, device=self.device)
@@ -175,7 +214,11 @@ class Realtime:
             block_size_16k=self.block_frame_16k,
         )
 
-        audio_out: torch.Tensor = self.resample_out(audio_model.float())
+        audio_out: torch.Tensor = (
+            audio_model.float()
+            if self.resample_out is None
+            else self.resample_out(audio_model.float())
+        )
         return audio_out, vol
 
 
@@ -236,6 +279,30 @@ class VoiceChanger:
         )
 
         self.fade_out_window: torch.Tensor = 1 - self.fade_in_window
+        # Precompute phase vocoder & SOLA constants once to eliminate per-frame GPU allocations.
+        self._pv_window = (self.fade_out_window * self.fade_in_window).sqrt()
+        self._pv_fade_out_sq = self.fade_out_window.square()
+        self._pv_fade_in_sq = self.fade_in_window.square()
+        _orders = torch.arange(13, device=self.device)[:, None]
+        self._pv_inv_orders = (1.0 / _orders[1:]).to(dtype=torch.float32)
+        _time = (
+            torch.arange(self.crossfade_frame, device=self.device, dtype=torch.float32)
+            / self.crossfade_frame
+            - 0.5
+        )
+        self._pv_time_pows = _time.pow(_orders)
+        self._sola_base_positions = torch.arange(
+            self.block_frame + self.crossfade_frame, device=self.device
+        )
+        is_nvidia_cuda = (
+            str(self.device).startswith("cuda")
+            and getattr(torch.version, "hip", None) is None
+        )
+        self._pinned_out = (
+            torch.empty(self.block_frame, dtype=torch.float32, pin_memory=True)
+            if is_nvidia_cuda
+            else None
+        )
         self.sola_denominator_kernel = torch.ones(
             1, 1, self.crossfade_frame, device=self.device, dtype=torch.float32
         )
@@ -244,6 +311,8 @@ class VoiceChanger:
         )
         self._sola_graph_cache = None
         self._sola_graph_failed = False
+        self._unified_graph_cache = None
+        self._unified_graph_failed = False
         self._tail_remaining = 0
 
     def _phase_aligned_output(self, audio, block_size):
@@ -260,13 +329,21 @@ class VoiceChanger:
             F.conv1d(conv_input**2, self.sola_denominator_kernel) + 1e-8
         )
         offset = torch.argmax(numerator[0, 0] / denominator[0, 0])
-        positions = torch.arange(needed, device=audio.device) + offset
+        if needed == self._sola_base_positions.shape[0]:
+            positions = self._sola_base_positions + offset
+        else:
+            positions = torch.arange(needed, device=audio.device) + offset
         aligned = padded.index_select(0, positions)
         aligned[: self.crossfade_frame] = phase_vocoder(
             self.sola_buffer,
             aligned[: self.crossfade_frame],
             self.fade_out_window,
             self.fade_in_window,
+            window=self._pv_window,
+            fade_out_sq=self._pv_fade_out_sq,
+            fade_in_sq=self._pv_fade_in_sq,
+            inv_orders=self._pv_inv_orders,
+            time_pows=self._pv_time_pows,
         )
         self.sola_buffer.copy_(aligned[block_size:needed])
         return aligned[:block_size]
@@ -282,18 +359,21 @@ class VoiceChanger:
             static_audio.copy_(audio)
             saved = self.sola_buffer.clone()
             original_stream = torch.cuda.current_stream(self.device)
+            warmup_stream = None
             try:
                 warmup_stream = torch.cuda.Stream(device=self.device)
                 warmup_stream.wait_stream(original_stream)
                 with torch.cuda.stream(warmup_stream):
-                    for _ in range(3):
+                    for _ in range(2):
                         self._phase_aligned_output(static_audio, block_size)
                 original_stream.wait_stream(warmup_stream)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+                pool = getattr(self.vc_model.pipeline, "_graph_pool", None)
+                with torch.cuda.graph(graph, pool=pool):
                     output = self._phase_aligned_output(static_audio, block_size)
                 cache = (key, static_audio, graph, output)
                 self._sola_graph_cache = cache
+                torch.cuda.empty_cache()
             except (RuntimeError, torch.OutOfMemoryError) as error:
                 print(
                     f"[!] Warning: CUDA/HIP output graph capture failed ({error}); "
@@ -303,6 +383,8 @@ class VoiceChanger:
                 self._sola_graph_failed = True
                 self._sola_graph_cache = None
             finally:
+                if warmup_stream is not None:
+                    original_stream.wait_stream(warmup_stream)
                 torch.cuda.set_stream(original_stream)
                 self.sola_buffer.copy_(saved)
             if self._sola_graph_failed:
@@ -310,6 +392,152 @@ class VoiceChanger:
         cache[1].copy_(audio)
         cache[2].replay()
         return cache[3]
+
+    def _run_unified_step(self, block_size, index_rate, protect, volume_envelope):
+        rt = self.vc_model
+        pipe = rt.pipeline
+        circular_write(rt._gpu_in_16k, rt.convert_buffer)
+        audio_model = pipe._voice_conversion(
+            rt.convert_buffer,
+            rt.pitch_buffer,
+            rt.pitchf_buffer,
+            p_len=rt.convert_feature_size_16k,
+            skip_head=rt.skip_head,
+            return_length=rt.return_length,
+            protect=protect,
+            volume_envelope=volume_envelope,
+            index_rate=index_rate,
+            block_size_16k=rt.block_frame_16k,
+        )
+        audio_out = (
+            audio_model.float()
+            if rt.resample_out is None
+            else rt.resample_out(audio_model.float())
+        )
+        return self._phase_aligned_output(audio_out, block_size)
+
+    def _try_unified_graph(
+        self,
+        audio_input: np.ndarray,
+        audio_16k: np.ndarray,
+        block_size: int,
+        f0_up_key: int,
+        index_rate: float,
+        protect: float,
+        volume_envelope: float,
+    ):
+        rt = self.vc_model
+        pipe = rt.pipeline
+        if self._unified_graph_failed or not pipe._graph_supported or pipe._graph_failed:
+            return None
+        if pipe.f0_method not in ("fcpe", "rmvpe"):
+            return None
+        pipe.prepare_index(index_rate)
+        if index_rate > 0 and pipe.index.loaded and not pipe.index.is_gpu:
+            self._unified_graph_cache = None
+            return None
+
+        # Copy 16 kHz audio block into static GPU input buffer.
+        if audio_16k is not None and audio_16k.shape[0] == rt.block_frame_16k:
+            if rt._pinned_in_16k is not None:
+                rt._pinned_in_16k.copy_(
+                    torch.from_numpy(np.ascontiguousarray(audio_16k, dtype=np.float32))
+                )
+                rt._gpu_in_16k.copy_(rt._pinned_in_16k, non_blocking=True)
+            else:
+                rt._gpu_in_16k.copy_(
+                    torch.from_numpy(np.ascontiguousarray(audio_16k, dtype=np.float32))
+                )
+        else:
+            resampled = rt.resample_in(
+                torch.as_tensor(audio_input, dtype=torch.float32, device=self.device)
+            )
+            if resampled.shape[0] != rt.block_frame_16k:
+                return None
+            rt._gpu_in_16k.copy_(resampled)
+
+        if rt.input_sensitivity > 1e-4:
+            vol = max(torch.sqrt(torch.square(rt._gpu_in_16k).mean()).item(), 0.0)
+            if vol < rt.input_sensitivity:
+                return self.process_silence(block_size), vol
+        else:
+            vol = 1.0
+
+        # A new utterance must not replay overlap already drained by the gate.
+        remaining = self._tail_remaining
+        if 0 < remaining < self.crossfade_frame:
+            self.sola_buffer.zero_()
+
+        pipe._f0_scale.fill_(2.0 ** (f0_up_key / 12.0))
+        key = (
+            rt._gpu_in_16k.data_ptr(),
+            rt.convert_buffer.data_ptr(),
+            rt.pitch_buffer.data_ptr(),
+            rt.pitchf_buffer.data_ptr(),
+            self.sola_buffer.data_ptr(),
+            block_size,
+            index_rate,
+            protect,
+            volume_envelope,
+            id(pipe.vc.net_g),
+            id(pipe.hubert_model),
+            id(pipe.f0_model),
+            pipe.index.loaded,
+            pipe.dtype,
+            pipe.embedder_dtype,
+        )
+        cache = self._unified_graph_cache
+        if cache is None or cache[0] != key:
+            self._unified_graph_cache = None
+            saved_conv = rt.convert_buffer.clone()
+            saved_pitch = rt.pitch_buffer.clone()
+            saved_pitchf = rt.pitchf_buffer.clone()
+            saved_sola = self.sola_buffer.clone()
+            original_stream = torch.cuda.current_stream(self.device)
+            warmup_stream = None
+            try:
+                warmup_stream = torch.cuda.Stream(device=self.device)
+                warmup_stream.wait_stream(original_stream)
+                with torch.cuda.stream(warmup_stream):
+                    for _ in range(2):
+                        self._run_unified_step(
+                            block_size, index_rate, protect, volume_envelope
+                        )
+                original_stream.wait_stream(warmup_stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pipe._graph_pool):
+                    output = self._run_unified_step(
+                        block_size, index_rate, protect, volume_envelope
+                    )
+                cache = (key, graph, output)
+                self._unified_graph_cache = cache
+                torch.cuda.empty_cache()
+            except (RuntimeError, torch.OutOfMemoryError) as error:
+                print(
+                    f"[!] Warning: Unified CUDA/HIP graph capture failed ({error}); "
+                    "falling back to split graph / eager mode.",
+                    flush=True,
+                )
+                self._unified_graph_failed = True
+                self._unified_graph_cache = None
+            finally:
+                if warmup_stream is not None:
+                    original_stream.wait_stream(warmup_stream)
+                torch.cuda.set_stream(original_stream)
+                rt.convert_buffer.copy_(saved_conv)
+                rt.pitch_buffer.copy_(saved_pitch)
+                rt.pitchf_buffer.copy_(saved_pitchf)
+                self.sola_buffer.copy_(saved_sola)
+            if self._unified_graph_failed:
+                return None
+
+        cache[1].replay()
+        aligned = cache[2]
+        self._tail_remaining = self.crossfade_frame
+        if self._pinned_out is not None and aligned.shape[0] == self._pinned_out.shape[0]:
+            self._pinned_out.copy_(aligned, non_blocking=False)
+            return self._pinned_out.numpy().copy(), vol
+        return aligned.cpu().numpy(), vol
 
     @torch.no_grad()
     def process_audio(
@@ -322,6 +550,17 @@ class VoiceChanger:
         audio_16k: np.ndarray = None,
     ):
         block_size = audio_input.shape[0]
+        unified = self._try_unified_graph(
+            audio_input,
+            audio_16k,
+            block_size,
+            f0_up_key,
+            index_rate,
+            protect,
+            volume_envelope,
+        )
+        if unified is not None:
+            return unified
 
         audio, vol = self.vc_model.inference(
             audio_input,
@@ -346,6 +585,9 @@ class VoiceChanger:
         else:
             aligned = self._graph_phase_output(audio, block_size)
         self._tail_remaining = self.crossfade_frame
+        if self._pinned_out is not None and aligned.shape[0] == self._pinned_out.shape[0]:
+            self._pinned_out.copy_(aligned, non_blocking=False)
+            return self._pinned_out.numpy().copy(), vol
         return aligned.cpu().numpy(), vol
 
     @torch.no_grad()
@@ -376,6 +618,21 @@ class VoiceChanger:
         self.sola_buffer.zero_()
         self._tail_remaining = 0
 
+    def close(self):
+        """Release captured unified/SOLA & pipeline CUDA/HIP graphs to free GPU memory immediately."""
+        for attr, idx in (("_unified_graph_cache", 1), ("_sola_graph_cache", 2)):
+            cache = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if cache is not None:
+                graph = cache[idx]
+                if hasattr(graph, "reset"):
+                    try:
+                        graph.reset()
+                    except Exception:
+                        pass
+        if self.vc_model is not None and self.vc_model.pipeline is not None:
+            self.vc_model.pipeline.close()
+
     def prepare_index(self, rate):
         self.vc_model.pipeline.prepare_index(rate)
 
@@ -389,14 +646,13 @@ class VoiceChanger:
         )
         tone = 0.08 * np.sin(phase)
         try:
-            for step in range(2):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("已取消模型预热")
-                if progress_cb is not None:
-                    progress_cb(f"正在预热 GPU 推理图 ({step + 1}/2)...")
-                output, _ = self.process_audio(tone, **kwargs)
-                if not np.isfinite(output).all():
-                    raise RuntimeError("Model warmup produced non-finite audio")
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消模型预热")
+            if progress_cb is not None:
+                progress_cb("正在预热 GPU 推理图...")
+            output, _ = self.process_audio(tone, **kwargs)
+            if not np.isfinite(output).all():
+                raise RuntimeError("Model warmup produced non-finite audio")
         finally:
             model.input_sensitivity = threshold
         self.reset()

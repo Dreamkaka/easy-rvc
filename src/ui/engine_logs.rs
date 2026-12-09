@@ -157,6 +157,18 @@ impl EasyRvcApp {
                         .justify_end()
                         .gap(px(8.0))
                         .child(action_button(
+                            "btn-copy-full-diagnostics",
+                            sp,
+                            ActionTone::Soft,
+                            Some(IconName::Copy),
+                            s.t("复制诊断报告", "Copy Diagnostics"),
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_diagnostics_report(cx);
+                            }),
+                        ))
+                        .child(action_button(
                             "btn-copy-engine-logs",
                             sp,
                             ActionTone::Soft,

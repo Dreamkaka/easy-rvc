@@ -38,15 +38,18 @@ class MultiHeadAttention(torch.nn.Module):
         self.out_channels = out_channels
         self.n_heads = n_heads
         self.k_channels = channels // n_heads
+        self._inv_sqrt_k = 1.0 / math.sqrt(self.k_channels)
         self.window_size = window_size
         self.block_length = block_length
         self.proximal_bias = proximal_bias
+        self._proximal_bias_cache = {}
 
         # Define projections
         self.conv_q = torch.nn.Conv1d(channels, channels, 1)
         self.conv_k = torch.nn.Conv1d(channels, channels, 1)
         self.conv_v = torch.nn.Conv1d(channels, channels, 1)
         self.conv_o = torch.nn.Conv1d(channels, out_channels, 1)
+        self.conv_qkv = None
 
         # Relative positional encodings
         if window_size:
@@ -72,9 +75,31 @@ class MultiHeadAttention(torch.nn.Module):
                 self.conv_k.weight.copy_(self.conv_q.weight)
                 self.conv_k.bias.copy_(self.conv_q.bias)
 
+    def fuse_qkv(self):
+        """Fuse conv_q/conv_k/conv_v into a single 1x1 Conv1d for self-attention."""
+        if self.conv_qkv is not None:
+            return
+        has_bias = self.conv_q.bias is not None
+        fused = torch.nn.Conv1d(self.channels, self.channels * 3, 1, bias=has_bias)
+        with torch.no_grad():
+            fused.weight.copy_(
+                torch.cat([self.conv_q.weight, self.conv_k.weight, self.conv_v.weight], dim=0)
+            )
+            if has_bias:
+                fused.bias.copy_(
+                    torch.cat([self.conv_q.bias, self.conv_k.bias, self.conv_v.bias], dim=0)
+                )
+        self.conv_qkv = fused
+        self.conv_q = None
+        self.conv_k = None
+        self.conv_v = None
+
     def forward(self, x, c, attn_mask=None):
         # Compute query, key, value projections
-        q, k, v = self.conv_q(x), self.conv_k(c), self.conv_v(c)
+        if self.conv_qkv is not None and x is c:
+            q, k, v = self.conv_qkv(x).chunk(3, dim=1)
+        else:
+            q, k, v = self.conv_q(x), self.conv_k(c), self.conv_v(c)
 
         # Compute attention
         x = self.attention(q, k, v, mask=attn_mask)
@@ -89,15 +114,21 @@ class MultiHeadAttention(torch.nn.Module):
         key = key.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
         value = value.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
 
-        scores = torch.matmul(query / math.sqrt(self.k_channels), key.transpose(-2, -1))
+        scaled_query = query * self._inv_sqrt_k
+        scores = torch.matmul(scaled_query, key.transpose(-2, -1))
 
         if self.window_size:
             assert t_s == t_t, "Relative attention only supports self-attention."
-            scores += self._compute_relative_scores(query, t_s)
+            scores += self._compute_relative_scores(scaled_query, t_s)
 
         if self.proximal_bias:
             assert t_s == t_t, "Proximal bias only supports self-attention."
-            scores += self._attention_bias_proximal(t_s).to(scores.device, scores.dtype)
+            cache_key = (t_s, scores.device, scores.dtype)
+            bias = self._proximal_bias_cache.get(cache_key)
+            if bias is None:
+                bias = self._attention_bias_proximal(t_s).to(scores.device, scores.dtype)
+                self._proximal_bias_cache[cache_key] = bias
+            scores += bias
 
         if mask is not None:
             scores = scores.masked_fill(mask == 0, -1e4)
@@ -119,11 +150,9 @@ class MultiHeadAttention(torch.nn.Module):
 
         return output.transpose(2, 3).contiguous().view(b, d, t_t)
 
-    def _compute_relative_scores(self, query, length):
+    def _compute_relative_scores(self, scaled_query, length):
         rel_emb = self._get_relative_embeddings(self.emb_rel_k, length)
-        rel_logits = self._matmul_with_relative_keys(
-            query / math.sqrt(self.k_channels), rel_emb
-        )
+        rel_logits = self._matmul_with_relative_keys(scaled_query, rel_emb)
         return self._relative_position_to_absolute_position(rel_logits)
 
     def _apply_relative_values(self, p_attn, length):
@@ -210,25 +239,33 @@ class FFN(torch.nn.Module):
 
         self.activation = activation
 
-    def forward(self, x, x_mask):
-        x = self.conv_1(self.padding_fn(x * x_mask))
+    def forward(self, x, x_mask=None):
+        if x_mask is not None:
+            x = x * x_mask
+        x = self.conv_1(self.padding_fn(x))
         x = self._apply_activation(x)
-        x = self.conv_2(self.padding_fn(x * x_mask))
-        return x * x_mask
+        if x_mask is not None:
+            x = x * x_mask
+        x = self.conv_2(self.padding_fn(x))
+        return x * x_mask if x_mask is not None else x
 
     def _apply_activation(self, x):
         if self.activation == "gelu":
             return x * torch.sigmoid(1.702 * x)
-        return torch.relu(x)
+        return torch.nn.functional.relu(x, inplace=True)
 
     def _causal_padding(self, x):
-        pad_l, pad_r = self.conv_1.kernel_size[0] - 1, 0
+        pad_l = self.conv_1.kernel_size[0] - 1
+        if pad_l == 0:
+            return x
         return torch.nn.functional.pad(
-            x, convert_pad_shape([[0, 0], [0, 0], [pad_l, pad_r]])
+            x, convert_pad_shape([[0, 0], [0, 0], [pad_l, 0]])
         )
 
     def _same_padding(self, x):
         pad = (self.conv_1.kernel_size[0] - 1) // 2
+        if pad == 0:
+            return x
         return torch.nn.functional.pad(
             x, convert_pad_shape([[0, 0], [0, 0], [pad, pad]])
         )

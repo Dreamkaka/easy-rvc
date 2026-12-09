@@ -98,11 +98,15 @@ class SoundpadPlayer:
         self._cache = OrderedDict()
         self._cache_bytes = 0
         self._tracks = [None, None]
+        self._track_srs = [TARGET_SR, TARGET_SR]
         self._cursors = [0, 0]
         self._current_path: str | None = None
         self._playback_id = None
         self._app_source = None
         self._local_only = False
+        self._clip_gain: float = 1.0
+        self._fade_samples: list[int] = [0, 0]
+        self._fade_total: list[int] = [0, 0]
         self.volume: float = 0.85
         self.monitor_enabled: bool = True
 
@@ -142,7 +146,16 @@ class SoundpadPlayer:
         self._cache_put(cache_key, resampled)
         return resampled, base_audio
 
-    def play(self, file_path: str, output_sr=TARGET_SR, monitor_sr=None, playback_id=None, *, local_only=False) -> str:
+    def play(
+        self,
+        file_path: str,
+        output_sr=TARGET_SR,
+        monitor_sr=None,
+        playback_id=None,
+        *,
+        local_only=False,
+        clip_gain: float = 1.0,
+    ) -> str:
         norm = os.path.abspath(file_path)
         stat = os.stat(norm)
         key = (norm, stat.st_size, stat.st_mtime_ns)
@@ -158,11 +171,16 @@ class SoundpadPlayer:
                 monitor, base_audio = self._get_track(key, norm, monitor_sr, base_audio)
         elif output is None:
             _, base_audio = self._get_track(key, norm, TARGET_SR, base_audio)
+        gain = max(0.1, min(2.5, float(clip_gain)))
         with self._lock:
             prev_source, self._app_source = self._app_source, None
             self._local_only = local_only
+            self._clip_gain = gain
             self._tracks[:] = [output, monitor]
+            self._track_srs[:] = [int(output_sr or TARGET_SR), int(monitor_sr or TARGET_SR)]
             self._cursors[:] = [0, 0]
+            self._fade_samples[:] = [0, 0]
+            self._fade_total[:] = [0, 0]
             self._current_path = norm
             self._playback_id = playback_id
         if prev_source is not None:
@@ -194,14 +212,28 @@ class SoundpadPlayer:
         if source is not None:
             source.close()
 
-    def stop(self) -> None:
+    def stop(self, *, fade: bool = False) -> None:
+        source = None
         with self._lock:
             source, self._app_source = self._app_source, None
-            self._tracks[:] = [None, None]
-            self._cursors[:] = [0, 0]
-            self._local_only = False
-            self._current_path = None
-            self._playback_id = None
+            if fade and any(t is not None for t in self._tracks):
+                # Smooth ~35 ms fade-out scaled to each track's actual device sample rate.
+                for idx in (0, 1):
+                    if self._tracks[idx] is not None:
+                        ramp = max(64, int(self._track_srs[idx] * 0.035))
+                        self._fade_samples[idx] = ramp
+                        self._fade_total[idx] = ramp
+                self._current_path = None
+                self._playback_id = None
+            else:
+                self._tracks[:] = [None, None]
+                self._cursors[:] = [0, 0]
+                self._fade_samples[:] = [0, 0]
+                self._fade_total[:] = [0, 0]
+                self._local_only = False
+                self._clip_gain = 1.0
+                self._current_path = None
+                self._playback_id = None
         if source is not None:
             source.close()
 
@@ -241,17 +273,38 @@ class SoundpadPlayer:
             start = self._cursors[track]
             if start >= audio.size:
                 self._tracks[track] = None
+                self._fade_samples[track] = 0
                 return None
             end = start + num_frames
             chunk = audio[start:end]
             self._cursors[track] = end
             audible = self._local_only or not monitor or self.monitor_enabled
-            volume = self.volume
+            effective_vol = self.volume * self._clip_gain
+            fade_rem = self._fade_samples[track]
+            fade_tot = self._fade_total[track]
+            if fade_rem > 0:
+                used = min(chunk.size, fade_rem)
+                self._fade_samples[track] = fade_rem - used
+                if self._fade_samples[track] <= 0:
+                    self._tracks[track] = None
+                    self._cursors[track] = 0
 
         if not audible:
             return None
         out = np.zeros(num_frames, dtype=np.float32)
-        np.multiply(chunk, volume, out=out[: chunk.size])
+        if fade_rem > 0 and fade_tot > 0:
+            used = min(chunk.size, fade_rem)
+            if used > 0:
+                env = np.linspace(
+                    fade_rem / float(fade_tot),
+                    max(0, fade_rem - used) / float(fade_tot),
+                    used,
+                    endpoint=False,
+                    dtype=np.float32,
+                )
+                np.multiply(chunk[:used], env * effective_vol, out=out[:used])
+        else:
+            np.multiply(chunk, effective_vol, out=out[: chunk.size])
         return out
 
 

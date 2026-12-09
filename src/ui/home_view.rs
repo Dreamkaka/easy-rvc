@@ -11,12 +11,13 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use std::collections::BTreeSet;
 
 const ROOT_CATEGORY_KEY: &str = "__root__";
+const FAVORITES_CATEGORY_KEY: &str = "__favorites__";
 const MODELSCOPE_URL: &str =
     "https://modelscope.cn/models/aihobbyist/RVC_Model_Collection/files";
 const HUGGINGFACE_URL: &str =
@@ -131,18 +132,25 @@ impl EasyRvcApp {
                 has_root = true;
             }
         }
-        let show_categories = !categories.is_empty();
+        let has_favorites = self
+            .models
+            .iter()
+            .any(|m| self.config.is_favorite_model(&m.pth_path.to_string_lossy()));
+        let show_categories = !categories.is_empty() || has_favorites;
 
         let query = self.model_search_query.trim().to_lowercase();
         let active_cat = self.selected_model_category.as_deref();
 
-        let filtered_models: Vec<(usize, &VoiceModel)> = self
+        let mut filtered_models: Vec<(usize, &VoiceModel)> = self
             .models
             .iter()
             .enumerate()
             .filter(|(_, m)| {
                 let cat_ok = match active_cat {
                     None => true,
+                    Some(FAVORITES_CATEGORY_KEY) => {
+                        self.config.is_favorite_model(&m.pth_path.to_string_lossy())
+                    }
                     Some(ROOT_CATEGORY_KEY) => m.category().is_none(),
                     Some(target) => m.category() == Some(target),
                 };
@@ -152,6 +160,8 @@ impl EasyRvcApp {
                 query.is_empty() || m.display_name.to_lowercase().contains(&query)
             })
             .collect();
+        // Keep favorited voices pinned to the top while preserving original scan order within each group.
+        filtered_models.sort_by_key(|(_, m)| !self.config.is_favorite_model(&m.pth_path.to_string_lossy()));
 
         let pad_x = if compact_card { 14.0 } else { 22.0 };
         let pad_top = if compact_card { 14.0 } else { 18.0 };
@@ -170,6 +180,7 @@ impl EasyRvcApp {
             .items_center()
             .justify_between()
             .gap(px(12.0))
+            .flex_wrap()
             .child(
                 h_flex()
                     .items_center()
@@ -189,10 +200,12 @@ impl EasyRvcApp {
                         if filtered_models.len() == self.models.len() {
                             if s.is_zh() {
                                 format!("{} 个模型", self.models.len())
+                            } else if s.is_ja() {
+                                format!("{} 件", self.models.len())
                             } else {
                                 format!("{} models", self.models.len())
                             }
-                        } else if s.is_zh() {
+                        } else if s.is_zh() || s.is_ja() {
                             format!("{} / {}", filtered_models.len(), self.models.len())
                         } else {
                             format!("{} of {}", filtered_models.len(), self.models.len())
@@ -250,6 +263,17 @@ impl EasyRvcApp {
                                 }),
                             ))
                     }))
+                    .child(action_button(
+                        "home-import-models",
+                        sp,
+                        ActionTone::Soft,
+                        Some(IconName::Plus),
+                        s.t("导入模型", "Import"),
+                        true,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_import_models_dialog(window, cx);
+                        }),
+                    ))
                     .child(action_button(
                         "home-open-models-dir",
                         sp,
@@ -326,12 +350,12 @@ impl EasyRvcApp {
             } else {
                 (
                     StatusTone::Notice,
-                    s.t("缺少虚拟声卡", "VB-CABLE Missing"),
+                    s.t("缺少 VB-CABLE", "VB-CABLE Missing"),
                     s.t(
-                        "尚未安装 VB-CABLE 虚拟声卡，无法将变声后的声音输出到虚拟麦克风。",
+                        "尚未安装虚拟麦克风驱动（VB-CABLE），无法将变声后的声音输出到虚拟麦克风。",
                         "VB-CABLE is not installed yet, so voice cannot be routed to the virtual microphone.",
                     ),
-                    s.t("安装虚拟声卡", "Install VB-CABLE"),
+                    s.t("安装 VB-CABLE", "Install VB-CABLE"),
                     SettingsSection::Microphone,
                 )
             };
@@ -410,6 +434,27 @@ impl EasyRvcApp {
                             cx.notify();
                         }),
                     ));
+
+                    if has_favorites {
+                        let fav_active = active_cat == Some(FAVORITES_CATEGORY_KEY);
+                        chips = chips.child(action_button(
+                            "cat-filter-favorites",
+                            sp,
+                            if fav_active {
+                                ActionTone::Selected
+                            } else {
+                                ActionTone::Soft
+                            },
+                            Some(IconName::StarFill),
+                            s.t("收藏", "Favorites"),
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.selected_model_category =
+                                    Some(FAVORITES_CATEGORY_KEY.to_string());
+                                cx.notify();
+                            }),
+                        ));
+                    }
 
                     for (ci, cat) in categories.iter().enumerate() {
                         let is_active = active_cat == Some(cat.as_str());
@@ -491,14 +536,29 @@ impl EasyRvcApp {
                         .text_size(px(12.0))
                         .text_color(sp.text_muted)
                         .child(s.t(
-                            "1. 下载 RVC 声音模型（若是 .zip 压缩包请先解压） →  2. 把 .pth 文件放入模型目录 →  3. 点右上角「刷新」",
-                            "1. Download RVC voice models (unzip .zip archives first)  →  2. Put .pth files in the folder  →  3. Click Refresh",
+                            "直接将 .pth / .zip 模型包拖到此窗口，或点击下方按钮导入 / 下载模型。",
+                            "Drag & drop .pth / .zip model files onto this window, or click below to import or download.",
                         )),
                 )
                 .child(
                     h_flex().gap(px(8.0)).flex_wrap().justify_center()
                         .child(pill_button(
-                            "home-open-models-empty", sp, PillTone::Accent, Some(IconName::FolderOpen),
+                            "home-empty-import-models", sp, PillTone::Accent, Some(IconName::Plus),
+                            s.t("导入模型 (.pth / .zip)", "Import Models (.pth / .zip)"), false,
+                            cx.listener(|this, _, window, cx| this.open_import_models_dialog(window, cx)),
+                        ))
+                        .child(action_button(
+                            "home-link-modelscope", sp, ActionTone::Soft, Some(IconName::ExternalLink),
+                            s.t("获取首个音色（魔搭国内直连）", "Get First Voice (ModelScope)"), false,
+                            cx.listener(|this, _, _, _| this.open_external_link(MODELSCOPE_URL)),
+                        ))
+                        .child(action_button(
+                            "home-link-huggingface", sp, ActionTone::Soft, Some(IconName::ExternalLink),
+                            s.t("HuggingFace 模型库", "HuggingFace Models"), false,
+                            cx.listener(|this, _, _, _| this.open_external_link(HUGGINGFACE_URL)),
+                        ))
+                        .child(action_button(
+                            "home-open-models-empty", sp, ActionTone::Soft, Some(IconName::FolderOpen),
                             s.t("打开模型目录", "Open Models Folder"), false,
                             cx.listener(|this, _, _, _| this.open_models_folder()),
                         ))
@@ -508,14 +568,16 @@ impl EasyRvcApp {
                             cx.listener(|this, _, window, cx| this.pick_models_folder(window, cx)),
                         ))
                         .child(action_button(
-                            "home-link-modelscope", sp, ActionTone::Soft, Some(IconName::ExternalLink),
-                            s.t("魔搭模型库（国内直连）", "ModelScope Models"), false,
-                            cx.listener(|this, _, _, _| this.open_external_link(MODELSCOPE_URL)),
-                        ))
-                        .child(action_button(
-                            "home-link-huggingface", sp, ActionTone::Soft, Some(IconName::ExternalLink),
-                            s.t("HuggingFace 模型库", "HuggingFace Models"), false,
-                            cx.listener(|this, _, _, _| this.open_external_link(HUGGINGFACE_URL)),
+                            "home-empty-mic-test", sp,
+                            if self.mic_test_snap.active { ActionTone::Selected } else { ActionTone::Soft },
+                            Some(IconName::Mic),
+                            if self.mic_test_snap.active {
+                                s.t("停止试麦", "Stop Mic Test")
+                            } else {
+                                s.t("本机试麦（回放原声）", "Test Mic (Raw Voice)")
+                            },
+                            false,
+                            cx.listener(|this, _, _, cx| this.toggle_mic_test(cx)),
                         )),
                 )
                 .into_any_element()
@@ -590,6 +652,7 @@ impl EasyRvcApp {
         };
 
         v_flex()
+            .id("model-library-drop-zone")
             .flex_1()
             .min_w_0()
             .h_full()
@@ -597,6 +660,9 @@ impl EasyRvcApp {
             .px(px(pad_x))
             .pt(px(pad_top))
             .gap(px(12.0))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.import_model_paths(paths.paths().to_vec(), window, cx);
+            }))
             .child(header)
             .children(setup_reminder)
             .children(search_bar)
@@ -614,6 +680,7 @@ impl EasyRvcApp {
     ) -> impl IntoElement {
         let pth_str = m.pth_path.to_string_lossy().to_string();
         let is_selected = pth_str == selected_path;
+        let is_fav = self.config.is_favorite_model(&pth_str);
         let saved_pitch = self.config.pitch_for_model(Some(&pth_str));
         let pitch_str = if saved_pitch > 0 {
             format!("+{saved_pitch} st")
@@ -638,11 +705,13 @@ impl EasyRvcApp {
         };
 
         let pth_click = pth_str.clone();
+        let pth_fav = pth_str.clone();
         let pth_key = pth_str;
         let mut card = v_flex()
             .id(("model-card", idx))
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .p(px(12.0))
             .rounded(px(11.0))
             .bg(bg)
@@ -709,7 +778,7 @@ impl EasyRvcApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
+                                .truncate()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if is_selected {
@@ -721,24 +790,61 @@ impl EasyRvcApp {
                         ),
                 )
                 .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
+                    h_flex()
                         .flex_shrink_0()
-                        .bg(if is_selected {
-                            sp.layer_2
-                        } else {
-                            sp.control_bg
-                        })
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_selected {
-                            sp.accent_text
-                        } else {
-                            sp.text_secondary
-                        })
-                        .child(pitch_str),
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id(("model-card-fav", idx))
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(sp.control_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_favorite_model(pth_fav.clone(), cx);
+                                }))
+                                .child(
+                                    Icon::new(if is_fav {
+                                        IconName::StarFill
+                                    } else {
+                                        IconName::Star
+                                    })
+                                    .size(px(12.5))
+                                    .text_color(if is_fav {
+                                        sp.notice
+                                    } else {
+                                        sp.text_muted
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .flex_shrink_0()
+                                .bg(if is_selected {
+                                    sp.layer_2
+                                } else {
+                                    sp.control_bg
+                                })
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_selected {
+                                    sp.accent_text
+                                } else {
+                                    sp.text_secondary
+                                })
+                                .child(pitch_str),
+                        ),
                 ),
         )
         .child(
@@ -751,7 +857,7 @@ impl EasyRvcApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
+                        .truncate()
                         .text_size(px(12.0))
                         .text_color(if is_selected {
                             sp.text_secondary
@@ -800,6 +906,7 @@ impl EasyRvcApp {
     ) -> impl IntoElement {
         let pth_str = m.pth_path.to_string_lossy().to_string();
         let is_selected = pth_str == selected_path;
+        let is_fav = self.config.is_favorite_model(&pth_str);
         let saved_pitch = self.config.pitch_for_model(Some(&pth_str));
         let pitch_str = if saved_pitch > 0 {
             format!("+{saved_pitch} st")
@@ -823,11 +930,13 @@ impl EasyRvcApp {
         };
 
         let pth_click = pth_str.clone();
+        let pth_fav = pth_str.clone();
         let pth_key = pth_str;
         let mut row = h_flex()
             .id(("model-row", idx))
             .w_full()
             .h(px(42.0))
+            .overflow_hidden()
             .px(px(12.0))
             .rounded(px(9.0))
             .items_center()
@@ -882,7 +991,7 @@ impl EasyRvcApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
+                        .truncate()
                         .text_size(px(14.0))
                         .font_weight(if is_selected {
                             FontWeight::SEMIBOLD
@@ -898,6 +1007,9 @@ impl EasyRvcApp {
                 )
                 .child(
                     div()
+                        .max_w(px(220.0))
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(12.0))
                         .text_color(if is_selected {
                             sp.text_secondary
@@ -912,6 +1024,37 @@ impl EasyRvcApp {
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(6.0))
+                .child(
+                    div()
+                        .id(("model-row-fav", idx))
+                        .size(px(24.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(sp.control_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_favorite_model(pth_fav.clone(), cx);
+                        }))
+                        .child(
+                            Icon::new(if is_fav {
+                                IconName::StarFill
+                            } else {
+                                IconName::Star
+                            })
+                            .size(px(13.0))
+                            .text_color(if is_fav {
+                                sp.notice
+                            } else {
+                                sp.text_muted
+                            }),
+                        ),
+                )
                 .children(m.index_path.is_some().then(|| {
                     div()
                         .px(px(5.5))

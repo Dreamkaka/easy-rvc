@@ -70,7 +70,7 @@ class WaveNet(torch.nn.Module):
                 )
             )
 
-    def forward(self, x, x_mask, g=None):
+    def forward(self, x, x_mask=None, g=None):
         output = torch.zeros_like(x)
 
         # Apply conditional layer if global conditioning is provided
@@ -95,12 +95,14 @@ class WaveNet(torch.nn.Module):
             res_skip_acts = self.res_skip_layers[i](acts)
             if i < self.n_layers - 1:
                 res_acts = res_skip_acts[:, : self.hidden_channels, :]
-                x = (x + res_acts) * x_mask
-                output = output + res_skip_acts[:, self.hidden_channels :, :]
+                x = x + res_acts
+                if x_mask is not None:
+                    x = x * x_mask
+                output.add_(res_skip_acts[:, self.hidden_channels :, :])
             else:
-                output = output + res_skip_acts
+                output.add_(res_skip_acts)
 
-        return output * x_mask
+        return output * x_mask if x_mask is not None else output
 
     def remove_weight_norm(self):
         if self.gin_channels:

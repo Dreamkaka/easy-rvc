@@ -3,6 +3,7 @@ use crate::config::SoundpadOutput;
 use crate::engine_bridge::{EngineTelemetry, ModelLoadState};
 use crate::i18n::Strings;
 use std::path::Path;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -51,6 +52,7 @@ pub struct BannerNotice {
     pub message: String,
     pub is_error: bool,
     pub action: Option<BannerAction>,
+    pub created_at: Instant,
 }
 
 impl BannerNotice {
@@ -59,6 +61,7 @@ impl BannerNotice {
             message: message.into(),
             is_error: false,
             action: None,
+            created_at: Instant::now(),
         }
     }
 
@@ -67,6 +70,7 @@ impl BannerNotice {
             message: message.into(),
             is_error: true,
             action: None,
+            created_at: Instant::now(),
         }
     }
 
@@ -75,6 +79,7 @@ impl BannerNotice {
             message: message.into(),
             is_error: true,
             action: Some(action),
+            created_at: Instant::now(),
         }
     }
 }

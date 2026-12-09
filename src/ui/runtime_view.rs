@@ -27,11 +27,19 @@ impl EasyRvcApp {
             .recommended
             .map(|b| b.required_gib())
             .unwrap_or(10);
-        let space = match (s.is_zh(), self.runtime_free_gib) {
-            (true, Some(free)) => format!("可用 {free} GiB / 建议预留 {needed} GiB"),
-            (false, Some(free)) => format!("{free} GiB free / {needed} GiB recommended"),
-            (true, None) => format!("建议预留 {needed} GiB"),
-            (false, None) => format!("{needed} GiB recommended"),
+        let space = match (s.lang, self.runtime_free_gib) {
+            (crate::i18n::ActiveLang::ZhCn, Some(free)) => {
+                format!("可用 {free} GiB / 建议预留 {needed} GiB")
+            }
+            (crate::i18n::ActiveLang::JaJp, Some(free)) => {
+                format!("空き {free} GiB / 推奨 {needed} GiB")
+            }
+            (crate::i18n::ActiveLang::EnUs, Some(free)) => {
+                format!("{free} GiB free / {needed} GiB recommended")
+            }
+            (crate::i18n::ActiveLang::ZhCn, None) => format!("建议预留 {needed} GiB"),
+            (crate::i18n::ActiveLang::JaJp, None) => format!("推奨空き容量 {needed} GiB"),
+            (crate::i18n::ActiveLang::EnUs, None) => format!("{needed} GiB recommended"),
         };
         let full_path = self.runtime_root.display().to_string();
         let display_path = truncate_display_path(&self.runtime_root, 2);
@@ -65,11 +73,14 @@ impl EasyRvcApp {
             .child(
                 div()
                     .id(("runtime-path-display", slot))
+                    .w_full()
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(7.0))
                     .bg(sp.control_bg)
                     .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
                     .text_size(px(12.0))
                     .text_color(sp.text_primary)
                     .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
@@ -86,6 +97,7 @@ impl EasyRvcApp {
     pub(super) fn render_runtime_activity(
         &self,
         slot: usize,
+        header_title: Option<&'static str>,
         s: Strings,
         sp: Spectrum,
         cx: &mut Context<Self>,
@@ -128,6 +140,11 @@ impl EasyRvcApp {
                     "已识别显卡：{}，推荐安装原生 ROCm 7 ({gfx})",
                     self.gpu_plan.primary_gpu
                 )
+            } else if s.is_ja() {
+                format!(
+                    "検出した GPU：{}（推奨：ネイティブ ROCm 7 / {gfx}）",
+                    self.gpu_plan.primary_gpu
+                )
             } else {
                 format!(
                     "Detected GPU: {}, recommended Native ROCm 7 ({gfx})",
@@ -139,19 +156,30 @@ impl EasyRvcApp {
                 format!(
                     "已识别显卡：{}，推荐安装 {}",
                     self.gpu_plan.primary_gpu,
-                    rec.short_label()
+                    rec.label(s)
+                )
+            } else if s.is_ja() {
+                format!(
+                    "検出した GPU：{}（推奨：{}）",
+                    self.gpu_plan.primary_gpu,
+                    rec.label(s)
                 )
             } else {
                 format!(
                     "Detected GPU: {}, recommended {}",
                     self.gpu_plan.primary_gpu,
-                    rec.short_label_en()
+                    rec.label(s)
                 )
             })
         } else {
             Some(if s.is_zh() {
                 format!(
                     "当前显卡（{}）不支持自动安装实时变声依赖；若本地已有兼容环境可点重新扫描，本机音效板试听不受影响。",
+                    self.gpu_plan.primary_gpu
+                )
+            } else if s.is_ja() {
+                format!(
+                    "この GPU（{}）は自動セットアップ非対応です。既存の互換環境があれば再スキャンできます。ローカル効果音プレビューはそのまま利用可能です。",
                     self.gpu_plan.primary_gpu
                 )
             } else {
@@ -163,7 +191,7 @@ impl EasyRvcApp {
         };
 
         let progress_text = if probing || installing {
-            let label = phase.label(s.is_zh());
+            let label = phase.label(s);
             let elapsed = self.runtime_setup.elapsed_secs;
             if elapsed > 0 {
                 Some(format!("{label} ({}:{:02})", elapsed / 60, elapsed % 60))
@@ -196,6 +224,12 @@ impl EasyRvcApp {
                 } else {
                     format!("准备扫描 {total} 个本地磁盘…")
                 }
+            } else if s.is_ja() {
+                if idx > 0 {
+                    format!("ドライブ {idx}/{total} · {dirs} フォルダを検索済み")
+                } else {
+                    format!("{total} 台のローカルドライブを検索準備中…")
+                }
             } else if idx > 0 {
                 format!("Drive {idx}/{total} · {dirs} folders scanned")
             } else {
@@ -227,6 +261,8 @@ impl EasyRvcApp {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_start()
                                 .text_color(sp.text_muted)
                                 .child(current)
                         })),
@@ -236,8 +272,8 @@ impl EasyRvcApp {
                         .text_size(px(12.0))
                         .text_color(sp.text_muted)
                         .child(s.t(
-                            "如果电脑之前没装过 Python / PyTorch，可直接点击右上角「跳过扫描」立即安装。",
-                            "Never installed Python / PyTorch before? Click Skip Scan to install directly.",
+                            "如果电脑之前没装过 Python / PyTorch，可直接点击右上角「跳过查找」，然后手动点击安装。",
+                            "Never installed Python / PyTorch before? Click Skip Search, then start installation manually.",
                         )),
                 )
         });
@@ -250,7 +286,7 @@ impl EasyRvcApp {
 
         v_flex()
             .w_full()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 h_flex()
                     .w_full()
@@ -260,25 +296,36 @@ impl EasyRvcApp {
                     .flex_wrap()
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap(px(8.0))
                             .flex_wrap()
-                            .child(status_badge(sp, tone, true, status))
-                            .children(progress_text.map(|text| {
+                            .children(header_title.map(|title| {
                                 div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sp.text_primary)
+                                    .child(title)
+                            }))
+                            .child(status_badge(sp, tone, true, status))
+                            .children((header_title.is_none()).then(|| progress_text.clone()).flatten().map(|text| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(12.0))
                                     .text_color(sp.text_secondary)
                                     .child(text)
                             })),
                     )
                     .children((probing || installing).then(|| {
-                        action_button(
+                        div().flex_shrink_0().child(action_button(
                             ("cancel-runtime-setup", slot),
                             sp,
                             ActionTone::Soft,
                             None,
                             if probing {
-                                s.t("跳过扫描", "Skip Scan")
+                                s.t("跳过查找", "Skip Search")
                             } else {
                                 s.t("取消安装", "Cancel Installation")
                             },
@@ -290,32 +337,47 @@ impl EasyRvcApp {
                                     this.cancel_runtime_install(cx);
                                 }
                             }),
-                        )
+                        ))
                     })),
             )
+            .children(header_title.and(progress_text).map(|text| {
+                div()
+                    .w_full()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_secondary)
+                    .child(text)
+            }))
             .children(scan_progress_bar)
             .children(live_detail.map(|detail| {
                 div()
                     .w_full()
-                    .overflow_hidden()
+                    .truncate()
                     .text_size(px(12.0))
                     .text_color(sp.text_muted)
                     .child(detail)
             }))
-            .children(needs_install.then(|| {
+            .children((needs_install && self.gpu_plan.recommended.is_some()).then(|| {
+                let msg = if self.runtime_setup.scan_skipped {
+                    s.t(
+                        "已跳过本地查找。可直接点击下方按钮安装推理依赖，或点击「重新扫描」继续搜索本机环境。",
+                        "Local search skipped. Click below to install dependencies, or click Rescan to search again.",
+                    )
+                } else {
+                    s.t(
+                        "已检测本地常见目录（含 uv）并完成全盘扫描，未找到可用的 CUDA / ROCm PyTorch 依赖，请点击下方按钮安装。",
+                        "Checked common local directories (including uv) and scanned local drives, but no usable CUDA / ROCm PyTorch runtime was found. Click below to install dependencies.",
+                    )
+                };
                 div()
                     .text_size(px(12.0))
                     .text_color(sp.text_primary)
-                    .child(s.t(
-                        "已检测本地常见目录（含 uv）并完成全盘扫描，未找到可用的 CUDA / ROCm PyTorch 依赖，请点击下方按钮安装。",
-                        "Checked common local directories (including uv) and scanned local drives, but no usable CUDA / ROCm PyTorch runtime was found. Click below to install dependencies.",
-                    ))
+                    .child(msg)
             }))
             .children((phase == SetupPhase::Cancelled && !self.runtime_ready).then(|| {
                 div()
                     .text_size(px(12.0))
                     .text_color(sp.text_secondary)
-                    .child(phase.label(s.is_zh()))
+                    .child(phase.label(s))
             }))
             .children(gpu_hint.map(|hint| {
                 div()
@@ -393,12 +455,30 @@ impl EasyRvcApp {
         surface_card(sp)
             .gap(px(12.0))
             .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(sp.text_primary)
-                    .child(s.t("变声运行环境", "Voice Runtime")),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(sp.text_primary)
+                            .child(s.t("变声运行环境", "Voice Runtime")),
+                    )
+                    .child(action_button(
+                        "runtime-copy-diagnostics",
+                        sp,
+                        ActionTone::Soft,
+                        Some(IconName::Copy),
+                        s.t("复制诊断信息", "Copy Diagnostics"),
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.copy_diagnostics_report(cx);
+                        }),
+                    )),
             )
-            .child(self.render_runtime_activity(0, s, sp, cx))
+            .child(self.render_runtime_activity(0, None, s, sp, cx))
     }
 }

@@ -70,6 +70,26 @@ impl EasyRvcApp {
         }
     }
 
+    pub fn start_local_voice_preview(&mut self, cx: &mut Context<Self>) {
+        if self.enabled {
+            self.toggle_master_switch(cx);
+            return;
+        }
+        self.start_audio_pipeline_inner(true, false, None, cx);
+    }
+
+    /// Restarts the currently running voice pipeline while preserving driverless local preview mode.
+    pub(super) fn restart_active_voice(&mut self, cx: &mut Context<Self>) {
+        if !self.enabled {
+            return;
+        }
+        if self.preview_only {
+            self.start_audio_pipeline_inner(true, false, None, cx);
+        } else {
+            self.start_voice_pipeline(true, cx);
+        }
+    }
+
     pub(super) fn start_voice_pipeline(&mut self, enable_rvc: bool, cx: &mut Context<Self>) -> bool {
         let playback = self
             .pending_audio_start
@@ -90,6 +110,20 @@ impl EasyRvcApp {
     fn start_audio_pipeline(
         &mut self,
         enable_rvc: bool,
+        playback: Option<SoundpadPlayback>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let use_virtual_output = enable_rvc
+            || playback
+                .as_ref()
+                .is_some_and(|playback| playback.output.sends_to_mic());
+        self.start_audio_pipeline_inner(enable_rvc, use_virtual_output, playback, cx)
+    }
+
+    fn start_audio_pipeline_inner(
+        &mut self,
+        enable_rvc: bool,
+        use_virtual_output: bool,
         playback: Option<SoundpadPlayback>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -133,10 +167,7 @@ impl EasyRvcApp {
         }
         self.audio_env = inspect_audio_environment();
 
-        let use_virtual_output = enable_rvc
-            || playback
-                .as_ref()
-                .is_some_and(|playback| playback.output.sends_to_mic());
+        let preview_only = enable_rvc && !use_virtual_output;
         let vb_render = self
             .audio_env
             .vbcable_render
@@ -150,7 +181,7 @@ impl EasyRvcApp {
         if use_virtual_output && vb_render.is_none() {
             self.banner_notice = Some(BannerNotice::error_with_action(
                 s.t(
-                    "请先安装虚拟声卡（VB-CABLE），才能将声音发送到虚拟麦克风。",
+                    "请先安装虚拟麦克风驱动（VB-CABLE），才能将声音发送到虚拟麦克风。",
                     "Install VB-CABLE first to route audio to the virtual microphone.",
                 ),
                 BannerAction::OpenSettings(SettingsSection::Microphone),
@@ -161,7 +192,7 @@ impl EasyRvcApp {
         if use_virtual_output && vb_capture.is_none() {
             self.banner_notice = Some(BannerNotice::error_with_action(
                 s.t(
-                    "未检测到虚拟麦克风 (CABLE Output)，请检查虚拟声卡状态。",
+                    "未检测到虚拟麦克风 (CABLE Output)，请检查 VB-CABLE 驱动状态。",
                     "CABLE Output not found. Check virtual audio driver settings.",
                 ),
                 BannerAction::OpenSettings(SettingsSection::Microphone),
@@ -219,6 +250,14 @@ impl EasyRvcApp {
             .audio_env
             .default_physical_speaker()
             .map(|d| d.name.clone());
+        if preview_only && monitor_dev.is_none() {
+            self.banner_notice = Some(BannerNotice::error(s.t(
+                "未找到可用的本机耳机或扬声器，无法进行本机试听。",
+                "No headphones or speakers detected for local voice preview.",
+            )));
+            cx.notify();
+            return false;
+        }
 
         let (model_path, index_path) = if enable_rvc {
             if let Some(m) = self.selected_model() {
@@ -246,11 +285,11 @@ impl EasyRvcApp {
             monitor_device: monitor_dev,
             pitch: self.current_pitch(),
             f0_method: self.config.f0_method.as_str().to_string(),
-            index_rate: self.config.index_rate,
+            index_rate: self.current_index_rate(),
             latency_mode: self.config.latency_mode.as_str().to_string(),
             threshold_db: self.config.threshold_db,
             vad_enabled: self.config.vad_enabled,
-            monitor_enabled: self.config.monitor_enabled,
+            monitor_enabled: preview_only || self.config.monitor_enabled,
             voice_enabled: enable_rvc,
             sfx_volume: self.config.sfx_volume,
             sfx_monitor: self.config.sfx_monitor,
@@ -303,6 +342,7 @@ impl EasyRvcApp {
         });
         self.standalone_soundpad_mic = use_virtual_output;
         self.enabled = enable_rvc;
+        self.preview_only = preview_only;
         self.bump_app_audio_generation();
         cx.notify();
         true
@@ -326,7 +366,8 @@ impl EasyRvcApp {
                 .audio_env
                 .default_physical_speaker()
                 .map(|d| d.id.clone());
-            self.local_sfx.set_volume(self.config.sfx_volume);
+            let clip_gain = self.config.clip_volume_for(path);
+            self.local_sfx.set_volume(self.config.sfx_volume * clip_gain);
             self.local_sfx.play(path.to_owned(), speaker_id);
             self.local_sfx_snap = self.local_sfx.snapshot();
             cx.notify();
@@ -364,16 +405,18 @@ impl EasyRvcApp {
     }
 
     pub fn play_soundpad_app(&mut self, app: AudioApp, cx: &mut Context<Self>) {
-        // Picking an app while in Speakers-only mode would do nothing audible unless we route it to mic.
-        let target_output = if self.soundpad_output == SoundpadOutput::Speakers {
-            self.soundpad_output = SoundpadOutput::SpeakersAndMic;
-            self.config.soundpad_output = SoundpadOutput::SpeakersAndMic;
-            self.config.save();
-            SoundpadOutput::SpeakersAndMic
-        } else {
-            self.soundpad_output
-        };
-        self.play_soundpad_app_to(app, target_output, cx);
+        // Respect the user's explicit output mode: never silently rewrite Speakers-only into
+        // mic-broadcasting mode when clicking an application.
+        if self.soundpad_output == SoundpadOutput::Speakers {
+            let s = self.strings();
+            self.banner_notice = Some(BannerNotice::error(s.t(
+                "当前为「仅扬声器」模式，应用本身已有本机声音；如需把该应用声音发给队友，请先将上方播放去向切换为「扬声器和麦克风」或「仅麦克风」。",
+                "Currently in Speakers Only mode. To route this app's audio to teammates, switch Play to above to Speakers & Mic or Mic Only first.",
+            )));
+            cx.notify();
+            return;
+        }
+        self.play_soundpad_app_to(app, self.soundpad_output, cx);
     }
 
     pub fn play_soundpad_app_to(
@@ -508,8 +551,13 @@ impl EasyRvcApp {
         let output = playback.output;
         let result = match playback.source {
             SoundpadSource::File(path) => {
-                self.engine
-                    .play_sfx(&path, !output.sends_to_mic(), output.plays_locally())
+                let clip_gain = self.config.clip_volume_for(&path);
+                self.engine.play_sfx(
+                    &path,
+                    !output.sends_to_mic(),
+                    output.plays_locally(),
+                    clip_gain,
+                )
             }
             SoundpadSource::App(app) => self.connect_soundpad_app(app, output),
         };
@@ -713,6 +761,7 @@ impl EasyRvcApp {
     }
 
     pub fn cleanup_audio_and_restore_mic(&mut self) -> Result<(), String> {
+        self.preview_only = false;
         self.pending_audio_start = None;
         self.pending_soundpad_cleanup = None;
         let had_app = self.soundpad_app.take().is_some();

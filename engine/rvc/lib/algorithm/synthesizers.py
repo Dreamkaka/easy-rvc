@@ -138,6 +138,7 @@ class Synthesizer(torch.nn.Module):
         rate: Optional[torch.Tensor] = None,
         skip_head: Optional[int] = None,
         decoder_fp16: bool = False,
+        unpadded: bool = False,
     ):
         """
         Inference of the model.
@@ -151,7 +152,7 @@ class Synthesizer(torch.nn.Module):
             rate (torch.Tensor, optional): Rate for time-stretching.
         """
         latent, nsff0, g, x_mask, z, z_p, m_p, logs_p = self.infer_latent(
-            phone, phone_lengths, pitch, nsff0, sid, rate, skip_head
+            phone, phone_lengths, pitch, nsff0, sid, rate, skip_head, unpadded=unpadded
         )
         with torch.autocast(
             device_type=z.device.type,
@@ -170,11 +171,14 @@ class Synthesizer(torch.nn.Module):
         sid: torch.Tensor = None,
         rate: Optional[torch.Tensor] = None,
         skip_head: Optional[int] = None,
+        unpadded: bool = False,
     ):
         """Prepare decoder inputs separately for hybrid Torch/ONNX inference."""
         g = self.emb_g(sid).unsqueeze(-1) if self.emb_g.embedding_dim else None
-        m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
-        z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
+        m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths, unpadded=unpadded)
+        z_p = m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666
+        if x_mask is not None:
+            z_p = z_p * x_mask
 
         if skip_head is not None:
             head = skip_head
@@ -183,9 +187,12 @@ class Synthesizer(torch.nn.Module):
         else:
             head = 0
         if skip_head is not None or rate is not None:
-            z_p, x_mask = z_p[:, :, head:], x_mask[:, :, head:]
+            z_p = z_p[:, :, head:]
+            if x_mask is not None:
+                x_mask = x_mask[:, :, head:]
             if self.use_f0 and nsff0 is not None:
                 nsff0 = nsff0[:, head:]
 
         z = self.flow(z_p, x_mask, g=g)
-        return z * x_mask, nsff0, g, x_mask, z, z_p, m_p, logs_p
+        latent = z * x_mask if x_mask is not None else z
+        return latent, nsff0, g, x_mask, z, z_p, m_p, logs_p

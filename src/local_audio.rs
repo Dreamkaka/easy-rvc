@@ -36,7 +36,7 @@ impl LocalSfxPlayer {
 
     pub fn set_volume(&self, volume: f32) {
         self.volume_bits
-            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            .store(volume.clamp(0.0, 2.5).to_bits(), Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
@@ -429,12 +429,19 @@ mod win_impl {
                     let dst_ptr = render_client
                         .GetBuffer(frames_to_write as u32)
                         .map_err(|e| format!("写入播放缓冲失败：{e}"))?;
-                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 2.5);
                     let sample_count = frames_to_write * channels as usize;
                     let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut f32, sample_count);
                     let src = &pcm_queue[read_offset..read_offset + sample_count];
                     for (out_s, &in_s) in dst.iter_mut().zip(src.iter()) {
-                        *out_s = (in_s * vol).clamp(-1.0, 1.0);
+                        let s = in_s * vol;
+                        let a = s.abs();
+                        *out_s = if a <= 0.95 {
+                            s
+                        } else {
+                            let excess = a - 0.95;
+                            (0.95 + excess / (1.0 + 20.0 * excess)).copysign(s).clamp(-1.0, 1.0)
+                        };
                     }
                     render_client
                         .ReleaseBuffer(frames_to_write as u32, 0)

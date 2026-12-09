@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Context, Div, FontWeight, InteractiveElement, KeyDownEvent, ParentElement, Role,
+    Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Role,
     StatefulInteractiveElement, Styled, div, px,
 };
 
@@ -21,6 +21,7 @@ impl EasyRvcApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let vb_ok = self.audio_env.has_vbcable();
+        let vb_unavailable = self.audio_env.vbcable_installed_but_unavailable();
         let mics = self.audio_env.physical_mics();
         let preferred = self.config.preferred_input_device.clone();
         let resolved_auto_name = self
@@ -36,7 +37,19 @@ impl EasyRvcApp {
             .vbcable_capture
             .as_ref()
             .map(|d| d.name.clone())
-            .unwrap_or_else(|| s.t("尚未安装 VB-CABLE", "VB-CABLE not installed").into());
+            .unwrap_or_else(|| {
+                if vb_unavailable {
+                    s.t("VB-CABLE 已安装但当前不可用", "VB-CABLE Installed (Inactive)").into()
+                } else {
+                    s.t("尚未安装 VB-CABLE", "VB-CABLE not installed").into()
+                }
+            });
+        let virtual_mic_hint = self
+            .audio_env
+            .vbcable_capture
+            .as_ref()
+            .map(|d| d.name.as_str())
+            .unwrap_or("CABLE Output");
 
         let testing = self.mic_test_snap.active;
         let live_db = if self.telemetry.running {
@@ -50,6 +63,7 @@ impl EasyRvcApp {
         // Build unified mic choices: Auto + detected physical mics
         let auto_label = match &resolved_auto_name {
             Some(name) if s.is_zh() => format!("自动跟随系统默认麦克风（当前：{name}）"),
+            Some(name) if s.is_ja() => format!("Windows の既定マイクに自動追従（現在：{name}）"),
             Some(name) => format!("Auto-follow System Default (Active: {name})"),
             None => s
                 .t("自动跟随系统默认麦克风", "Auto-follow System Default")
@@ -141,7 +155,7 @@ impl EasyRvcApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
+                                .truncate()
                                 .text_size(px(12.0))
                                 .font_weight(if is_active {
                                     FontWeight::SEMIBOLD
@@ -180,7 +194,7 @@ impl EasyRvcApp {
                                     .text_size(px(16.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(sp.text_primary)
-                                    .child(s.t("麦克风与虚拟声卡", "Microphone & Virtual Audio")),
+                                    .child(s.t("麦克风与 VB-CABLE", "Microphone & VB-CABLE")),
                             )
                             .child(status_badge(
                                 sp,
@@ -192,6 +206,8 @@ impl EasyRvcApp {
                                 true,
                                 if vb_ok {
                                     s.t("虚拟输出（VB-CABLE）已就绪", "Virtual Output Ready")
+                                } else if vb_unavailable {
+                                    s.t("VB-CABLE 已安装但未启用", "VB-CABLE Installed · Inactive")
                                 } else {
                                     s.t("尚未安装 VB-CABLE", "VB-CABLE Not Installed")
                                 },
@@ -202,29 +218,33 @@ impl EasyRvcApp {
                             .flex_shrink_0()
                             .items_center()
                             .gap(px(8.0))
-                            .child(pill_button(
-                                "btn-test-microphone",
-                                sp,
-                                if testing {
-                                    PillTone::Negative
-                                } else {
-                                    PillTone::Accent
-                                },
-                                Some(if testing {
-                                    IconName::Square
-                                } else {
-                                    IconName::Mic
-                                }),
-                                if testing {
-                                    s.t("停止测试", "Stop Test")
-                                } else {
-                                    s.t("测试麦克风", "Test Microphone")
-                                },
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_mic_test(cx);
-                                }),
-                            ))
+                            .child(if testing {
+                                pill_button(
+                                    "btn-test-microphone",
+                                    sp,
+                                    PillTone::Negative,
+                                    Some(IconName::Square),
+                                    s.t("停止测试", "Stop Test"),
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_mic_test(cx);
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                action_button(
+                                    "btn-test-microphone",
+                                    sp,
+                                    ActionTone::Soft,
+                                    Some(IconName::Mic),
+                                    s.t("测试麦克风", "Test Microphone"),
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_mic_test(cx);
+                                    }),
+                                )
+                                .into_any_element()
+                            })
                             .child(action_button(
                                 "btn-refresh-audio",
                                 sp,
@@ -236,7 +256,7 @@ impl EasyRvcApp {
                                     this.refresh_devices(cx);
                                 }),
                             ))
-                            .when(!vb_ok, |row| {
+                            .when(!vb_ok && !vb_unavailable, |row| {
                                 row.child(pill_button(
                                     "btn-install-vbcable-header",
                                     sp,
@@ -432,14 +452,32 @@ impl EasyRvcApp {
                                 "1. Starting voice changing automatically sets the Windows default microphone.",
                             )),
                     )
+                    .children(vb_unavailable.then(|| {
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.notice)
+                            .child(s.t(
+                                "检测到本机已安装 VB-CABLE 驱动，但当前未发现可用录制端点（可能被系统禁用、正处于远程桌面音频重定向模式，或刚安装后尚未重启电脑）。请在「系统声音设置 → 录制」中启用或重启电脑后点「刷新」（无需重装驱动）。",
+                                "VB-CABLE driver is installed, but no active recording endpoint is visible (disabled in Windows Sound, redirected by Remote Desktop, or pending reboot). Enable it or reboot, then click Refresh.",
+                            ))
+                    }))
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(sp.text_secondary)
-                            .child(s.t(
-                                "2. 若软件内对方听到的仍是原声，请在该软件语音设置里把「输入设备」改为 CABLE Output（不要改系统扬声器）。",
-                                "2. If an app still uses your raw mic, pick CABLE Output as its input device (never as your system speakers).",
-                            )),
+                            .child(if s.is_zh() {
+                                format!(
+                                    "2. 若软件内对方听到的仍是原声，请在该软件语音设置里把「输入设备」改为 {virtual_mic_hint}（不要改系统扬声器）。"
+                                )
+                            } else if s.is_ja() {
+                                format!(
+                                    "2. 相手に地声のまま聞こえる場合は、通話アプリの音声設定で「入力デバイス」を {virtual_mic_hint} に変更してください（出力スピーカーは変更しないでください）。"
+                                )
+                            } else {
+                                format!(
+                                    "2. If an app still uses your raw mic, pick {virtual_mic_hint} as its input device (never as your system speakers)."
+                                )
+                            }),
                     ),
             )
             .child(hairline(sp))

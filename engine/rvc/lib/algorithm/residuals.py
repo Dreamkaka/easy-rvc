@@ -69,11 +69,17 @@ class ResBlock(torch.nn.Module):
         return layers
 
     def forward(self, x: torch.Tensor, x_mask: torch.Tensor = None):
+        if x_mask is None:
+            for conv1, conv2 in zip(self.convs1, self.convs2):
+                h = torch.nn.functional.leaky_relu(x, LRELU_SLOPE)
+                h = torch.nn.functional.leaky_relu(conv1(h), LRELU_SLOPE, inplace=True)
+                x = conv2(h).add_(x)
+            return x
         for conv1, conv2 in zip(self.convs1, self.convs2):
             x_residual = x
             x = torch.nn.functional.leaky_relu(x, LRELU_SLOPE)
             x = apply_mask(x, x_mask)
-            x = torch.nn.functional.leaky_relu(conv1(x), LRELU_SLOPE)
+            x = torch.nn.functional.leaky_relu(conv1(x), LRELU_SLOPE, inplace=True)
             x = apply_mask(x, x_mask)
             x = conv2(x)
             x = x + x_residual
@@ -206,14 +212,19 @@ class ResidualCouplingLayer(torch.nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        x_mask: torch.Tensor,
+        x_mask: Optional[torch.Tensor] = None,
         g: Optional[torch.Tensor] = None,
     ):
         x0, x1 = torch.split(x, [self.half_channels] * 2, 1)
-        h = self.pre(x0) * x_mask
+        h = self.pre(x0)
+        if x_mask is not None:
+            h = h * x_mask
         h = self.enc(h, x_mask, g=g)
-        mean = self.post(h) * x_mask
-        return torch.cat([x0, (x1 - mean) * x_mask], 1)
+        mean = self.post(h)
+        if x_mask is not None:
+            mean = mean * x_mask
+            return torch.cat([x0, (x1 - mean) * x_mask], 1)
+        return torch.cat([x0, x1 - mean], 1)
 
     def remove_weight_norm(self):
         self.enc.remove_weight_norm()

@@ -58,8 +58,12 @@ impl EasyRvcApp {
         let runtime_installing = phase.is_installing();
         let needs_runtime = !runtime_probing && !self.runtime_ready;
         let needs_vbcable = self.runtime_ready && !self.audio_env.has_vbcable();
+        let missing_mic =
+            self.runtime_ready && self.audio_env.has_vbcable() && self.effective_input_mic().is_none();
 
-        let title = if status != ModelLoadState::Idle {
+        let title = if on && self.preview_only && status == ModelLoadState::Ready {
+            s.t("本机试听中", "Local Preview")
+        } else if status != ModelLoadState::Idle {
             model_load_label(status, s)
         } else if on && self.telemetry.running {
             s.t("原声直通", "Mic Passthrough")
@@ -76,7 +80,13 @@ impl EasyRvcApp {
         } else if needs_runtime {
             s.t("需安装推理依赖", "Dependencies Needed")
         } else if needs_vbcable {
-            s.t("需安装虚拟声卡", "VB-CABLE Required")
+            if self.audio_env.vbcable_installed_but_unavailable() {
+                s.t("VB-CABLE 未启用", "VB-CABLE Inactive")
+            } else {
+                s.t("需安装 VB-CABLE", "VB-CABLE Required")
+            }
+        } else if missing_mic {
+            s.t("未检测到麦克风", "No Microphone")
         } else {
             s.t("实时变声", "Voice Changer")
         };
@@ -85,7 +95,7 @@ impl EasyRvcApp {
             ModelLoadState::Ready => StatusTone::Positive,
             ModelLoadState::Failed => StatusTone::Negative,
             _ if on || runtime_probing || runtime_installing => StatusTone::Accent,
-            _ if needs_runtime || needs_vbcable => StatusTone::Notice,
+            _ if needs_runtime || needs_vbcable || missing_mic => StatusTone::Notice,
             _ => StatusTone::Neutral,
         };
 
@@ -133,6 +143,8 @@ impl EasyRvcApp {
 
         let (cta_label, cta_icon, cta_tone) = if on && status.is_loading() {
             (s.t("取消加载", "Cancel Loading"), IconName::Power, PillTone::Negative)
+        } else if on && self.preview_only {
+            (s.t("停止本机试听", "Stop Local Preview"), IconName::Power, PillTone::Negative)
         } else if on {
             (s.t("停止实时变声", "Stop Voice Changer"), IconName::Power, PillTone::Negative)
         } else if phase == SetupPhase::ScanningDisks {
@@ -142,11 +154,17 @@ impl EasyRvcApp {
         } else if runtime_installing {
             (s.t("查看依赖安装进度", "View Install Progress"), IconName::Download, PillTone::Accent)
         } else if needs_runtime && self.gpu_plan.recommended.is_some() {
-            (s.t("安装推理依赖", "Install Dependencies"), IconName::Download, PillTone::Accent)
+            (s.t("前往安装依赖", "Set Up Dependencies"), IconName::Download, PillTone::Accent)
         } else if needs_runtime {
             (s.t("查看运行环境", "View Runtime"), IconName::Settings, PillTone::Accent)
         } else if needs_vbcable {
-            (s.t("安装虚拟声卡", "Install VB-CABLE"), IconName::Download, PillTone::Accent)
+            if self.audio_env.vbcable_installed_but_unavailable() {
+                (s.t("前往检查 VB-CABLE", "Check VB-CABLE"), IconName::Settings, PillTone::Accent)
+            } else {
+                (s.t("前往安装 VB-CABLE", "Set Up VB-CABLE"), IconName::Download, PillTone::Accent)
+            }
+        } else if missing_mic {
+            (s.t("前往检查麦克风", "Check Microphone"), IconName::Mic, PillTone::Accent)
         } else if !has_model {
             (s.t("请先选择音色", "Select a Voice First"), IconName::Power, PillTone::Secondary)
         } else {
@@ -172,18 +190,39 @@ impl EasyRvcApp {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    .flex_wrap()
                     .child(status_badge(sp, status_tone, true, title))
                     .children((!self.config.hotkeys.toggle_voice.trim().is_empty()).then(|| {
                         let hk = self.config.hotkeys.toggle_voice.clone();
                         if self.hotkeys.voice_available {
-                            kbd_chip(sp, hk)
+                            kbd_chip(sp, hk).into_any_element()
                         } else {
                             let label = if s.is_zh() {
-                                format!("{hk} 不可用")
+                                format!("{hk} 被占用")
+                            } else if s.is_ja() {
+                                format!("{hk} 競合")
                             } else {
-                                format!("{hk} Unavailable")
+                                format!("{hk} In Use")
                             };
-                            status_badge(sp, StatusTone::Notice, false, label)
+                            let tip: String = s
+                                .t(
+                                    "该快捷键已被其他程序占用，点击前往快捷键设置修改",
+                                    "Shortcut is in use by another app. Click to change in Settings.",
+                                )
+                                .into();
+                            action_button(
+                                "voice-hotkey-conflict-badge",
+                                sp,
+                                ActionTone::Soft,
+                                None,
+                                label,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_settings_section(SettingsSection::Hotkeys, cx);
+                                }),
+                            )
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .into_any_element()
                         }
                     })),
             )
@@ -207,7 +246,7 @@ impl EasyRvcApp {
                     .child(
                         div()
                             .w_full()
-                            .overflow_hidden()
+                            .truncate()
                             .text_size(px(14.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(sp.text_primary)
@@ -215,6 +254,8 @@ impl EasyRvcApp {
                     )
                     .children(selected_model.and_then(|model| model.folder_path()).map(|folder| {
                         div()
+                            .w_full()
+                            .truncate()
                             .text_size(px(12.0))
                             .text_color(sp.text_muted)
                             .child(folder.to_owned())
@@ -231,24 +272,41 @@ impl EasyRvcApp {
                             .as_ref()
                             .map(|device| device.name.as_str())
                             .unwrap_or(s.t("虚拟麦克风", "Virtual microphone"));
-                        let output = if self.mic_route_active && s.is_zh() {
-                            format!("已设为 Windows 默认麦克风：{cable}")
+                        let output = if self.preview_only {
+                            s.t(
+                                "仅耳机本机试听（未接管系统麦克风）",
+                                "Headphones preview only (system mic untouched)",
+                            )
+                            .to_string()
                         } else if self.mic_route_active {
-                            format!("Windows default microphone: {cable}")
+                            if s.is_zh() {
+                                format!("已设为 Windows 默认麦克风：{cable}")
+                            } else if s.is_ja() {
+                                format!("Windows 既定のマイクに設定済み：{cable}")
+                            } else {
+                                format!("Windows default microphone: {cable}")
+                            }
                         } else if s.is_zh() {
                             format!("请在聊天软件中选择「{cable}」")
+                        } else if s.is_ja() {
+                            format!("通話アプリで「{cable}」を選択してください")
                         } else {
                             format!("Select {cable} in your chat app")
                         };
                         v_flex()
+                            .w_full()
                             .gap(px(3.0))
                             .text_size(px(12.0))
                             .text_color(sp.text_secondary)
-                            .child(format!("{}{input}", s.t("输入：", "Input: ")))
-                            .child(output)
+                            .child(div().w_full().child(format!(
+                                "{}{input}",
+                                s.t("输入：", "Input: ")
+                            )))
+                            .child(div().w_full().child(output))
                     }))
                     .children(monitor_output.map(|info| {
                         div()
+                            .w_full()
                             .text_size(px(12.0))
                             .text_color(sp.text_muted)
                             .child(info)
@@ -271,7 +329,7 @@ impl EasyRvcApp {
                     .children(load_detail.map(|detail| {
                         div()
                             .w_full()
-                            .overflow_hidden()
+                            .truncate()
                             .text_size(px(12.0))
                             .text_color(sp.text_muted)
                             .child(detail)
@@ -363,7 +421,7 @@ impl EasyRvcApp {
                             this.toggle_master_switch(cx);
                         } else if !this.runtime_ready {
                             this.open_settings_section(SettingsSection::Runtime, cx);
-                        } else if !this.audio_env.has_vbcable() {
+                        } else if !this.audio_env.has_vbcable() || this.effective_input_mic().is_none() {
                             this.open_settings_section(SettingsSection::Microphone, cx);
                         } else {
                             this.toggle_master_switch(cx);
@@ -371,6 +429,30 @@ impl EasyRvcApp {
                     }),
                 )
                 .w_full(),
+            )
+            // Driverless local voice preview button when GPU runtime is ready but VB-CABLE isn't installed yet
+            .children(
+                (!on && self.runtime_ready
+                    && needs_vbcable
+                    && has_model
+                    && self.effective_input_mic().is_some())
+                .then(|| {
+                    action_button(
+                        "btn-driverless-local-preview",
+                        sp,
+                        ActionTone::Soft,
+                        Some(IconName::Headphones),
+                        s.t(
+                            "本机试听变声（免装驱动）",
+                            "Preview Voice Locally (No Driver)",
+                        ),
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.start_local_voice_preview(cx);
+                        }),
+                    )
+                    .w_full()
+                }),
             )
             // Grouped monitoring & local mic-test sub-surface for calm visual rhythm
             .child(
@@ -453,7 +535,7 @@ impl EasyRvcApp {
                                     if self.mic_test_snap.active {
                                         s.t("停止试麦", "Stop Mic Test")
                                     } else {
-                                        s.t("本机试麦", "Test Local Mic")
+                                        s.t("本机试麦（回放原声）", "Test Mic (Raw Voice)")
                                     },
                                     true,
                                     cx.listener(|this, _, _, cx| {
@@ -724,6 +806,8 @@ impl EasyRvcApp {
                                                 s.t("当前 -- dB", "Input -- dB").into()
                                             } else if s.is_zh() {
                                                 format!("当前 {:.0} dB", live_rms)
+                                            } else if s.is_ja() {
+                                                format!("入力 {:.0} dB", live_rms)
                                             } else {
                                                 format!("Input {:.0} dB", live_rms)
                                             }),
@@ -735,6 +819,8 @@ impl EasyRvcApp {
                                     .text_color(sp.text_primary)
                                     .child(if s.is_zh() {
                                         format!("门限 {:.0} dB", self.config.threshold_db)
+                                    } else if s.is_ja() {
+                                        format!("しきい値 {:.0} dB", self.config.threshold_db)
                                     } else {
                                         format!("Gate {:.0} dB", self.config.threshold_db)
                                     }),

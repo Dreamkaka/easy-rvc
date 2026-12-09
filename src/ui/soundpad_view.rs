@@ -9,11 +9,44 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
     Anchor, App, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
+
+fn clip_playback_menu(
+    menu: PopupMenu,
+    s: Strings,
+    current_output: SoundpadOutput,
+    current_gain: f32,
+    play: impl Fn(SoundpadOutput, &mut App) + 'static,
+    set_gain: impl Fn(f32, &mut App) + 'static,
+) -> PopupMenu {
+    let menu = playback_menu(menu, s, current_output, play).separator();
+    let set_gain = std::rc::Rc::new(set_gain);
+    let current_pct = (current_gain * 100.0).round() as i32;
+    let presets: [(i32, f32); 6] = [
+        (50, 0.5),
+        (75, 0.75),
+        (100, 1.0),
+        (125, 1.25),
+        (150, 1.5),
+        (200, 2.0),
+    ];
+    presets.into_iter().fold(menu, |menu, (pct, gain)| {
+        let set_gain = set_gain.clone();
+        let label = format!("{} {pct}%", s.t("单曲音量", "Clip Volume"));
+        menu.item(
+            PopupMenuItem::new(label)
+                .checked(current_pct == pct)
+                .on_click(move |_, _, cx| {
+                    set_gain(gain, cx);
+                }),
+        )
+    })
+}
 
 fn playback_menu(
     menu: PopupMenu,
@@ -52,15 +85,25 @@ impl EasyRvcApp {
         let is_playing_any =
             self.local_sfx_snap.playing || self.telemetry.sfx_playing || self.soundpad_app.is_some();
 
+        let has_slot_hotkey_conflict = !self.config.hotkeys.soundpad_modifier.trim().is_empty()
+            && self
+                .config
+                .soundpad_hotkeys
+                .iter()
+                .enumerate()
+                .any(|(slot, bound)| bound.is_some() && !self.hotkeys.sound_available[slot]);
+
         let header = h_flex()
             .w_full()
             .items_center()
             .justify_between()
             .gap(px(12.0))
+            .flex_wrap()
             .child(
                 h_flex()
                     .items_center()
                     .gap(px(10.0))
+                    .flex_wrap()
                     .child(
                         div()
                             .text_size(px(20.0))
@@ -71,15 +114,56 @@ impl EasyRvcApp {
                     .children((!self.config.hotkeys.stop_sfx.trim().is_empty()).then(|| {
                         let hk = self.config.hotkeys.stop_sfx.clone();
                         if self.hotkeys.stop_available {
-                            kbd_chip(sp, hk)
+                            kbd_chip(sp, hk).into_any_element()
                         } else {
                             let label = if s.is_zh() {
-                                format!("{hk} 不可用")
+                                format!("{hk} 被占用")
+                            } else if s.is_ja() {
+                                format!("{hk} 競合")
                             } else {
-                                format!("{hk} Unavailable")
+                                format!("{hk} In Use")
                             };
-                            status_badge(sp, StatusTone::Notice, false, label)
+                            let tip: String = s
+                                .t(
+                                    "停止音效快捷键已被其他程序占用，点击前往修改",
+                                    "Stop-playback shortcut is in use by another app. Click to change.",
+                                )
+                                .into();
+                            action_button(
+                                "sfx-stop-hotkey-conflict",
+                                sp,
+                                ActionTone::Soft,
+                                None,
+                                label,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_settings_section(SettingsSection::Hotkeys, cx);
+                                }),
+                            )
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .into_any_element()
                         }
+                    }))
+                    .children(has_slot_hotkey_conflict.then(|| {
+                        let label = s.t("音效快捷键被占用", "Slot Hotkeys In Use");
+                        let tip: String = s
+                            .t(
+                                "部分音效 1–9 快捷键被其他程序占用，点击前往更换前缀",
+                                "Some Soundpad 1–9 hotkeys are in use. Click to change modifier.",
+                            )
+                            .into();
+                        action_button(
+                            "sfx-slot-hotkey-conflict",
+                            sp,
+                            ActionTone::Soft,
+                            None,
+                            label,
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_settings_section(SettingsSection::Hotkeys, cx);
+                            }),
+                        )
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })),
             )
             .child(
@@ -209,6 +293,10 @@ impl EasyRvcApp {
                 div().text_size(px(12.0)).text_color(sp.text_muted).child(if s.is_zh() {
                     format!(
                         "单独发送音效时会临时将系统默认麦克风切到虚拟麦克风（{target_mic}），仅通过麦克风输出音效。"
+                    )
+                } else if s.is_ja() {
+                    format!(
+                        "効果音を単独送信すると、一時的に Windows 既定マイクが仮想マイク（{target_mic}）へ切り替わり、効果音のみがマイク出力されます。"
                     )
                 } else {
                     format!(
@@ -447,7 +535,7 @@ impl EasyRvcApp {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .overflow_hidden()
+                                        .truncate()
                                         .text_size(px(14.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if playing {
@@ -483,19 +571,30 @@ impl EasyRvcApp {
                                                 .xsmall()
                                                 .dropdown_menu_with_anchor(
                                                     menu_anchor,
-                                                    move |menu, _, _| {
-                                                        let app_view = btn_app_view.clone();
-                                                        let path = btn_menu_path.clone();
-                                                        playback_menu(
-                                                            menu,
-                                                            s,
-                                                            current_output,
-                                                            move |output, cx| {
-                                                                let _ = app_view.update(cx, |this, cx| {
-                                                                    this.play_soundpad_clip_to(&path, output, cx)
-                                                                });
-                                                            },
-                                                        )
+                                                    {
+                                                        let clip_gain = self.config.clip_volume_for(&btn_menu_path);
+                                                        move |menu, _, _| {
+                                                            let app_view = btn_app_view.clone();
+                                                            let app_view_gain = btn_app_view.clone();
+                                                            let path = btn_menu_path.clone();
+                                                            let path_gain = btn_menu_path.clone();
+                                                            clip_playback_menu(
+                                                                menu,
+                                                                s,
+                                                                current_output,
+                                                                clip_gain,
+                                                                move |output, cx| {
+                                                                    let _ = app_view.update(cx, |this, cx| {
+                                                                        this.play_soundpad_clip_to(&path, output, cx)
+                                                                    });
+                                                                },
+                                                                move |gain, cx| {
+                                                                    let _ = app_view_gain.update(cx, |this, cx| {
+                                                                        this.set_clip_volume(path_gain.clone(), gain, cx)
+                                                                    });
+                                                                },
+                                                            )
+                                                        }
                                                     },
                                                 ),
                                         ),
@@ -511,7 +610,7 @@ impl EasyRvcApp {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .overflow_hidden()
+                                        .truncate()
                                         .text_size(px(12.0))
                                         .text_color(if playing {
                                             sp.text_secondary
@@ -524,27 +623,56 @@ impl EasyRvcApp {
                                             clip.group.clone()
                                         }),
                                 )
+                                .children({
+                                    let gain_pct = (self.config.clip_volume_for(&clip.path.to_string_lossy()) * 100.0).round() as i32;
+                                    (gain_pct != 100).then(|| {
+                                        status_badge(
+                                            sp,
+                                            StatusTone::Accent,
+                                            false,
+                                            format!("{gain_pct}%"),
+                                        )
+                                    })
+                                })
                                 .children(hotkey_slot.and_then(|slot| {
                                     let shortcut = self.config.hotkeys.soundpad_slot_label(slot)?;
-                                    Some(if self.hotkeys.sound_available[slot] {
-                                        kbd_chip(sp, shortcut)
+                                    if self.hotkeys.sound_available[slot] {
+                                        Some(kbd_chip(sp, shortcut))
                                     } else {
                                         let label = if s.is_zh() {
-                                            format!("{shortcut} 不可用")
+                                            format!("{shortcut} 占用")
+                                        } else if s.is_ja() {
+                                            format!("{shortcut} 競合")
                                         } else {
-                                            format!("{shortcut} Unavailable")
+                                            format!("{shortcut} In Use")
                                         };
-                                        status_badge(sp, StatusTone::Notice, false, label)
-                                    })
+                                        Some(status_badge(sp, StatusTone::Notice, false, label))
+                                    }
                                 })),
                         );
 
-                    row = row.child(card.context_menu(move |menu, _, _| {
-                        let app_view = app_view.clone();
-                        let path = menu_path.clone();
-                        playback_menu(menu, s, current_output, move |output, cx| {
-                            let _ = app_view.update(cx, |this, cx| this.play_soundpad_clip_to(&path, output, cx));
-                        })
+                    row = row.child(card.context_menu({
+                        let clip_gain = self.config.clip_volume_for(&menu_path);
+                        move |menu, _, _| {
+                            let app_view = app_view.clone();
+                            let app_view_gain = app_view.clone();
+                            let path = menu_path.clone();
+                            let path_gain = menu_path.clone();
+                            clip_playback_menu(
+                                menu,
+                                s,
+                                current_output,
+                                clip_gain,
+                                move |output, cx| {
+                                    let _ = app_view.update(cx, |this, cx| this.play_soundpad_clip_to(&path, output, cx));
+                                },
+                                move |gain, cx| {
+                                    let _ = app_view_gain.update(cx, |this, cx| {
+                                        this.set_clip_volume(path_gain.clone(), gain, cx)
+                                    });
+                                },
+                            )
+                        }
                     }));
                 }
                 for _ in chunk.len()..cols {
@@ -716,6 +844,8 @@ impl EasyRvcApp {
                                     false,
                                     if s.is_zh() {
                                         format!("{} 个应用", apps.len())
+                                    } else if s.is_ja() {
+                                        format!("{} アプリ", apps.len())
                                     } else {
                                         format!("{} apps", apps.len())
                                     },
@@ -1051,7 +1181,7 @@ impl EasyRvcApp {
                                             .child(
                                                 div()
                                                     .w_full()
-                                                    .overflow_hidden()
+                                                    .truncate()
                                                     .text_size(px(14.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(if is_selected {
@@ -1064,7 +1194,7 @@ impl EasyRvcApp {
                                             .child(
                                                 div()
                                                     .w_full()
-                                                    .overflow_hidden()
+                                                    .truncate()
                                                     .text_size(px(12.0))
                                                     .text_color(sp.text_muted)
                                                     .child(subtitle),

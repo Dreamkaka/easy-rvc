@@ -1,3 +1,4 @@
+use crate::i18n::Strings;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -9,6 +10,9 @@ pub enum TrayAction {
 
 pub struct TrayController {
     tray: Option<TrayIcon>,
+    item_show: MenuItem,
+    item_toggle: MenuItem,
+    item_quit: MenuItem,
     id_show: MenuId,
     id_toggle: MenuId,
     id_quit: MenuId,
@@ -59,11 +63,23 @@ fn build_procedural_icon() -> Option<Icon> {
 }
 
 impl TrayController {
-    pub fn new() -> Self {
+    pub fn new(s: Strings) -> Self {
         let menu = Menu::new();
-        let item_show = MenuItem::new("显示 Easy-RVC 主界面", true, None);
-        let item_toggle = MenuItem::new("开启 / 关闭变声", true, None);
-        let item_quit = MenuItem::new("退出（并恢复原麦克风）", true, None);
+        let item_show = MenuItem::new(
+            s.t("显示 Easy-RVC 主界面", "Show Easy-RVC"),
+            true,
+            None,
+        );
+        let item_toggle = MenuItem::new(
+            s.t("开启 / 关闭变声", "Toggle Voice Changer"),
+            true,
+            None,
+        );
+        let item_quit = MenuItem::new(
+            s.t("退出（并恢复原麦克风）", "Exit (Restore Microphone)"),
+            true,
+            None,
+        );
 
         let id_show = item_show.id().clone();
         let id_toggle = item_toggle.id().clone();
@@ -77,7 +93,7 @@ impl TrayController {
         let tray = build_procedural_icon().and_then(|icon| {
             TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("Easy-RVC 实时变声器")
+                .with_tooltip(s.t("Easy-RVC 实时变声器", "Easy-RVC Voice Changer"))
                 .with_icon(icon)
                 .build()
                 .ok()
@@ -85,9 +101,24 @@ impl TrayController {
 
         Self {
             tray,
+            item_show,
+            item_toggle,
+            item_quit,
             id_show,
             id_toggle,
             id_quit,
+        }
+    }
+
+    pub fn set_language(&self, s: Strings) {
+        self.item_show
+            .set_text(s.t("显示 Easy-RVC 主界面", "Show Easy-RVC"));
+        self.item_toggle
+            .set_text(s.t("开启 / 关闭变声", "Toggle Voice Changer"));
+        self.item_quit
+            .set_text(s.t("退出（并恢复原麦克风）", "Exit (Restore Microphone)"));
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_tooltip(Some(s.t("Easy-RVC 实时变声器", "Easy-RVC Voice Changer")));
         }
     }
 

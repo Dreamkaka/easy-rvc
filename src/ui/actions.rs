@@ -1,7 +1,8 @@
 use crate::config::{CloseAction, F0Method, HotkeyConfig, LatencyMode};
 use crate::engine_bridge::{EngineBridge, ModelLoadState};
 use crate::i18n::LanguageSetting;
-use crate::runtime_setup::available_gib;
+use crate::model_import::import_paths_into_models_dir;
+use crate::runtime_setup::{available_gib, normalize_runtime_root};
 use crate::scanner::{VoiceModel, scan_models, scan_sounds};
 use crate::ui::app_view::{
     ActiveTab, EasyRvcApp, HotkeyCaptureTarget, SettingsSection, SoundpadOutput, SoundpadSource,
@@ -14,9 +15,9 @@ use crate::win_audio::{
     AudioEndpoint, hide_window, inspect_audio_environment, launch_vbcable_installer,
     launch_vbcable_organizer, open_folder, open_url, set_vbcable_render_visible,
 };
-use gpui_kit::{Context, Keystroke, Window};
+use gpui_kit::{ClipboardItem, Context, Keystroke, Window};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl EasyRvcApp {
     fn restore_overlay_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -29,12 +30,12 @@ impl EasyRvcApp {
 
     pub(super) fn dismiss_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_setup_wizard = false;
+        self.runtime_prompted_install = true;
         self.restore_overlay_focus(window, cx);
         cx.notify();
     }
 
     pub(super) fn open_engine_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_palette_popover = false;
         if !self.show_engine_logs_dialog {
             self.overlay_return_focus = window.focused(cx);
             self.show_engine_logs_dialog = true;
@@ -45,23 +46,6 @@ impl EasyRvcApp {
 
     pub(super) fn dismiss_engine_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_engine_logs_dialog = false;
-        self.restore_overlay_focus(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_palette_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_palette_popover {
-            self.dismiss_palette_popover(window, cx);
-        } else {
-            self.overlay_return_focus = window.focused(cx);
-            self.show_palette_popover = true;
-            self.palette_popover_focus.focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn dismiss_palette_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_palette_popover = false;
         self.restore_overlay_focus(window, cx);
         cx.notify();
     }
@@ -107,23 +91,6 @@ impl EasyRvcApp {
             self.config.save();
         }
         self.perform_clean_exit(cx);
-    }
-
-    pub fn toggle_quick_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let currently_dark = self.config.theme_mode.is_dark();
-        self.config.theme_mode = if currently_dark {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        };
-        self.config.save();
-        theme::apply_theme(
-            self.config.theme_mode,
-            self.config.color_scheme,
-            Some(window),
-            cx,
-        );
-        cx.notify();
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -224,6 +191,7 @@ impl EasyRvcApp {
         self.config.language = lang;
         self.config.save();
         let s = self.strings();
+        self.tray.set_language(s);
         let placeholder = s.t("搜索声音模型名称...", "Search voice models...");
         self.model_search_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
@@ -245,6 +213,205 @@ impl EasyRvcApp {
     pub fn current_pitch(&self) -> i32 {
         self.config
             .pitch_for_model(self.config.selected_model_path.as_deref())
+    }
+
+    pub fn current_index_rate(&self) -> f32 {
+        self.config
+            .index_rate_for_model(self.config.selected_model_path.as_deref())
+    }
+
+    pub fn toggle_favorite_model(&mut self, pth_path: String, cx: &mut Context<Self>) {
+        self.config.toggle_favorite_model(&pth_path);
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn set_clip_volume(&mut self, clip_path: String, gain: f32, cx: &mut Context<Self>) {
+        self.config.set_clip_volume_for(&clip_path, gain);
+        self.config.save();
+        // If this clip is currently playing locally, update gain immediately.
+        if self.local_sfx_snap.playing
+            && self
+                .local_sfx_snap
+                .path
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&clip_path))
+        {
+            let eff = self.config.sfx_volume * self.config.clip_volume_for(&clip_path);
+            self.local_sfx.set_volume(eff);
+        }
+        cx.notify();
+    }
+
+    pub fn import_model_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let s = self.strings();
+        let models_dir = PathBuf::from(&self.config.models_dir);
+        match import_paths_into_models_dir(&paths, &models_dir) {
+            Ok(summary) => {
+                if summary.total_imported() == 0 {
+                    self.banner_notice = Some(BannerNotice::error(s.t(
+                        "未在拖入的文件中找到 .pth / .index 模型或包含模型的 .zip 压缩包。",
+                        "No .pth / .index model files or model .zip archives were found in the dropped items.",
+                    )));
+                    cx.notify();
+                    return;
+                }
+                self.models = scan_models(&models_dir);
+                self.config.hydrate_model_sidecars(&self.models);
+                if let Some(first_pth) = summary.imported_pth.first() {
+                    let target = first_pth.to_string_lossy().to_string();
+                    if let Some(found) = self
+                        .models
+                        .iter()
+                        .find(|m| m.pth_path.to_string_lossy().eq_ignore_ascii_case(&target))
+                    {
+                        let p = found.pth_path.to_string_lossy().to_string();
+                        self.select_model(p, window, cx);
+                    }
+                }
+                let pth_n = summary.imported_pth.len();
+                let idx_n = summary.imported_index;
+                self.banner_notice = Some(BannerNotice::info(if s.is_zh() {
+                    if idx_n > 0 {
+                        format!("已导入 {pth_n} 个模型和 {idx_n} 个索引文件")
+                    } else {
+                        format!("已导入 {pth_n} 个声音模型")
+                    }
+                } else if s.is_ja() {
+                    if idx_n > 0 {
+                        format!("{pth_n} 件のモデルと {idx_n} 件のインデックスをインポートしました")
+                    } else {
+                        format!("{pth_n} 件の音声モデルをインポートしました")
+                    }
+                } else if idx_n > 0 {
+                    format!("Imported {pth_n} model(s) and {idx_n} index file(s)")
+                } else {
+                    format!("Imported {pth_n} voice model(s)")
+                }));
+                cx.notify();
+            }
+            Err(err) => {
+                self.banner_notice = Some(BannerNotice::error(err));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_import_models_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_picker_open {
+            return;
+        }
+        self.folder_picker_open = true;
+        let s = self.strings();
+        let title = s
+            .t("选择模型文件 (.pth / .zip / .index)", "Select Model Files (.pth / .zip / .index)")
+            .to_string();
+        let filter_label = s
+            .t("RVC 模型或压缩包", "RVC Models or ZIP")
+            .to_string();
+        let picked = std::thread::spawn(move || {
+            rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter(filter_label, &["pth", "zip", "index"])
+                .pick_files()
+        })
+        .join()
+        .ok()
+        .flatten();
+        self.folder_picker_open = false;
+        if let Some(files) = picked {
+            self.import_model_paths(files, window, cx);
+        }
+    }
+
+    pub fn build_diagnostics_report(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!("=== Easy-RVC Diagnostics (v{}) ===", env!("CARGO_PKG_VERSION")));
+        lines.push(format!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH));
+        lines.push(format!("Language: {:?} (active: {:?})", self.config.language, self.strings().lang));
+        lines.push(format!(
+            "GPU Plan: {} | Recommended: {:?} | ROCm gfx: {:?}",
+            self.gpu_plan.primary_gpu, self.gpu_plan.recommended, self.gpu_plan.rocm_gfx
+        ));
+        if self.gpu_stats.vram_total_gb > 0.1 {
+            lines.push(format!(
+                "GPU Live: {:.0}% util | VRAM {:.1}/{:.1} GiB ({:.0}%) | Model {:.0} MB",
+                self.gpu_stats.gpu_util_pct,
+                self.gpu_stats.vram_used_gb,
+                self.gpu_stats.vram_total_gb,
+                self.gpu_stats.vram_pct,
+                self.telemetry.model_vram_mb,
+            ));
+        }
+        lines.push(format!(
+            "Runtime: ready={} | phase={:?} | root={} | free={:?} GiB",
+            self.runtime_ready,
+            self.runtime_setup.phase,
+            self.runtime_root.display(),
+            self.runtime_free_gib,
+        ));
+        if let Some(rt) = self.engine.verified_runtime() {
+            lines.push(format!("Runtime Python: {} ({})", rt.python.display(), rt.summary));
+        }
+        if let Some(err) = &self.runtime_setup.error {
+            lines.push(format!("Runtime Error: {err}"));
+        }
+        lines.push(format!(
+            "VB-CABLE: ready={} | driver_installed={} | capture={:?} | render={:?}",
+            self.audio_env.has_vbcable(),
+            self.audio_env.vbcable_driver_installed,
+            self.audio_env.vbcable_capture.as_ref().map(|d| &d.name),
+            self.audio_env.vbcable_render.as_ref().map(|d| &d.name),
+        ));
+        lines.push(format!(
+            "Input Mic: {:?} | Monitor Speaker: {:?}",
+            self.effective_input_mic().map(|d| &d.name),
+            self.audio_env.default_physical_speaker().map(|d| &d.name),
+        ));
+        lines.push(format!(
+            "Engine: running={} | enabled={} | preview_only={} | model_load={:?} | latency={:.1}ms | f0={} | preset={} | index={:.2}",
+            self.telemetry.running,
+            self.enabled,
+            self.preview_only,
+            self.telemetry.model_load,
+            self.telemetry.latency_ms,
+            self.config.f0_method.as_str(),
+            self.config.latency_mode.as_str(),
+            self.current_index_rate(),
+        ));
+        if let Some(err) = &self.telemetry.model_error {
+            lines.push(format!("Model Error: {err}"));
+        }
+        if let Some(err) = &self.telemetry.last_error {
+            lines.push(format!("Last Engine Error: {err}"));
+        }
+        let recent = self.engine.recent_logs();
+        if !recent.is_empty() {
+            lines.push("--- Recent Engine Logs ---".to_string());
+            for entry in recent.iter().rev().take(30).rev() {
+                lines.push(entry.clone());
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn copy_diagnostics_report(&mut self, cx: &mut Context<Self>) {
+        let report = self.build_diagnostics_report();
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        let s = self.strings();
+        self.banner_notice = Some(BannerNotice::info(s.t(
+            "已复制诊断信息到剪贴板，可直接粘贴用于反馈问题。",
+            "Diagnostic report copied to clipboard.",
+        )));
+        cx.notify();
     }
 
     pub(super) fn set_pitch_internal(&mut self, pitch: i32, persist: bool, cx: &mut Context<Self>) {
@@ -273,6 +440,7 @@ impl EasyRvcApp {
             return;
         }
         let restart = self.enabled;
+        let was_preview_only = self.preview_only;
         let preserved_app_playback = restart
             .then(|| {
                 self.soundpad_app
@@ -298,9 +466,10 @@ impl EasyRvcApp {
             && self.config.mic_route_backup.is_some();
         if restart {
             self.enabled = false;
+            self.preview_only = false;
             self.pending_audio_start = None;
             self.pending_soundpad_cleanup = None;
-            self.engine.stop_stream();
+            self.engine.stop_stream_keep_cache();
             let restored = if keep_mic_app_route {
                 Ok(())
             } else {
@@ -342,26 +511,34 @@ impl EasyRvcApp {
         self.pitch_slider.update(cx, |slider, cx| {
             slider.set_value(pitch, window, cx);
         });
+        let index_pct = (self.current_index_rate() * 100.0).round();
+        self.index_rate_slider.update(cx, |slider, cx| {
+            slider.set_value(index_pct, window, cx);
+        });
         if restart {
-            if let Some((app, output)) = preserved_app_playback {
-                self.soundpad_app = Some(app);
-                self.soundpad_app_output = Some(output);
-                self.bump_app_audio_generation();
-            }
-            if !self.start_voice_pipeline(true, cx) {
-                let existing_err = self
-                    .banner_notice
-                    .as_ref()
-                    .filter(|n| n.is_error)
-                    .map(|n| n.message.clone());
-                if let Err(restore_error) = self.cleanup_audio_and_restore_mic() {
-                    let merged = match existing_err {
-                        Some(err) if !err.contains(&restore_error) => {
-                            format!("{err}。{restore_error}")
-                        }
-                        _ => restore_error,
-                    };
-                    self.banner_notice = Some(BannerNotice::error(merged));
+            if was_preview_only {
+                self.start_local_voice_preview(cx);
+            } else {
+                if let Some((app, output)) = preserved_app_playback {
+                    self.soundpad_app = Some(app);
+                    self.soundpad_app_output = Some(output);
+                    self.bump_app_audio_generation();
+                }
+                if !self.start_voice_pipeline(true, cx) {
+                    let existing_err = self
+                        .banner_notice
+                        .as_ref()
+                        .filter(|n| n.is_error)
+                        .map(|n| n.message.clone());
+                    if let Err(restore_error) = self.cleanup_audio_and_restore_mic() {
+                        let merged = match existing_err {
+                            Some(err) if !err.contains(&restore_error) => {
+                                format!("{err}。{restore_error}")
+                            }
+                            _ => restore_error,
+                        };
+                        self.banner_notice = Some(BannerNotice::error(merged));
+                    }
                 }
             }
         }
@@ -375,7 +552,7 @@ impl EasyRvcApp {
         self.config.f0_method = method;
         self.config.save();
         if self.enabled {
-            self.start_voice_pipeline(true, cx);
+            self.restart_active_voice(cx);
         }
         cx.notify();
     }
@@ -387,7 +564,8 @@ impl EasyRvcApp {
         cx: &mut Context<Self>,
     ) {
         let clamped = rate.clamp(0.0, 1.0);
-        self.config.index_rate = clamped;
+        let key = self.config.selected_model_path.clone();
+        self.config.set_index_rate_for_model(key.as_deref(), clamped);
         if persist {
             self.config.save();
         }
@@ -412,7 +590,7 @@ impl EasyRvcApp {
         self.config.latency_mode = mode;
         self.config.save();
         if self.enabled {
-            self.start_voice_pipeline(true, cx);
+            self.restart_active_voice(cx);
         }
         cx.notify();
     }
@@ -421,7 +599,7 @@ impl EasyRvcApp {
         let s = self.strings();
         self.config.reset_engine_defaults();
         self.config.save();
-        let rate_pct = (self.config.index_rate * 100.0).round();
+        let rate_pct = (self.current_index_rate() * 100.0).round();
         self.index_rate_slider.update(cx, |slider, cx| {
             slider.set_value(rate_pct, window, cx);
         });
@@ -430,7 +608,7 @@ impl EasyRvcApp {
             slider.set_value(threshold, window, cx);
         });
         if self.enabled {
-            self.start_voice_pipeline(true, cx);
+            self.restart_active_voice(cx);
         }
         self.banner_notice = Some(BannerNotice::info(
             s.t("已恢复默认配置。", "Restored default settings."),
@@ -477,8 +655,9 @@ impl EasyRvcApp {
         self.config.monitor_enabled = enabled;
         self.config.save();
         if self.enabled || self.telemetry.running {
+            let effective_monitor = self.preview_only || self.config.monitor_enabled;
             self.engine
-                .update_live(json!({ "monitor_enabled": self.config.monitor_enabled }));
+                .update_live(json!({ "monitor_enabled": effective_monitor }));
         }
         cx.notify();
     }
@@ -491,7 +670,13 @@ impl EasyRvcApp {
     ) {
         let clamped = vol.clamp(0.0, 1.0);
         self.config.sfx_volume = clamped;
-        self.local_sfx.set_volume(clamped);
+        let active_clip_gain = self
+            .local_sfx_snap
+            .path
+            .as_deref()
+            .map(|p| self.config.clip_volume_for(p))
+            .unwrap_or(1.0);
+        self.local_sfx.set_volume(clamped * active_clip_gain);
         if persist {
             self.config.save();
         }
@@ -504,19 +689,32 @@ impl EasyRvcApp {
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         let s = self.strings();
         self.audio_env = inspect_audio_environment();
-        self.banner_notice = Some(if self.audio_env.has_vbcable() {
-            BannerNotice::info(s.t(
-                "虚拟声卡已就绪，回到首页点击开启即可使用。",
-                "VB-CABLE is ready. Go to Voice Changer and click Start.",
+        let has_mic = !self.audio_env.physical_mics().is_empty();
+        self.banner_notice = Some(if !self.audio_env.has_vbcable() {
+            if self.audio_env.vbcable_installed_but_unavailable() {
+                BannerNotice::error(s.t(
+                    "检测到本机已安装 VB-CABLE 驱动，但当前未发现可用录制端点（可能被禁用、处于远程桌面模式或尚未重启），启用或重启后再点「刷新」。",
+                    "VB-CABLE driver is installed, but no active capture endpoint is visible (disabled, Remote Desktop audio, or pending reboot). Enable or reboot and click Refresh.",
+                ))
+            } else {
+                BannerNotice::error_with_action(
+                    s.t(
+                        "尚未检测到虚拟麦克风（VB-CABLE），请先安装 VB-CABLE 驱动。",
+                        "VB-CABLE not detected. Install the virtual audio driver first.",
+                    ),
+                    BannerAction::OpenSettings(SettingsSection::Microphone),
+                )
+            }
+        } else if !has_mic {
+            BannerNotice::error(s.t(
+                "VB-CABLE 已就绪，但未检测到可用的物理麦克风，请插入或启用麦克风后重试。",
+                "VB-CABLE is ready, but no physical microphone was detected. Connect or enable a microphone and refresh.",
             ))
         } else {
-            BannerNotice::error_with_action(
-                s.t(
-                    "尚未检测到虚拟声卡，请先安装 VB-CABLE 驱动。",
-                    "VB-CABLE not detected. Install the virtual audio driver first.",
-                ),
-                BannerAction::OpenSettings(SettingsSection::Microphone),
-            )
+            BannerNotice::info(s.t(
+                "物理麦克风与 VB-CABLE 均已就绪，回到首页点击开启即可使用。",
+                "Microphone and VB-CABLE are both ready. Go to Voice Changer and click Start.",
+            ))
         });
         cx.notify();
     }
@@ -561,6 +759,7 @@ impl EasyRvcApp {
         let s = self.strings();
         let previous = self.config.selected_model_path.clone();
         self.models = scan_models(Path::new(&self.config.models_dir));
+        self.config.hydrate_model_sidecars(&self.models);
         if previous.is_some() && self.selected_model().is_none() {
             self.handle_removed_selected_model(window, cx);
             return;
@@ -602,6 +801,8 @@ impl EasyRvcApp {
         } else {
             BannerNotice::info(if s.is_zh() {
                 format!("已扫描到 {} 个声音模型", self.models.len())
+            } else if s.is_ja() {
+                format!("{} 個の音声モデルが見つかりました", self.models.len())
             } else {
                 format!("Found {} voice model(s)", self.models.len())
             })
@@ -621,6 +822,7 @@ impl EasyRvcApp {
             return;
         }
         self.models = scanned;
+        self.config.hydrate_model_sidecars(&self.models);
         if previous.is_some() && self.selected_model().is_none() {
             self.handle_removed_selected_model(window, cx);
             return;
@@ -657,6 +859,8 @@ impl EasyRvcApp {
         }
         self.banner_notice = Some(BannerNotice::info(if s.is_zh() {
             format!("已扫描到 {} 个本地音效", self.sounds.len())
+        } else if s.is_ja() {
+            format!("{} 個のサウンドクリップが見つかりました", self.sounds.len())
         } else {
             format!("Found {} sound clip(s)", self.sounds.len())
         }));
@@ -809,7 +1013,7 @@ impl EasyRvcApp {
             title,
             initial,
             |this, dir, cx| {
-                this.runtime_root = dir;
+                this.runtime_root = normalize_runtime_root(dir);
                 this.runtime_free_gib = available_gib(&this.runtime_root);
                 cx.notify();
             },
@@ -949,6 +1153,20 @@ impl EasyRvcApp {
             cx.notify();
             return;
         }
+        let conflicts_soundpad_slot = (0..9).any(|slot| {
+            self.config
+                .hotkeys
+                .soundpad_slot_label(slot)
+                .is_some_and(|label| label.eq_ignore_ascii_case(&spec))
+        });
+        if conflicts_soundpad_slot {
+            self.banner_notice = Some(BannerNotice::error(s.t(
+                "该快捷键与音效板 1–9 快捷播放前缀冲突，请换一个组合键或先更改下方音效板前缀。",
+                "That shortcut conflicts with the Soundpad 1–9 modifier. Pick another combo or change the Soundpad modifier below.",
+            )));
+            cx.notify();
+            return;
+        }
         match target {
             HotkeyCaptureTarget::ToggleVoice => self.config.hotkeys.toggle_voice = spec.clone(),
             HotkeyCaptureTarget::StopSfx => self.config.hotkeys.stop_sfx = spec.clone(),
@@ -963,12 +1181,16 @@ impl EasyRvcApp {
         self.banner_notice = Some(if ok {
             BannerNotice::info(if s.is_zh() {
                 format!("已将快捷键设为 {spec}")
+            } else if s.is_ja() {
+                format!("ショートカットを {spec} に設定しました")
             } else {
                 format!("Shortcut set to {spec}")
             })
         } else {
             BannerNotice::error(if s.is_zh() {
                 format!("快捷键 {spec} 已被其他程序占用，请换一个组合键。")
+            } else if s.is_ja() {
+                format!("ショートカット {spec} は他のアプリで使用中です。別のキーをお試しください。")
             } else {
                 format!("Shortcut {spec} is already in use by another app. Try another combo.")
             })
@@ -1011,7 +1233,6 @@ impl EasyRvcApp {
     }
 
     pub fn open_tab(&mut self, tab: ActiveTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_palette_popover = false;
         self.hotkey_capture = None;
         let switched = self.active_tab != tab;
         if switched {
@@ -1035,7 +1256,6 @@ impl EasyRvcApp {
     }
 
     pub fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        self.show_palette_popover = false;
         self.hotkey_capture = None;
         if self.active_tab != ActiveTab::Settings && self.mic_tester.is_active() {
             self.mic_tester.stop();
@@ -1058,6 +1278,9 @@ impl EasyRvcApp {
                 self.mic_test_snap = self.mic_tester.snapshot();
             }
             self.active_settings_section = section;
+            if self.banner_notice.as_ref().is_some_and(|n| !n.is_error) {
+                self.banner_notice = None;
+            }
             if section == SettingsSection::Microphone {
                 self.audio_env = inspect_audio_environment();
             }
