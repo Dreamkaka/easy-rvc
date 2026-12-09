@@ -520,9 +520,11 @@ pub fn studio_vu_meter(
     active: bool,
     gated: bool,
 ) -> Div {
-    let clamped = rms_db.clamp(-65.0, 0.0);
+    const MIN_DB: f32 = -75.0;
+    const SPAN_DB: f32 = 75.0;
+    let clamped = rms_db.clamp(MIN_DB, 0.0);
     let pct = if active {
-        ((clamped + 65.0) / 65.0).clamp(0.0, 1.0)
+        ((clamped - MIN_DB) / SPAN_DB).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -536,8 +538,8 @@ pub fn studio_vu_meter(
         sp.positive
     };
 
-    let mark_20 = ((-20.0_f32 + 65.0) / 65.0).clamp(0.0, 1.0);
-    let mark_6 = ((-6.0_f32 + 65.0) / 65.0).clamp(0.0, 1.0);
+    let mark_20 = ((-20.0_f32 - MIN_DB) / SPAN_DB).clamp(0.0, 1.0);
+    let mark_6 = ((-6.0_f32 - MIN_DB) / SPAN_DB).clamp(0.0, 1.0);
     let mark_color = sp.border_strong.alpha(0.55);
 
     let mut track = div()
@@ -576,14 +578,14 @@ pub fn studio_vu_meter(
         );
 
     if let Some(th) = threshold_db {
-        let th_pct = ((th.clamp(-65.0, 0.0) + 65.0) / 65.0).clamp(0.02, 0.98);
+        let th_pct = ((th.clamp(MIN_DB, 0.0) - MIN_DB) / SPAN_DB).clamp(0.01, 0.99);
         track = track.child(
             div()
                 .absolute()
                 .top_0()
                 .bottom_0()
                 .left(relative(th_pct))
-                .w(px(1.0))
+                .w(px(1.5))
                 .bg(sp.negative),
         );
     }

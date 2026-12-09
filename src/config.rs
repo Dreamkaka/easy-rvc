@@ -122,6 +122,28 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_config_defaults_and_roundtrips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.hotkeys, HotkeyConfig::default());
+        assert_eq!(
+            legacy.hotkeys.soundpad_slot_label(0).as_deref(),
+            Some("Ctrl+Alt+1")
+        );
+        let custom = HotkeyConfig {
+            toggle_voice: "F8".into(),
+            stop_sfx: "Ctrl+Shift+S".into(),
+            soundpad_modifier: "Ctrl+Shift".into(),
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: HotkeyConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+        assert_eq!(
+            decoded.soundpad_slot_label(8).as_deref(),
+            Some("Ctrl+Shift+9")
+        );
+    }
+
+    #[test]
     fn switch_without_backup_only_clears_matching_process_and_endpoint() {
         let backup = AppOutputBackup::new_for_test(
             4242,
@@ -255,9 +277,9 @@ impl SoundpadOutput {
 
     pub fn label(self, s: Strings) -> &'static str {
         match self {
-            Self::SpeakersAndMic => s.t("扬声器和通话应用", "Speakers & Call"),
+            Self::SpeakersAndMic => s.t("扬声器和麦克风", "Speakers & Mic"),
             Self::Speakers => s.t("仅扬声器", "Speakers Only"),
-            Self::Mic => s.t("仅发送给通话应用", "Call Apps Only"),
+            Self::Mic => s.t("仅麦克风", "Mic Only"),
         }
     }
 
@@ -265,25 +287,56 @@ impl SoundpadOutput {
         match self {
             Self::SpeakersAndMic => s.t(
                 "自己和对方都听见（同时在本机扬声器与虚拟麦克风播放）",
-                "Both you and your call hear it (speakers and virtual mic)",
+                "Both you and your mic hear it (speakers and virtual mic)",
             ),
             Self::Speakers => s.t(
                 "只有自己听见（本机直接试听，无需配置推理环境）",
                 "Only you hear it (local preview, no AI runtime required)",
             ),
             Self::Mic => s.t(
-                "仅通话里的人听见（发送到虚拟麦克风，本机不回放）",
-                "Only people in your call hear it (sent to virtual mic)",
+                "仅对方听见（仅发送到虚拟麦克风，本机不回放）",
+                "Only sent to your virtual mic (muted on local speakers)",
             ),
         }
     }
 
     pub fn menu_label(self, s: Strings) -> &'static str {
         match self {
-            Self::SpeakersAndMic => s.t("扬声器和通话应用", "Speakers & Call Apps"),
+            Self::SpeakersAndMic => s.t("扬声器和麦克风", "Speakers & Mic"),
             Self::Speakers => s.t("仅扬声器", "Speakers Only"),
-            Self::Mic => s.t("仅通话应用", "Call Apps Only"),
+            Self::Mic => s.t("仅麦克风", "Mic Only"),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    /// Global hotkey to toggle voice changer (e.g. "Ctrl+Alt+M", empty = disabled)
+    pub toggle_voice: String,
+    /// Global hotkey to stop Soundpad playback (e.g. "Ctrl+Alt+0", empty = disabled)
+    pub stop_sfx: String,
+    /// Modifier prefix for Soundpad slots 1..9 (e.g. "Ctrl+Alt", "Ctrl+Shift", "Alt+Shift", empty = disabled)
+    pub soundpad_modifier: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            toggle_voice: "Ctrl+Alt+M".into(),
+            stop_sfx: "Ctrl+Alt+0".into(),
+            soundpad_modifier: "Ctrl+Alt".into(),
+        }
+    }
+}
+
+impl HotkeyConfig {
+    pub fn soundpad_slot_label(&self, slot: usize) -> Option<String> {
+        let m = self.soundpad_modifier.trim();
+        if m.is_empty() || slot >= 9 {
+            return None;
+        }
+        Some(format!("{m}+{}", slot + 1))
     }
 }
 
@@ -334,6 +387,8 @@ pub struct AppConfig {
     pub soundpad_output: SoundpadOutput,
     #[serde(default)]
     pub soundpad_hotkeys: [Option<String>; 9],
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
     pub preferred_input_device: Option<String>,
     pub close_action: CloseAction,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,6 +536,7 @@ impl Default for AppConfig {
             sfx_monitor: true,
             soundpad_output: SoundpadOutput::Speakers,
             soundpad_hotkeys: std::array::from_fn(|_| None),
+            hotkeys: HotkeyConfig::default(),
             preferred_input_device: None,
             close_action: CloseAction::Ask,
             saved_original_mic_id: None,

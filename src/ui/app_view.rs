@@ -6,8 +6,8 @@ use crate::gpu_monitor::{GpuMonitor, GpuStats};
 use crate::i18n::Strings;
 use crate::local_audio::{LocalMicTester, LocalSfxPlayer, LocalSfxSnapshot, MicTestSnapshot};
 use crate::runtime_setup::{
-    DetectedGpuPlan, RuntimeManager, RuntimeSetupSnapshot, SetupPhase, detect_gpu_plan,
-    preferred_runtime_root,
+    DetectedGpuPlan, RuntimeManager, RuntimeSetupSnapshot, SetupPhase, available_gib,
+    detect_gpu_plan, preferred_runtime_root,
 };
 use crate::scanner::{SoundClip, VoiceModel, scan_models, scan_sounds};
 use crate::ui::hotkeys::{GlobalHotkeyListener, HotkeyAction};
@@ -15,8 +15,8 @@ use crate::ui::spectrum::{
     ActionTone, STATUS_BAR_HEIGHT, Spectrum, action_button, icon_button,
 };
 pub(super) use crate::ui::state::{
-    PendingAudioStart, SoundpadSource, can_hide_vbcable_now, has_unhandled_error, model_load_label,
-    should_handle_sfx_finish,
+    HotkeyCaptureTarget, PendingAudioStart, SoundpadSource, can_hide_vbcable_now,
+    has_unhandled_error, model_load_label, should_handle_sfx_finish,
 };
 pub use crate::ui::state::{ActiveTab, BannerAction, BannerNotice, SettingsSection};
 use crate::ui::theme;
@@ -70,15 +70,20 @@ pub struct EasyRvcApp {
     pub runtime_setup: RuntimeSetupSnapshot,
     pub runtime_ready: bool,
     pub runtime_root: PathBuf,
+    pub runtime_free_gib: Option<u64>,
+    pub runtime_prompted_install: bool,
     pub vbcable_installing: bool,
     pub vbcable_install_notice: Option<(String, bool)>,
     pub show_setup_wizard: bool,
+    pub(super) pending_focus_setup_wizard: bool,
     pub show_palette_popover: bool,
     pub show_driver_maintenance: bool,
     pub show_engine_logs_dialog: bool,
     pub active_settings_section: SettingsSection,
     pub tray: TrayController,
     pub hotkeys: GlobalHotkeyListener,
+    pub hotkey_capture: Option<HotkeyCaptureTarget>,
+    pub(super) hotkey_capture_focus: FocusHandle,
 
     pub enabled: bool,
     pub mic_route_active: bool,
@@ -153,6 +158,7 @@ impl EasyRvcApp {
         let gpu_plan = detect_gpu_plan();
         let runtime_manager = RuntimeManager::new();
         let runtime_root = preferred_runtime_root();
+        let runtime_free_gib = available_gib(&runtime_root);
         let show_setup_wizard = !audio_env.has_vbcable();
         let mut extra_probe_roots = vec![runtime_root.clone()];
         if let Some(parent) = Path::new(&config.models_dir).parent() {
@@ -161,15 +167,14 @@ impl EasyRvcApp {
         if let Some(parent) = Path::new(&config.soundpad_dir).parent() {
             extra_probe_roots.push(parent.to_path_buf());
         }
-        runtime_manager.start_automatic_setup(
+        runtime_manager.start_discovery(
             gpu_plan.recommended,
-            gpu_plan.rocm_gfx,
             runtime_root.clone(),
             EngineBridge::resolve_server_script(),
             extra_probe_roots,
         );
         let tray = TrayController::new();
-        let hotkeys = GlobalHotkeyListener::start();
+        let hotkeys = GlobalHotkeyListener::start(&config.hotkeys);
         let hwnd_raw = Self::extract_hwnd(window);
 
         let initial_strings = Strings::new(config.language.resolve());
@@ -196,7 +201,7 @@ impl EasyRvcApp {
         let gate_slider = cx.new(|_| {
             SliderState::new()
                 .min(-75.0)
-                .max(-10.0)
+                .max(0.0)
                 .step(1.0)
                 .default_value(initial_threshold)
         });
@@ -322,15 +327,20 @@ impl EasyRvcApp {
             runtime_manager,
             runtime_ready: false,
             runtime_root,
+            runtime_free_gib,
+            runtime_prompted_install: false,
             vbcable_installing: false,
             vbcable_install_notice: None,
             show_setup_wizard,
+            pending_focus_setup_wizard: false,
             show_palette_popover: false,
             show_driver_maintenance: false,
             show_engine_logs_dialog: false,
             active_settings_section: SettingsSection::Folders,
             tray,
             hotkeys,
+            hotkey_capture: None,
+            hotkey_capture_focus: cx.focus_handle(),
             enabled: false,
             mic_route_active: false,
             pending_audio_start: None,
@@ -376,7 +386,7 @@ impl EasyRvcApp {
     }
 
     pub(super) fn checking_local_runtime(&self) -> bool {
-        self.runtime_setup.phase == SetupPhase::CheckingLocal
+        self.runtime_setup.phase.is_probing()
     }
 
     fn extract_hwnd(window: &Window) -> isize {
@@ -458,6 +468,9 @@ impl EasyRvcApp {
         }
 
         for hk in self.hotkeys.poll_actions() {
+            if self.hotkey_capture.is_some() {
+                continue;
+            }
             match hk {
                 HotkeyAction::ToggleVoice => self.toggle_master_switch(cx),
                 HotkeyAction::StopSfx => self.stop_soundpad(cx),
@@ -527,14 +540,41 @@ impl EasyRvcApp {
         };
         self.maybe_finish_pending_hide_vbcable(&snap);
         let rt_snap = self.runtime_manager.snapshot();
-        let mut rt_changed = rt_snap.phase != self.runtime_setup.phase
-            || rt_snap.error != self.runtime_setup.error;
+        let prev_phase = self.runtime_setup.phase;
+        let mut rt_changed = rt_snap.phase != prev_phase
+            || rt_snap.error != self.runtime_setup.error
+            || rt_snap.elapsed_secs != self.runtime_setup.elapsed_secs
+            || rt_snap.last_log != self.runtime_setup.last_log
+            || rt_snap.scan_drive_index != self.runtime_setup.scan_drive_index
+            || rt_snap.scan_drive_total != self.runtime_setup.scan_drive_total
+            || rt_snap.scan_dirs_visited != self.runtime_setup.scan_dirs_visited
+            || rt_snap.scan_current_path != self.runtime_setup.scan_current_path;
+        if prev_phase.is_probing() && !rt_snap.phase.is_probing() {
+            // Refresh VB-CABLE status alongside the initial PyTorch discovery check.
+            self.audio_env = inspect_audio_environment();
+            rt_changed = true;
+        }
         if !self.runtime_ready {
             if let Some(runtime) = rt_snap.verified_runtime.clone() {
                 self.engine.set_runtime(runtime);
                 self.runtime_ready = true;
+                self.runtime_free_gib = available_gib(&self.runtime_root);
                 rt_changed = true;
             }
+        }
+        if prev_phase != SetupPhase::NeedsInstall
+            && rt_snap.phase == SetupPhase::NeedsInstall
+            && !self.runtime_ready
+            && !self.runtime_prompted_install
+        {
+            self.runtime_prompted_install = true;
+            self.runtime_free_gib = available_gib(&self.runtime_root);
+            if !self.show_close_dialog && !self.show_engine_logs_dialog {
+                self.show_palette_popover = false;
+                self.show_setup_wizard = true;
+                self.pending_focus_setup_wizard = true;
+            }
+            rt_changed = true;
         }
         self.runtime_setup = rt_snap;
 
@@ -787,6 +827,10 @@ impl EasyRvcApp {
 
 impl Render for EasyRvcApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus_setup_wizard && self.show_setup_wizard {
+            self.pending_focus_setup_wizard = false;
+            self.setup_wizard_focus.focus(window, cx);
+        }
         let s = self.strings();
         let sp = Spectrum::of(cx.theme().is_dark(), self.config.color_scheme);
         let viewport = window.viewport_size();

@@ -1,14 +1,15 @@
 use crate::i18n::Strings;
-use crate::ui::app_view::{EasyRvcApp, SettingsSection};
+use crate::ui::app_view::{EasyRvcApp, HotkeyCaptureTarget, SettingsSection};
 use crate::ui::spectrum::{
-    ActionTone, Spectrum, action_button, hairline, surface_card,
+    ActionTone, PillTone, Spectrum, StatusTone, action_button, hairline, kbd_chip, pill_button,
+    status_badge, surface_card,
 };
 use crate::ui::state::truncate_display_path;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 use std::path::Path;
@@ -25,11 +26,12 @@ impl EasyRvcApp {
         sp: Spectrum,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tabs: [(SettingsSection, &str); 5] = [
+        let tabs: [(SettingsSection, &str); 6] = [
             (SettingsSection::Folders, s.t("模型与音效", "Folders")),
             (SettingsSection::Runtime, s.t("运行环境", "Runtime")),
             (SettingsSection::Engine, s.t("算法与延迟", "Engine")),
             (SettingsSection::Microphone, s.t("麦克风", "Microphone")),
+            (SettingsSection::Hotkeys, s.t("快捷键", "Hotkeys")),
             (SettingsSection::Appearance, s.t("外观与配色", "Appearance")),
         ];
 
@@ -97,6 +99,7 @@ impl EasyRvcApp {
             SettingsSection::Runtime => self.render_runtime_env_card(s, sp, cx),
             SettingsSection::Engine => self.render_engine_defaults_card(s, sp, wide, cx),
             SettingsSection::Microphone => self.render_vbcable_and_mic_card(s, sp, wide, cx),
+            SettingsSection::Hotkeys => self.render_hotkeys_card(s, sp, cx),
             SettingsSection::Appearance => self.render_appearance_and_close_card(s, sp, wide, cx),
         }
     }
@@ -320,6 +323,268 @@ impl EasyRvcApp {
                             })
                             .child(display_sounds)
                     }),
+            )
+    }
+
+    fn render_hotkeys_card(
+        &self,
+        s: Strings,
+        sp: Spectrum,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let capturing_voice = self.hotkey_capture == Some(HotkeyCaptureTarget::ToggleVoice);
+        let capturing_stop = self.hotkey_capture == Some(HotkeyCaptureTarget::StopSfx);
+
+        let build_row = |id_prefix: &'static str,
+                         title: &'static str,
+                         desc: &'static str,
+                         current: String,
+                         available: bool,
+                         capturing: bool,
+                         target: HotkeyCaptureTarget,
+                         cx: &mut Context<Self>| {
+            let empty = current.trim().is_empty();
+            h_flex()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(sp.layer_1)
+                .border(px(0.5))
+                .border_color(if capturing {
+                    sp.accent
+                } else {
+                    sp.border_subtle
+                })
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .gap(px(3.0))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(sp.text_primary)
+                                        .child(title),
+                                )
+                                .children((!empty && !capturing).then(|| {
+                                    if available {
+                                        kbd_chip(sp, current.clone())
+                                    } else {
+                                        status_badge(
+                                            sp,
+                                            StatusTone::Notice,
+                                            false,
+                                            if s.is_zh() {
+                                                format!("{current} 被占用")
+                                            } else {
+                                                format!("{current} In Use")
+                                            },
+                                        )
+                                    }
+                                }))
+                                .children((empty && !capturing).then(|| {
+                                    status_badge(
+                                        sp,
+                                        StatusTone::Neutral,
+                                        false,
+                                        s.t("未设置", "Disabled"),
+                                    )
+                                }))
+                                .children(capturing.then(|| {
+                                    status_badge(
+                                        sp,
+                                        StatusTone::Accent,
+                                        true,
+                                        s.t("请按下新的组合键… (Esc 取消)", "Press new shortcut… (Esc to cancel)"),
+                                    )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(sp.text_muted)
+                                .child(desc),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if capturing {
+                            action_button(
+                                (id_prefix, 1usize),
+                                sp,
+                                ActionTone::Soft,
+                                None,
+                                s.t("取消", "Cancel"),
+                                true,
+                                cx.listener(|this, _, _, cx| this.cancel_hotkey_capture(cx)),
+                            )
+                            .into_any_element()
+                        } else {
+                            pill_button(
+                                (id_prefix, 0usize),
+                                sp,
+                                PillTone::Accent,
+                                None,
+                                s.t("修改", "Change"),
+                                false,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.begin_hotkey_capture(target, window, cx);
+                                }),
+                            )
+                            .into_any_element()
+                        })
+                        .children((!empty && !capturing).then(|| {
+                            action_button(
+                                (id_prefix, 2usize),
+                                sp,
+                                ActionTone::Soft,
+                                None,
+                                s.t("清除", "Clear"),
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.clear_hotkey(target, cx);
+                                }),
+                            )
+                        })),
+                )
+        };
+
+        let modifier_presets: [(&str, &str); 4] = [
+            ("Ctrl+Alt", "Ctrl+Alt+1..9"),
+            ("Ctrl+Shift", "Ctrl+Shift+1..9"),
+            ("Alt+Shift", "Alt+Shift+1..9"),
+            ("", s.t("关闭", "Disabled")),
+        ];
+        let mut mod_row = h_flex().items_center().gap(px(6.0)).flex_wrap();
+        for (idx, (val, label)) in modifier_presets.into_iter().enumerate() {
+            let active = self.config.hotkeys.soundpad_modifier.eq_ignore_ascii_case(val);
+            let val_owned = val.to_string();
+            mod_row = mod_row.child(action_button(
+                ("hotkey-sfx-mod", idx),
+                sp,
+                if active {
+                    ActionTone::Selected
+                } else {
+                    ActionTone::Soft
+                },
+                None,
+                label,
+                true,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_soundpad_hotkey_modifier(val_owned.clone(), cx);
+                }),
+            ));
+        }
+
+        let voice_row = build_row(
+            "hotkey-voice",
+            s.t("开启 / 关闭实时变声", "Toggle Voice Changer"),
+            s.t(
+                "全局快捷键，在游戏全屏或最小化到托盘时均可生效。",
+                "Global shortcut that works in fullscreen games and from the tray.",
+            ),
+            self.config.hotkeys.toggle_voice.clone(),
+            self.hotkeys.voice_available,
+            capturing_voice,
+            HotkeyCaptureTarget::ToggleVoice,
+            cx,
+        );
+        let stop_row = build_row(
+            "hotkey-stop",
+            s.t("停止播放音效", "Stop Soundpad Playback"),
+            s.t(
+                "立即停止当前正在播放的本地音效或应用音源。",
+                "Immediately stops any playing Soundpad clip or app audio.",
+            ),
+            self.config.hotkeys.stop_sfx.clone(),
+            self.hotkeys.stop_available,
+            capturing_stop,
+            HotkeyCaptureTarget::StopSfx,
+            cx,
+        );
+
+        surface_card(sp)
+            .track_focus(&self.hotkey_capture_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.hotkey_capture.is_some() {
+                    cx.stop_propagation();
+                    this.handle_hotkey_capture_keystroke(&event.keystroke, cx);
+                }
+            }))
+            .gap(px(14.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(sp.text_primary)
+                            .child(s.t("全局快捷键", "Global Shortcuts")),
+                    )
+                    .child(action_button(
+                        "btn-reset-hotkeys",
+                        sp,
+                        ActionTone::Soft,
+                        Some(IconName::RotateCcw),
+                        s.t("恢复默认", "Reset Defaults"),
+                        true,
+                        cx.listener(|this, _, _, cx| this.reset_hotkeys(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_secondary)
+                    .child(s.t(
+                        "点击「修改」后直接按下你想设置的组合键（支持 Ctrl/Alt/Shift + 键位，或 F1–F12 功能键），修改后立即生效。",
+                        "Click Change and press any key combo (Ctrl/Alt/Shift + key, or F1–F12). Changes apply immediately.",
+                    )),
+            )
+            .child(voice_row)
+            .child(stop_row)
+            .child(hairline(sp))
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(sp.layer_1)
+                    .border(px(0.5))
+                    .border_color(sp.border_subtle)
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(sp.text_primary)
+                            .child(s.t("音效板 1–9 快捷播放前缀", "Soundpad Slots 1–9 Modifier")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.text_muted)
+                            .child(s.t(
+                                "选择前缀后，按「前缀 + 数字 1~9」即可快速播放对应槽位音效。",
+                                "Press the selected modifier + 1..9 anywhere to trigger the first 9 clips.",
+                            )),
+                    )
+                    .child(mod_row),
             )
     }
 }

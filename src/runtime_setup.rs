@@ -29,6 +29,24 @@ pub enum RuntimeBackend {
     Rocm,
 }
 
+impl RuntimeBackend {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Cuda => "NVIDIA CUDA 12.8",
+            Self::CudaLegacy => "NVIDIA CUDA 12.6（旧卡兼容）",
+            Self::Rocm => "AMD 原生 ROCm 7",
+        }
+    }
+
+    pub fn short_label_en(self) -> &'static str {
+        match self {
+            Self::Cuda => "NVIDIA CUDA 12.8",
+            Self::CudaLegacy => "NVIDIA CUDA 12.6 (Legacy)",
+            Self::Rocm => "AMD Native ROCm 7",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DetectedGpuPlan {
     pub primary_gpu: String,
@@ -41,6 +59,8 @@ pub enum SetupPhase {
     #[default]
     Idle,
     CheckingLocal,
+    ScanningDisks,
+    NeedsInstall,
     Preparing,
     DownloadingUv,
     CreatingVenv,
@@ -53,17 +73,24 @@ pub enum SetupPhase {
 }
 
 impl SetupPhase {
-    pub fn is_busy(self) -> bool {
+    pub fn is_probing(self) -> bool {
+        matches!(self, Self::CheckingLocal | Self::ScanningDisks)
+    }
+
+    pub fn is_installing(self) -> bool {
         matches!(
             self,
-            Self::CheckingLocal
-                | Self::Preparing
+            Self::Preparing
                 | Self::DownloadingUv
                 | Self::CreatingVenv
                 | Self::InstallingTorch
                 | Self::InstallingDeps
                 | Self::Verifying
         )
+    }
+
+    pub fn is_busy(self) -> bool {
+        self.is_probing() || self.is_installing()
     }
 }
 
@@ -74,12 +101,22 @@ pub struct RuntimeSetupSnapshot {
     pub last_log: String,
     pub error: Option<String>,
     pub verified_runtime: Option<VerifiedRuntime>,
+    pub scan_drive_index: usize,
+    pub scan_drive_total: usize,
+    pub scan_dirs_visited: u64,
+    pub scan_current_path: String,
 }
 
 pub struct RuntimeManager {
     state: Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: Arc<AtomicBool>,
+    skip_scan: Arc<AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+enum WorkerOutcome {
+    Ready(VerifiedRuntime),
+    NeedsInstall,
 }
 
 impl RuntimeManager {
@@ -87,6 +124,7 @@ impl RuntimeManager {
         Self {
             state: Arc::new(Mutex::new(RuntimeSetupSnapshot::default())),
             cancel: Arc::new(AtomicBool::new(false)),
+            skip_scan: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         }
     }
@@ -96,37 +134,62 @@ impl RuntimeManager {
     }
 
     pub fn cancel(&self) {
+        self.skip_scan.store(false, Ordering::SeqCst);
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    pub fn start_automatic_setup(
+    /// Skips an ongoing local/full-disk scan and transitions directly to `NeedsInstall`
+    /// so the user can immediately click the install button.
+    pub fn skip_scan(&self) {
+        self.skip_scan.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Discovers existing local CUDA/ROCm PyTorch environments:
+    /// 1. Checks common local directories (including `uv` directories).
+    /// 2. Falls back to full-disk scanning if nothing is found in common directories.
+    /// 3. Automatically completes lightweight audio dependencies when a reusable GPU PyTorch is found.
+    /// 4. Stops at `SetupPhase::NeedsInstall` when no GPU PyTorch exists so the user can choose to install.
+    pub fn start_discovery(
+        &self,
+        backend: Option<RuntimeBackend>,
+        root: PathBuf,
+        server: PathBuf,
+        extra_roots: Vec<PathBuf>,
+    ) {
+        self.spawn_setup_worker(root.clone(), SetupPhase::CheckingLocal, move |state, cancel| {
+            let _lock = lock_runtime_setup(cancel)?;
+            match probe_local_runtime(backend, &extra_roots, &server, state, cancel)? {
+                LocalRuntimeProbe::Ready(runtime) => Ok(WorkerOutcome::Ready(runtime)),
+                LocalRuntimeProbe::ReusableTorch(candidate) => {
+                    update_status(state, SetupPhase::Preparing);
+                    run_reuse_pipeline(&candidate, &root, &server, state, cancel)
+                        .map(WorkerOutcome::Ready)
+                }
+                LocalRuntimeProbe::NotFound => Ok(WorkerOutcome::NeedsInstall),
+            }
+        });
+    }
+
+    /// Explicitly installs a fresh GPU PyTorch runtime after the user clicks the install button.
+    pub fn start_install(
         &self,
         backend: Option<RuntimeBackend>,
         rocm_gfx: Option<&'static str>,
         root: PathBuf,
         server: PathBuf,
-        extra_roots: Vec<PathBuf>,
     ) {
-        self.spawn_setup_worker(root.clone(), move |state, cancel| {
+        self.spawn_setup_worker(root.clone(), SetupPhase::Preparing, move |state, cancel| {
             let _lock = lock_runtime_setup(cancel)?;
-            match probe_local_runtime(backend, &extra_roots, &server, state, cancel)? {
-                LocalRuntimeProbe::Ready(runtime) => Ok(runtime),
-                LocalRuntimeProbe::ReusableTorch(candidate) => {
-                    update_status(state, SetupPhase::Preparing);
-                    run_reuse_pipeline(&candidate, &root, &server, state, cancel)
-                }
-                LocalRuntimeProbe::NotFound => {
-                    let backend = backend.ok_or("No supported NVIDIA or AMD GPU detected.")?;
-                    update_status(state, SetupPhase::Preparing);
-                    run_install_pipeline(backend, rocm_gfx, &root, &server, state, cancel)
-                }
-            }
+            let backend = backend.ok_or("No supported NVIDIA or AMD GPU detected.")?;
+            run_install_pipeline(backend, rocm_gfx, &root, &server, state, cancel)
+                .map(WorkerOutcome::Ready)
         });
     }
 
-    fn spawn_setup_worker<F>(&self, log_root: PathBuf, job: F)
+    fn spawn_setup_worker<F>(&self, log_root: PathBuf, initial_phase: SetupPhase, job: F)
     where
-        F: FnOnce(&Arc<Mutex<RuntimeSetupSnapshot>>, &AtomicBool) -> Result<VerifiedRuntime, String>
+        F: FnOnce(&Arc<Mutex<RuntimeSetupSnapshot>>, &AtomicBool) -> Result<WorkerOutcome, String>
             + Send
             + 'static,
     {
@@ -141,20 +204,33 @@ impl RuntimeManager {
                 return;
             }
             *st = RuntimeSetupSnapshot {
-                phase: SetupPhase::CheckingLocal,
+                phase: initial_phase,
                 ..Default::default()
             };
         }
         self.cancel.store(false, Ordering::SeqCst);
+        self.skip_scan.store(false, Ordering::SeqCst);
         let state = Arc::clone(&self.state);
         let cancel = Arc::clone(&self.cancel);
+        let skip_scan = Arc::clone(&self.skip_scan);
         *worker = Some(std::thread::spawn(move || {
             let result = job(&state, &cancel);
             if let Ok(mut st) = state.lock() {
                 match result {
-                    Ok(runtime) => {
+                    Ok(WorkerOutcome::Ready(runtime)) => {
                         st.phase = SetupPhase::Done;
                         st.verified_runtime = Some(runtime);
+                    }
+                    Ok(WorkerOutcome::NeedsInstall) => {
+                        st.phase = SetupPhase::NeedsInstall;
+                        st.last_log.clear();
+                        st.scan_current_path.clear();
+                    }
+                    Err(_) if skip_scan.load(Ordering::SeqCst) => {
+                        st.phase = SetupPhase::NeedsInstall;
+                        st.error = None;
+                        st.last_log.clear();
+                        st.scan_current_path.clear();
                     }
                     Err(_) if cancel.load(Ordering::SeqCst) => st.phase = SetupPhase::Cancelled,
                     Err(err) => {
@@ -205,20 +281,32 @@ impl Drop for RuntimeManager {
 impl SetupPhase {
     pub fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
+            (Self::CheckingLocal, true) => "正在检测本地常见目录（含 uv）的 PyTorch 环境…",
+            (Self::CheckingLocal, false) => {
+                "Checking common local directories (including uv) for PyTorch…"
+            }
+            (Self::ScanningDisks, true) => "常见目录未找到，正在全盘扫描 CUDA / ROCm 环境…",
+            (Self::ScanningDisks, false) => "Scanning local drives for CUDA / ROCm PyTorch…",
+            (Self::NeedsInstall, true) => "未检测到本地 CUDA / ROCm PyTorch 环境，请点击安装依赖。",
+            (Self::NeedsInstall, false) => {
+                "No local CUDA / ROCm PyTorch found. Click Install Dependencies to set up."
+            }
             (Self::Preparing, true) => "检查安装目录和可用空间",
             (Self::Preparing, false) => "Checking the destination and free space",
-            (Self::DownloadingUv, true) => "准备依赖管理工具",
-            (Self::DownloadingUv, false) => "Preparing the package manager",
-            (Self::CreatingVenv, true) => "下载 Python 并创建隔离环境",
-            (Self::CreatingVenv, false) => "Downloading Python and creating the environment",
+            (Self::DownloadingUv, true) => "准备依赖管理工具 (uv)",
+            (Self::DownloadingUv, false) => "Preparing the package manager (uv)",
+            (Self::CreatingVenv, true) => "准备 Python 并创建隔离环境",
+            (Self::CreatingVenv, false) => "Preparing Python and creating the environment",
             (Self::InstallingTorch, true) => "下载并安装 PyTorch",
             (Self::InstallingTorch, false) => "Downloading and installing PyTorch",
             (Self::InstallingDeps, true) => "安装音频和推理依赖",
             (Self::InstallingDeps, false) => "Installing audio and inference dependencies",
             (Self::Verifying, true) => "验证音频引擎和推理设备",
             (Self::Verifying, false) => "Testing the audio engine and inference device",
-            (Self::Cancelled, true) => "已取消。可重试，已缓存的依赖会复用。",
-            (Self::Cancelled, false) => "Cancelled. Retrying reuses cached dependencies.",
+            (Self::Cancelled, true) => "已取消。可重新扫描或直接安装依赖，已缓存的依赖会复用。",
+            (Self::Cancelled, false) => {
+                "Cancelled. Rescan or install dependencies; cached downloads are reused."
+            }
             _ => "",
         }
     }
@@ -369,7 +457,7 @@ pub fn check_venv_home_valid(python_exe: &Path) -> Result<(), String> {
 }
 
 /// Fast filesystem pre-filter (0ms, no subprocess): checks whether `torch/__init__.py`
-/// exists in this Python environment's `Lib/site-packages`.
+/// exists directly in this Python environment's `Lib/site-packages` or via a `.pth` link.
 pub fn python_has_torch_installed(python_exe: &Path) -> bool {
     let Some(py_dir) = python_exe.parent() else {
         return false;
@@ -378,9 +466,36 @@ pub fn python_has_torch_installed(python_exe: &Path) -> bool {
     if let Some(parent) = py_dir.parent() {
         site_dirs.push(parent.join("Lib").join("site-packages"));
     }
-    site_dirs
-        .into_iter()
-        .any(|dir| dir.join("torch").join("__init__.py").is_file())
+    site_dirs.into_iter().any(|dir| {
+        if dir.join("torch").join("__init__.py").is_file() {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pth"))
+            {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                for line in content.lines().map(str::trim) {
+                    if line.is_empty() || line.starts_with('#') || line.starts_with("import ") {
+                        continue;
+                    }
+                    let linked = Path::new(line);
+                    if linked.join("torch").join("__init__.py").is_file() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
 }
 
 fn is_windows_store_stub(path: &Path) -> bool {
@@ -465,8 +580,88 @@ fn push_managed_runtime_pythons(out: &mut Vec<PathBuf>, seen: &mut HashSet<Strin
     }
 }
 
+fn push_uv_python_install_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                push_python_candidate(out, seen, p.join("python.exe"));
+                push_python_candidate(out, seen, p.join("install").join("python.exe"));
+                push_python_candidate(out, seen, p.join("Scripts").join("python.exe"));
+            }
+        }
+    }
+}
+
+fn push_uv_venv_collection(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                push_python_candidate(out, seen, p.join("Scripts").join("python.exe"));
+                push_python_candidate(out, seen, p.join("python.exe"));
+            }
+        }
+    }
+}
+
+fn push_uv_cache_envs(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, cache_root: &Path) {
+    if !cache_root.is_dir() {
+        return;
+    }
+    for sub in ["environments-v2", "environments-v1", "builds-v0"] {
+        push_uv_venv_collection(out, seen, &cache_root.join(sub));
+    }
+}
+
+fn push_uv_candidates(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>) {
+    if let Ok(project_env) = std::env::var("UV_PROJECT_ENVIRONMENT") {
+        let dir = project_env.trim();
+        if !dir.is_empty() {
+            push_env_root_pythons(out, seen, Path::new(dir));
+        }
+    }
+    if let Ok(py_dir) = std::env::var("UV_PYTHON_INSTALL_DIR") {
+        let dir = py_dir.trim();
+        if !dir.is_empty() {
+            push_uv_python_install_dir(out, seen, Path::new(dir));
+        }
+    }
+    if let Ok(tool_dir) = std::env::var("UV_TOOL_DIR") {
+        let dir = tool_dir.trim();
+        if !dir.is_empty() {
+            push_uv_venv_collection(out, seen, Path::new(dir));
+        }
+    }
+    if let Ok(cache_dir) = std::env::var("UV_CACHE_DIR") {
+        let dir = cache_dir.trim();
+        if !dir.is_empty() {
+            push_uv_cache_envs(out, seen, Path::new(dir));
+        }
+    }
+    for env_var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(env_var) {
+            let uv_root = PathBuf::from(base).join("uv");
+            push_uv_python_install_dir(out, seen, &uv_root.join("python"));
+            push_uv_venv_collection(out, seen, &uv_root.join("tools"));
+            push_uv_cache_envs(out, seen, &uv_root.join("cache"));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let share_uv = PathBuf::from(profile).join(".local").join("share").join("uv");
+        push_uv_python_install_dir(out, seen, &share_uv.join("python"));
+        push_uv_venv_collection(out, seen, &share_uv.join("tools"));
+    }
+}
+
 /// Discovers existing local Python environments across app directories, managed runtimes,
-/// user project folders, Conda/Mamba/Miniconda installations, virtualenvs, and system Pythons.
+/// uv installations/tools/cached environments, Conda/Mamba/Miniconda, virtualenvs, and system Pythons.
 fn discover_local_python_candidates(
     extra_roots: &[PathBuf],
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
@@ -503,9 +698,13 @@ fn discover_local_python_candidates(
         }
     }
 
-    // 6. Conda environments registry (`%USERPROFILE%\.conda\environments.txt`) + standard Conda roots
+    // 6. uv managed Pythons, tool venvs, project env, and cached ephemeral environments
+    push_uv_candidates(&mut out, &mut seen);
+
+    // 7. Conda environments registry (`%USERPROFILE%\.conda\environments.txt`) + standard Conda roots
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let profile = PathBuf::from(profile);
+        push_env_root_pythons(&mut out, &mut seen, &profile);
         if let Ok(env_list) = std::fs::read_to_string(profile.join(".conda").join("environments.txt"))
         {
             for line in env_list.lines() {
@@ -540,7 +739,7 @@ fn discover_local_python_candidates(
         }
     }
 
-    // 7. System Pythons via `py -0p` and `where.exe python`.
+    // 8. System Pythons via `py -0p` and `where.exe python`.
     #[cfg(windows)]
     {
         for (prog, args) in [("py", vec!["-0p"]), ("where.exe", vec!["python"])] {
@@ -584,20 +783,86 @@ fn local_fixed_drive_roots() -> Result<Vec<PathBuf>, String> {
 }
 
 #[cfg(any(windows, test))]
-fn disk_python_candidates<'a>(root: &Path, cancel: &'a AtomicBool) -> impl Iterator<Item = PathBuf> + 'a {
+fn compact_scan_path(root: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(root) {
+        let mut parts = rel.components().take(2);
+        let mut display = root.to_path_buf();
+        if let Some(first) = parts.next() {
+            display.push(first.as_os_str());
+        }
+        if let Some(second) = parts.next() {
+            display.push(second.as_os_str());
+        }
+        return display.display().to_string();
+    }
+    path.display().to_string()
+}
+
+#[cfg(any(windows, test))]
+fn disk_python_candidates_with_progress<'a, F>(
+    root: &'a Path,
+    cancel: &'a AtomicBool,
+    mut on_dir: F,
+) -> impl Iterator<Item = PathBuf> + 'a
+where
+    F: FnMut(&Path) + 'a,
+{
     walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            !(entry.file_type().is_dir()
-                && ["$Recycle.Bin", "System Volume Information", ".git"]
-                    .iter()
-                    .any(|name| entry.file_name().eq_ignore_ascii_case(name)))
+            if !entry.file_type().is_dir() {
+                return true;
+            }
+            let name = entry.file_name();
+            let skip_anywhere = [
+                "$Recycle.Bin",
+                "System Volume Information",
+                ".git",
+                "node_modules",
+            ]
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip));
+            if skip_anywhere {
+                return false;
+            }
+            if entry.depth() == 1 {
+                let skip_root_os = [
+                    "Windows",
+                    "Recovery",
+                    "PerfLogs",
+                    "MSOCache",
+                    "Config.Msi",
+                    "$WinREAgent",
+                    "$Windows.~BT",
+                    "$Windows.~WS",
+                ]
+                .iter()
+                .any(|skip| name.eq_ignore_ascii_case(skip));
+                if skip_root_os {
+                    return false;
+                }
+            }
+            true
         })
         .take_while(move |_| !cancel.load(Ordering::Relaxed))
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file() && entry.file_name().eq_ignore_ascii_case("python.exe"))
-        .map(walkdir::DirEntry::into_path)
+        .filter_map(move |entry| {
+            if entry.file_type().is_dir() {
+                on_dir(entry.path());
+                return None;
+            }
+            if entry.file_type().is_file() && entry.file_name().eq_ignore_ascii_case("python.exe") {
+                Some(entry.into_path())
+            } else {
+                None
+            }
+        })
+}
+
+#[cfg(test)]
+fn disk_python_candidates<'a>(root: &'a Path, cancel: &'a AtomicBool) -> impl Iterator<Item = PathBuf> + 'a {
+    disk_python_candidates_with_progress(root, cancel, |_| {})
 }
 
 fn probe_local_runtime(
@@ -622,7 +887,7 @@ fn probe_local_runtime(
 
     let mut seen = HashSet::new();
     let mut reusable = None;
-    let mut inspect = |python: PathBuf| {
+    let mut inspect = |python: PathBuf| -> Option<LocalRuntimeProbe> {
         if cancel.load(Ordering::Relaxed)
             || is_windows_store_stub(&python)
             || !python_has_torch_installed(&python)
@@ -633,41 +898,109 @@ fn probe_local_runtime(
         match inspect_local_python(&python, server, backend, state, cancel) {
             Ok(LocalRuntimeProbe::Ready(runtime)) => {
                 let _ = activate_runtime(&runtime);
-                Some(runtime)
+                Some(LocalRuntimeProbe::Ready(runtime))
             }
             Ok(LocalRuntimeProbe::ReusableTorch(candidate)) => {
-                if reusable.is_none() {
-                    reusable = Some(candidate);
-                }
-                None
+                Some(LocalRuntimeProbe::ReusableTorch(candidate))
             }
             _ => None,
         }
     };
-    let candidates = active.into_iter().map(|runtime| runtime.python)
+
+    // Stage 1: Common local directories (including uv, Conda, app/managed runtimes, system Pythons).
+    let candidates = active
+        .into_iter()
+        .map(|runtime| runtime.python)
         .chain(discover_local_python_candidates(extra_roots, state, cancel));
     for python in candidates {
-        if let Some(runtime) = inspect(python) {
-            return Ok(LocalRuntimeProbe::Ready(runtime));
-        }
-    }
-
-    #[cfg(windows)]
-    for root in local_fixed_drive_roots()? {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        for python in disk_python_candidates(&root, cancel) {
-            if let Some(runtime) = inspect(python) {
-                return Ok(LocalRuntimeProbe::Ready(runtime));
+        match inspect(python) {
+            Some(LocalRuntimeProbe::Ready(runtime)) => return Ok(LocalRuntimeProbe::Ready(runtime)),
+            Some(LocalRuntimeProbe::ReusableTorch(candidate)) => {
+                if reusable.is_none() {
+                    reusable = Some(candidate);
+                }
             }
+            _ => {}
         }
     }
 
     if cancel.load(Ordering::SeqCst) {
         return Err("Installation cancelled".into());
     }
-    Ok(reusable.map_or(LocalRuntimeProbe::NotFound, LocalRuntimeProbe::ReusableTorch))
+    // If common directories already provided a working GPU PyTorch build, auto-complete audio deps
+    // immediately instead of spending minutes scanning all disks.
+    if let Some(candidate) = reusable {
+        return Ok(LocalRuntimeProbe::ReusableTorch(candidate));
+    }
+
+    // Stage 2: Full-disk scan across local fixed drives.
+    #[cfg(windows)]
+    {
+        update_status(state, SetupPhase::ScanningDisks);
+        let roots = local_fixed_drive_roots()?;
+        let total_drives = roots.len();
+        let scan_started = Instant::now();
+        let mut last_tick = Instant::now();
+        let dirs_visited = std::cell::Cell::new(0u64);
+        if let Ok(mut snap) = state.lock() {
+            snap.scan_drive_total = total_drives;
+            snap.scan_drive_index = 0;
+            snap.scan_dirs_visited = 0;
+            snap.scan_current_path.clear();
+        }
+        for (drive_idx, root) in roots.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(mut snap) = state.lock() {
+                snap.scan_drive_index = drive_idx + 1;
+                snap.scan_drive_total = total_drives;
+                snap.scan_dirs_visited = dirs_visited.get();
+                snap.scan_current_path = root.display().to_string();
+                snap.last_log = root.display().to_string();
+                snap.elapsed_secs = scan_started.elapsed().as_secs();
+            }
+            for python in disk_python_candidates_with_progress(root, cancel, |dir| {
+                let count = dirs_visited.get() + 1;
+                dirs_visited.set(count);
+                if count % 64 == 0 || last_tick.elapsed() >= Duration::from_millis(120) {
+                    last_tick = Instant::now();
+                    if let Ok(mut snap) = state.lock() {
+                        snap.scan_dirs_visited = count;
+                        snap.scan_current_path = compact_scan_path(root, dir);
+                        snap.elapsed_secs = scan_started.elapsed().as_secs();
+                    }
+                }
+            }) {
+                if let Ok(mut snap) = state.lock() {
+                    snap.scan_dirs_visited = dirs_visited.get();
+                    snap.scan_current_path = compact_scan_path(root, &python);
+                    snap.elapsed_secs = scan_started.elapsed().as_secs();
+                }
+                match inspect(python) {
+                    Some(LocalRuntimeProbe::Ready(runtime)) => {
+                        return Ok(LocalRuntimeProbe::Ready(runtime));
+                    }
+                    Some(LocalRuntimeProbe::ReusableTorch(candidate)) => {
+                        return Ok(LocalRuntimeProbe::ReusableTorch(candidate));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(mut snap) = state.lock() {
+            snap.scan_dirs_visited = dirs_visited.get();
+            snap.elapsed_secs = scan_started.elapsed().as_secs();
+        }
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Installation cancelled".into());
+    }
+    Ok(LocalRuntimeProbe::NotFound)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1159,6 +1492,72 @@ pub fn verify_runtime(
         .ok_or("The audio engine returned no verification result".into())
 }
 
+fn find_system_uv(
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Option<PathBuf> {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        for rel in [
+            PathBuf::from(".local").join("bin").join("uv.exe"),
+            PathBuf::from(".cargo").join("bin").join("uv.exe"),
+        ] {
+            let candidate = profile.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local).join("uv").join("uv.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("where.exe");
+        cmd.arg("uv");
+        if let Ok(output) = run_hidden(&mut cmd, Duration::from_secs(2), state, cancel) {
+            for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let candidate = PathBuf::from(line);
+                if candidate.is_file() && !is_windows_store_stub(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_uv_cache_dir(runtime_dir: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("UV_CACHE_DIR") {
+        let p = PathBuf::from(dir.trim());
+        if p.is_dir() {
+            return p;
+        }
+    }
+    for env_var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Ok(base) = std::env::var(env_var) {
+            let candidate = PathBuf::from(base).join("uv").join("cache");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    runtime_dir.join("uv-cache")
+}
+
+fn paths_share_drive(a: &Path, b: &Path) -> bool {
+    match (a.components().next(), b.components().next()) {
+        (Some(std::path::Component::Prefix(pa)), Some(std::path::Component::Prefix(pb))) => pa
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy()),
+        _ => false,
+    }
+}
+
 fn ensure_uv(
     tools_dir: &Path,
     download_dir: &Path,
@@ -1168,6 +1567,9 @@ fn ensure_uv(
     let uv = tools_dir.join("uv.exe");
     if uv.is_file() {
         return Ok(uv);
+    }
+    if let Some(existing) = find_system_uv(state, cancel) {
+        return Ok(existing);
     }
     std::fs::create_dir_all(tools_dir).map_err(|err| err.to_string())?;
     let script = r#"
@@ -1367,7 +1769,12 @@ fn run_reuse_pipeline(
     check_rocm_path_budget(candidate.backend, &venv_dir)?;
     let mut pending = PendingEnvironment(Some(venv_dir.clone()));
     let venv_py = venv_dir.join("Scripts").join("python.exe");
-    let cache_dir = runtime_dir.join("uv-cache");
+    let cache_dir = resolve_uv_cache_dir(runtime_dir);
+    let link_mode = if paths_share_drive(&cache_dir, &venv_dir) {
+        "hardlink"
+    } else {
+        "copy"
+    };
     let temp_dir = runtime_dir.join(".tmp");
     std::fs::create_dir_all(&temp_dir).map_err(|err| err.to_string())?;
 
@@ -1383,7 +1790,7 @@ fn run_reuse_pipeline(
     let venv_py_str = venv_py.to_string_lossy();
     let uv_envs = [
         ("UV_CACHE_DIR", cache.as_ref()),
-        ("UV_LINK_MODE", "hardlink"),
+        ("UV_LINK_MODE", link_mode),
         ("TEMP", temp.as_ref()),
         ("TMP", temp.as_ref()),
         ("UV_HTTP_TIMEOUT", "90"),
@@ -1531,7 +1938,12 @@ fn run_install_pipeline(
     let mut pending = PendingEnvironment(Some(venv_dir.clone()));
     let venv_py = venv_dir.join("Scripts").join("python.exe");
     let python_dir = runtime_dir.join(".python");
-    let cache_dir = runtime_dir.join("uv-cache");
+    let cache_dir = resolve_uv_cache_dir(runtime_dir);
+    let link_mode = if paths_share_drive(&cache_dir, &venv_dir) {
+        "hardlink"
+    } else {
+        "copy"
+    };
     let temp_dir = runtime_dir.join(".tmp");
     std::fs::create_dir_all(&temp_dir).map_err(|err| err.to_string())?;
 
@@ -1546,7 +1958,7 @@ fn run_install_pipeline(
     let uv_envs = [
         ("UV_PYTHON_INSTALL_DIR", py_dir.as_ref()),
         ("UV_CACHE_DIR", cache.as_ref()),
-        ("UV_LINK_MODE", "hardlink"),
+        ("UV_LINK_MODE", link_mode),
         ("TEMP", temp.as_ref()),
         ("TMP", temp.as_ref()),
         ("UV_HTTP_TIMEOUT", "90"),
@@ -1654,13 +2066,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disk_search_finds_nested_python_and_skips_recycle_bin() {
+    fn disk_search_finds_nested_python_and_skips_recycle_bin_windows_and_node_modules() {
         let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("easy-rvc-disk-scan-{suffix}"));
         let _cleanup = PendingEnvironment(Some(root.clone()));
         let found = root.join("Other Kits").join("portable").join("Python.EXE");
         let recycled = root.join("$Recycle.Bin").join("python.exe");
-        for file in [&found, &recycled] {
+        let win_dir = root.join("Windows").join("System32").join("python.exe");
+        let node_mod = root.join("web").join("node_modules").join("python.exe");
+        for file in [&found, &recycled, &win_dir, &node_mod] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, b"").unwrap();
         }
@@ -1668,6 +2082,29 @@ mod tests {
         assert_eq!(disk_python_candidates(&root, &cancel).collect::<Vec<_>>(), vec![found]);
         cancel.store(true, Ordering::Relaxed);
         assert!(disk_python_candidates(&root, &cancel).next().is_none());
+    }
+
+    #[test]
+    fn uv_discovery_finds_managed_python_tools_and_cached_environments() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("easy-rvc-uv-scan-{suffix}"));
+        let _cleanup = PendingEnvironment(Some(root.clone()));
+
+        let uv_py = root.join("python").join("cpython-3.12.8-windows").join("python.exe");
+        let uv_tool = root.join("tools").join("rvc-cli").join("Scripts").join("python.exe");
+        let uv_env = root.join("cache").join("environments-v2").join("abc123").join("Scripts").join("python.exe");
+        for file in [&uv_py, &uv_tool, &uv_env] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        push_uv_python_install_dir(&mut out, &mut seen, &root.join("python"));
+        push_uv_venv_collection(&mut out, &mut seen, &root.join("tools"));
+        push_uv_cache_envs(&mut out, &mut seen, &root.join("cache"));
+
+        assert_eq!(out, vec![uv_py, uv_tool, uv_env]);
     }
 
     #[cfg(windows)]
@@ -1775,6 +2212,20 @@ mod tests {
 
         assert!(python_has_torch_installed(&venv_py));
         assert!(python_has_torch_installed(&base_py));
+
+        // Also detect `.pth`-linked torch (such as Easy-RVC's own reused overlay venvs)
+        let overlay_py = root.join("overlay").join("Scripts").join("python.exe");
+        let overlay_site = root.join("overlay").join("Lib").join("site-packages");
+        std::fs::create_dir_all(overlay_py.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&overlay_site).unwrap();
+        std::fs::write(&overlay_py, b"").unwrap();
+        assert!(!python_has_torch_installed(&overlay_py));
+        std::fs::write(
+            overlay_site.join("easy_rvc_reused_torch.pth"),
+            format!("{}\n", root.join("venv").join("Lib").join("site-packages").display()),
+        )
+        .unwrap();
+        assert!(python_has_torch_installed(&overlay_py));
 
         let _ = std::fs::remove_dir_all(&root);
     }

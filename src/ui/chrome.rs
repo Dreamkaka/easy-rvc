@@ -1,6 +1,7 @@
 use crate::config::LatencyMode;
 use crate::engine_bridge::ModelLoadState;
 use crate::i18n::Strings;
+use crate::runtime_setup::SetupPhase;
 use crate::ui::app_view::EasyRvcApp;
 use crate::ui::spectrum::{
     STATUS_BAR_HEIGHT, Spectrum, StatusTone, button_semantics, hairline, icon_button, status_badge,
@@ -625,6 +626,7 @@ impl EasyRvcApp {
         let high_latency = self.telemetry.model_load == ModelLoadState::Ready
             && self.telemetry.latency_ms > 150.0;
 
+        let runtime_phase = self.runtime_setup.phase;
         let infer_text = match self.telemetry.model_load {
             ModelLoadState::Ready if self.telemetry.latency_ms > 0.0 => {
                 format!("{:.1} ms", self.telemetry.latency_ms)
@@ -637,11 +639,23 @@ impl EasyRvcApp {
             ModelLoadState::Idle if self.telemetry.engine_crashed => {
                 s.t("引擎已退出（查看日志）", "Engine Exited (Logs)").into()
             }
-            ModelLoadState::Idle if !self.checking_local_runtime() && !self.runtime_ready => {
-                s.t("待配置环境", "Setup Needed").into()
+            ModelLoadState::Idle if runtime_phase == SetupPhase::ScanningDisks => {
+                s.t("全盘扫描环境中", "Scanning Disks").into()
+            }
+            ModelLoadState::Idle if runtime_phase == SetupPhase::CheckingLocal => {
+                s.t("检测本地环境中", "Checking Local").into()
+            }
+            ModelLoadState::Idle if runtime_phase.is_installing() => {
+                s.t("安装依赖中", "Installing Deps").into()
+            }
+            ModelLoadState::Idle if !self.runtime_ready => {
+                s.t("待安装依赖", "Install Deps").into()
             }
             ModelLoadState::Idle => s.t("待机", "Idle").into(),
         };
+
+        let runtime_chip_clickable =
+            !is_failed && self.telemetry.model_load == ModelLoadState::Idle && !self.runtime_ready;
 
         let infer_color = if is_failed {
             sp.negative
@@ -649,7 +663,9 @@ impl EasyRvcApp {
             sp.notice
         } else if self.telemetry.model_load == ModelLoadState::Ready {
             sp.positive
-        } else if !self.checking_local_runtime() && !self.runtime_ready {
+        } else if runtime_phase.is_busy() {
+            sp.accent
+        } else if !self.runtime_ready {
             sp.notice
         } else {
             sp.text_secondary
@@ -707,6 +723,12 @@ impl EasyRvcApp {
                 el.cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_engine_logs(window, cx);
+                    }))
+            })
+            .when(runtime_chip_clickable, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings_section(SettingsSection::Runtime, cx);
                     }))
             })
             .child(Icon::new(IconName::Clock).size(px(11.5)).text_color(infer_color))

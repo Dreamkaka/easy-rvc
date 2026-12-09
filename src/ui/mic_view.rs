@@ -304,8 +304,8 @@ impl EasyRvcApp {
                                             .text_size(px(12.0))
                                             .text_color(sp.text_muted)
                                             .child(s.t(
-                                                "虚拟输出设备（发送给通话应用）",
-                                                "Virtual Output (Sent to Call Apps)",
+                                                "虚拟输出设备（虚拟麦克风）",
+                                                "Virtual Output (Virtual Microphone)",
                                             )),
                                     )
                                     .child(
@@ -372,6 +372,15 @@ impl EasyRvcApp {
                             .child(err.clone())
                     })),
             )
+            .children(self.vbcable_installing.then(|| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_secondary)
+                    .child(s.t(
+                        "正在下载官方驱动包，请留意管理员权限弹窗，并在弹出的安装窗口中点击「Install Driver」。",
+                        "Downloading the official driver. Approve the UAC prompt, then click 'Install Driver' in the popup.",
+                    ))
+            }))
             .children(
                 self.vbcable_install_notice
                     .as_ref()
@@ -397,6 +406,41 @@ impl EasyRvcApp {
                             .child(s.t("选择输入物理麦克风", "Select Physical Input Microphone")),
                     )
                     .child(mic_grid),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(9.0))
+                    .bg(sp.layer_1)
+                    .border(px(0.5))
+                    .border_color(sp.border_subtle)
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(sp.text_primary)
+                            .child(s.t("使用说明", "Quick Routing Tip")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.text_secondary)
+                            .child(s.t(
+                                "1. 开启变声后会自动接管系统默认麦克风，大多数游戏与语音软件可直接生效。",
+                                "1. Starting voice changing automatically sets the Windows default microphone.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.text_secondary)
+                            .child(s.t(
+                                "2. 若软件内对方听到的仍是原声，请在该软件语音设置里把「输入设备」改为 CABLE Output（不要改系统扬声器）。",
+                                "2. If an app still uses your raw mic, pick CABLE Output as its input device (never as your system speakers).",
+                            )),
+                    ),
             )
             .child(hairline(sp))
             // Collapsible Driver Maintenance entry (keeps Clean Up Names & Reinstall out of primary row)

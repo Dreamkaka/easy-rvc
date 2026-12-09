@@ -1,4 +1,5 @@
 use crate::i18n::Strings;
+use crate::runtime_setup::SetupPhase;
 use crate::scanner::VoiceModel;
 use crate::ui::app_view::{EasyRvcApp, SettingsSection};
 use crate::ui::spectrum::{
@@ -16,6 +17,10 @@ use gpui_kit::{
 use std::collections::BTreeSet;
 
 const ROOT_CATEGORY_KEY: &str = "__root__";
+const MODELSCOPE_URL: &str =
+    "https://modelscope.cn/models/aihobbyist/RVC_Model_Collection/files";
+const HUGGINGFACE_URL: &str =
+    "https://huggingface.co/chaye741/RVC-Voice-Models/tree/main";
 
 impl EasyRvcApp {
     pub fn render_home_tab(
@@ -199,8 +204,8 @@ impl EasyRvcApp {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(6.0))
-                    // Grid / List view switcher
-                    .child(
+                    // Grid / List view switcher (hidden when library is empty)
+                    .children((!self.models.is_empty()).then(|| {
                         h_flex()
                             .p(px(2.0))
                             .rounded(px(8.0))
@@ -243,8 +248,8 @@ impl EasyRvcApp {
                                     this.model_grid_view = false;
                                     cx.notify();
                                 }),
-                            )),
-                    )
+                            ))
+                    }))
                     .child(action_button(
                         "home-open-models-dir",
                         sp,
@@ -269,23 +274,29 @@ impl EasyRvcApp {
                     )),
             );
 
-        // Show left-pane setup reminder only when stacked (compact), actively installing,
-        // or GPU is unsupported — avoiding duplicate warning chrome alongside the wide inspector CTA.
+        // Show left-pane setup reminder when stacked (compact), library is empty (no inspector pane),
+        // actively installing, dependencies are missing, or GPU is unsupported.
         let setup_reminder = (!self.checking_local_runtime()
             && (!self.runtime_ready || !self.audio_env.has_vbcable())
             && (compact_card
-                || self.runtime_setup.phase.is_busy()
+                || self.models.is_empty()
+                || self.runtime_setup.phase.is_installing()
+                || (!self.runtime_ready
+                    && matches!(
+                        self.runtime_setup.phase,
+                        SetupPhase::NeedsInstall | SetupPhase::Failed | SetupPhase::Cancelled
+                    ))
                 || (!self.runtime_ready && self.gpu_plan.recommended.is_none())))
         .then(|| {
-            let busy = self.runtime_setup.phase.is_busy();
+            let installing = self.runtime_setup.phase.is_installing();
             let unsupported_gpu = !self.runtime_ready && self.gpu_plan.recommended.is_none();
-            let (tone, badge_text, desc_text, btn_label, target_section) = if busy {
+            let (tone, badge_text, desc_text, btn_label, target_section) = if installing {
                 (
                     StatusTone::Accent,
-                    s.t("配置中", "Installing"),
+                    s.t("安装中", "Installing"),
                     s.t(
-                        "正在自动安装显卡推理环境，安装完成后即可开启实时变声。",
-                        "Installing GPU inference runtime. Voice changing unlocks once finished.",
+                        "正在安装显卡推理依赖，安装完成后即可开启实时变声。",
+                        "Installing GPU inference dependencies. Voice changing unlocks once finished.",
                     ),
                     s.t("查看进度", "View Progress"),
                     SettingsSection::Runtime,
@@ -304,12 +315,12 @@ impl EasyRvcApp {
             } else if !self.runtime_ready {
                 (
                     StatusTone::Notice,
-                    s.t("环境待配置", "Setup Required"),
+                    s.t("未检测到依赖", "Deps Missing"),
                     s.t(
-                        "尚未配置显卡推理环境，当前可先导入和整理模型；开启实时变声前需完成配置。",
-                        "GPU runtime is not installed yet. You can import models now and set up runtime before starting.",
+                        "未找到本地 CUDA / ROCm PyTorch 环境，请先安装推理依赖后再开启实时变声。",
+                        "No local CUDA / ROCm PyTorch runtime found. Install dependencies before starting.",
                     ),
-                    s.t("配置变声环境", "Set Up Runtime"),
+                    s.t("安装依赖", "Install Dependencies"),
                     SettingsSection::Runtime,
                 )
             } else {
@@ -317,8 +328,8 @@ impl EasyRvcApp {
                     StatusTone::Notice,
                     s.t("缺少虚拟声卡", "VB-CABLE Missing"),
                     s.t(
-                        "尚未安装 VB-CABLE 虚拟声卡，无法将变声后的声音发送给游戏和通话应用。",
-                        "VB-CABLE is not installed yet, so voice cannot be routed to chat apps.",
+                        "尚未安装 VB-CABLE 虚拟声卡，无法将变声后的声音输出到虚拟麦克风。",
+                        "VB-CABLE is not installed yet, so voice cannot be routed to the virtual microphone.",
                     ),
                     s.t("安装虚拟声卡", "Install VB-CABLE"),
                     SettingsSection::Microphone,
@@ -480,28 +491,31 @@ impl EasyRvcApp {
                         .text_size(px(12.0))
                         .text_color(sp.text_muted)
                         .child(s.t(
-                            "1. 下载 .pth 声音模型  →  2. 放入模型文件夹（支持子目录） →  3. 返回自动识别或点右上角刷新",
-                            "1. Download .pth models  →  2. Place them in the folder (subfolders supported)  →  3. Return or click Refresh",
+                            "1. 下载 RVC 声音模型（若是 .zip 压缩包请先解压） →  2. 把 .pth 文件放入模型目录 →  3. 点右上角「刷新」",
+                            "1. Download RVC voice models (unzip .zip archives first)  →  2. Put .pth files in the folder  →  3. Click Refresh",
                         )),
                 )
                 .child(
                     h_flex().gap(px(8.0)).flex_wrap().justify_center()
                         .child(pill_button(
-                            "home-pick-models-folder", sp, PillTone::Accent, Some(IconName::FolderOpen),
-                            s.t("选择模型文件夹", "Choose Models Folder"), false,
-                            cx.listener(|this, _, window, cx| this.pick_models_folder(window, cx)),
-                        ))
-                        .child(action_button(
-                            "home-open-models-empty", sp, ActionTone::Soft, Some(IconName::FolderOpen),
-                            s.t("打开当前目录", "Open Current Folder"), false,
+                            "home-open-models-empty", sp, PillTone::Accent, Some(IconName::FolderOpen),
+                            s.t("打开模型目录", "Open Models Folder"), false,
                             cx.listener(|this, _, _, _| this.open_models_folder()),
                         ))
                         .child(action_button(
-                            "goto-settings-models", sp, ActionTone::Soft, Some(IconName::Download),
-                            s.t("获取模型资源", "Model Downloads"), false,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_settings_section(SettingsSection::Folders, cx);
-                            }),
+                            "home-pick-models-folder", sp, ActionTone::Soft, Some(IconName::FolderOpen),
+                            s.t("更换目录", "Choose Folder"), false,
+                            cx.listener(|this, _, window, cx| this.pick_models_folder(window, cx)),
+                        ))
+                        .child(action_button(
+                            "home-link-modelscope", sp, ActionTone::Soft, Some(IconName::ExternalLink),
+                            s.t("魔搭模型库（国内直连）", "ModelScope Models"), false,
+                            cx.listener(|this, _, _, _| this.open_external_link(MODELSCOPE_URL)),
+                        ))
+                        .child(action_button(
+                            "home-link-huggingface", sp, ActionTone::Soft, Some(IconName::ExternalLink),
+                            s.t("HuggingFace 模型库", "HuggingFace Models"), false,
+                            cx.listener(|this, _, _, _| this.open_external_link(HUGGINGFACE_URL)),
                         )),
                 )
                 .into_any_element()

@@ -21,11 +21,23 @@ impl EasyRvcApp {
     ) -> impl IntoElement {
         let remember = self.close_dialog_remember;
         let voice_active = self.enabled || self.mic_route_active || self.telemetry.running;
+        let runtime_installing = self.runtime_setup.phase.is_installing();
+        let runtime_probing = self.runtime_setup.phase.is_probing();
         let mic_testing = self.mic_tester.is_active();
-        let close_prompt = if voice_active {
+        let close_prompt = if runtime_installing {
+            s.t(
+                "正在后台下载并安装显卡推理依赖。最小化到托盘可继续完成安装，直接退出会中断安装进度。",
+                "GPU runtime dependencies are currently installing. Minimize to tray to let installation finish, or exit to cancel it.",
+            )
+        } else if voice_active {
             s.t(
                 "实时变声正在运行。要收进右下角托盘继续在后台变声，还是直接退出并恢复原麦克风？",
                 "Voice changing is active. Minimize to the tray to keep running, or exit and restore your microphone?",
+            )
+        } else if runtime_probing {
+            s.t(
+                "正在扫描本地显卡推理环境。最小化到托盘可继续在后台检测，或直接退出程序。",
+                "Scanning local directories for a GPU runtime. Minimize to tray to finish in the background, or exit now.",
             )
         } else if mic_testing {
             s.t(

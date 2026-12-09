@@ -99,15 +99,20 @@ impl EasyRvcApp {
 
         if !self.runtime_ready {
             self.banner_notice = Some(BannerNotice::error_with_action(
-                if self.runtime_setup.phase.is_busy() {
+                if self.runtime_setup.phase.is_probing() {
                     s.t(
-                        "变声环境正在准备，请稍候。",
-                        "The voice runtime is being prepared. Please wait.",
+                        "正在扫描本地 CUDA / ROCm 环境，请稍候。",
+                        "Scanning local directories and disks for CUDA / ROCm PyTorch. Please wait.",
+                    )
+                } else if self.runtime_setup.phase.is_installing() {
+                    s.t(
+                        "正在安装变声推理依赖，请稍候。",
+                        "Installing voice inference dependencies. Please wait.",
                     )
                 } else {
                     s.t(
-                        "变声环境暂不可用，请在「设置 → 运行环境」查看详情。",
-                        "The voice runtime is unavailable. See Settings → Runtime for details.",
+                        "未检测到本地 CUDA / ROCm PyTorch 依赖，请前往「设置 → 运行环境」点击安装。",
+                        "No local CUDA / ROCm PyTorch found. Open Settings → Runtime to install dependencies.",
                     )
                 },
                 BannerAction::OpenSettings(SettingsSection::Runtime),
@@ -145,8 +150,8 @@ impl EasyRvcApp {
         if use_virtual_output && vb_render.is_none() {
             self.banner_notice = Some(BannerNotice::error_with_action(
                 s.t(
-                    "请先安装虚拟声卡（VB-CABLE），才能将声音发送给通话应用。",
-                    "Install VB-CABLE first to route audio to call apps.",
+                    "请先安装虚拟声卡（VB-CABLE），才能将声音发送到虚拟麦克风。",
+                    "Install VB-CABLE first to route audio to the virtual microphone.",
                 ),
                 BannerAction::OpenSettings(SettingsSection::Microphone),
             ));
@@ -333,8 +338,8 @@ impl EasyRvcApp {
             let s = self.strings();
             self.banner_notice = Some(BannerNotice::error_with_action(
                 s.t(
-                    "发送到通话应用需要先配置显卡推理环境；若只想自己试听，请切回「仅扬声器」。",
-                    "Sending clips to call apps requires GPU runtime setup. Switch to Speakers Only for local preview.",
+                    "发送到麦克风需要先安装显卡推理依赖；若只想自己试听，请切回「仅扬声器」。",
+                    "Sending clips to the virtual microphone requires GPU runtime setup. Switch to Speakers Only for local preview.",
                 ),
                 BannerAction::OpenSettings(SettingsSection::Runtime),
             ));
@@ -359,7 +364,16 @@ impl EasyRvcApp {
     }
 
     pub fn play_soundpad_app(&mut self, app: AudioApp, cx: &mut Context<Self>) {
-        self.play_soundpad_app_to(app, self.soundpad_output, cx);
+        // Picking an app while in Speakers-only mode would do nothing audible unless we route it to mic.
+        let target_output = if self.soundpad_output == SoundpadOutput::Speakers {
+            self.soundpad_output = SoundpadOutput::SpeakersAndMic;
+            self.config.soundpad_output = SoundpadOutput::SpeakersAndMic;
+            self.config.save();
+            SoundpadOutput::SpeakersAndMic
+        } else {
+            self.soundpad_output
+        };
+        self.play_soundpad_app_to(app, target_output, cx);
     }
 
     pub fn play_soundpad_app_to(

@@ -1,17 +1,20 @@
-use crate::config::{CloseAction, F0Method, LatencyMode};
+use crate::config::{CloseAction, F0Method, HotkeyConfig, LatencyMode};
 use crate::engine_bridge::{EngineBridge, ModelLoadState};
 use crate::i18n::LanguageSetting;
+use crate::runtime_setup::available_gib;
 use crate::scanner::{VoiceModel, scan_models, scan_sounds};
 use crate::ui::app_view::{
-    ActiveTab, EasyRvcApp, SettingsSection, SoundpadOutput, SoundpadSource, model_load_label,
+    ActiveTab, EasyRvcApp, HotkeyCaptureTarget, SettingsSection, SoundpadOutput, SoundpadSource,
+    model_load_label,
 };
+use crate::ui::hotkeys::format_captured_keystroke;
 use crate::ui::state::{BannerAction, BannerNotice};
 use crate::ui::theme::{self, ColorScheme, ThemeMode};
 use crate::win_audio::{
     AudioEndpoint, hide_window, inspect_audio_environment, launch_vbcable_installer,
     launch_vbcable_organizer, open_folder, open_url, set_vbcable_render_visible,
 };
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, Keystroke, Window};
 use serde_json::json;
 use std::path::Path;
 
@@ -166,8 +169,8 @@ impl EasyRvcApp {
                 "麦克风将在下次开启变声时切换。",
                 "The new microphone will be used the next time you start voice changing.",
             )));
-        } else {
-            // Immediately sample the selected microphone so the user gets instant level feedback.
+        } else if self.mic_tester.is_active() {
+            // Only restart mic test if the user explicitly started testing beforehand.
             self.mic_tester.stop();
             self.start_mic_test_inner(cx);
         }
@@ -440,7 +443,7 @@ impl EasyRvcApp {
         persist: bool,
         cx: &mut Context<Self>,
     ) {
-        let clamped = db.clamp(-75.0, -10.0);
+        let clamped = db.clamp(-75.0, 0.0);
         self.config.threshold_db = clamped;
         if persist {
             self.config.save();
@@ -452,7 +455,7 @@ impl EasyRvcApp {
     }
 
     pub fn set_threshold_db(&mut self, db: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let clamped = db.clamp(-75.0, -10.0);
+        let clamped = db.clamp(-75.0, 0.0);
         self.set_threshold_db_internal(clamped, true, cx);
         self.gate_slider.update(cx, |slider, cx| {
             slider.set_value(clamped, window, cx);
@@ -566,11 +569,33 @@ impl EasyRvcApp {
             self.select_model(path, window, cx);
         }
         self.banner_notice = Some(if self.models.is_empty() {
+            let has_archive = std::fs::read_dir(&self.config.models_dir)
+                .ok()
+                .is_some_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("zip")
+                                    || ext.eq_ignore_ascii_case("7z")
+                                    || ext.eq_ignore_ascii_case("rar")
+                            })
+                    })
+                });
             BannerNotice::error_with_action(
-                s.t(
-                    "这个文件夹里没有找到 .pth 模型，请选择存放模型的文件夹。",
-                    "No .pth models were found in this folder. Choose the folder containing your models.",
-                ),
+                if has_archive {
+                    s.t(
+                        "未找到 .pth 模型，但检测到目录中有压缩包（.zip/.7z/.rar），请先解压出 .pth 文件后再刷新。",
+                        "No .pth models found, but archive files (.zip/.7z/.rar) were detected. Extract the .pth files first, then click Refresh.",
+                    )
+                } else {
+                    s.t(
+                        "这个文件夹里没有找到 .pth 模型，请放入解压后的 .pth 文件或更换模型文件夹。",
+                        "No .pth models were found in this folder. Place extracted .pth files here or choose another folder.",
+                    )
+                },
                 BannerAction::OpenSettings(SettingsSection::Folders),
             )
         } else {
@@ -776,19 +801,80 @@ impl EasyRvcApp {
         roots
     }
 
-    pub fn retry_runtime_setup(&mut self, cx: &mut Context<Self>) {
+    pub fn rescan_runtime(&mut self, cx: &mut Context<Self>) {
         if self.runtime_ready || self.runtime_setup.phase.is_busy() {
             return;
         }
-        self.runtime_manager.start_automatic_setup(
+        self.audio_env = inspect_audio_environment();
+        self.runtime_free_gib = available_gib(&self.runtime_root);
+        self.runtime_manager.start_discovery(
             self.gpu_plan.recommended,
-            self.gpu_plan.rocm_gfx,
             self.runtime_root.clone(),
             EngineBridge::resolve_server_script(),
             self.collect_runtime_probe_roots(),
         );
         self.runtime_setup = self.runtime_manager.snapshot();
         cx.notify();
+    }
+
+    pub fn skip_runtime_scan(&mut self, cx: &mut Context<Self>) {
+        self.runtime_manager.skip_scan();
+        cx.notify();
+    }
+
+    pub fn start_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_ready || self.runtime_setup.phase.is_busy() {
+            return;
+        }
+        self.runtime_free_gib = available_gib(&self.runtime_root);
+        self.runtime_manager.start_install(
+            self.gpu_plan.recommended,
+            self.gpu_plan.rocm_gfx,
+            self.runtime_root.clone(),
+            EngineBridge::resolve_server_script(),
+        );
+        self.runtime_setup = self.runtime_manager.snapshot();
+        cx.notify();
+    }
+
+    pub fn pick_runtime_folder(&mut self, cx: &mut Context<Self>) {
+        if self.folder_picker_open || self.runtime_setup.phase.is_busy() {
+            return;
+        }
+        self.folder_picker_open = true;
+        let title = self
+            .strings()
+            .t("选择运行环境安装目录", "Select Runtime Storage Folder")
+            .to_string();
+        let initial_dir = self.runtime_root.clone();
+
+        cx.spawn(async move |weak_view, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        let mut dialog = rfd::FileDialog::new().set_title(title);
+                        if initial_dir.is_dir() {
+                            dialog = dialog.set_directory(&initial_dir);
+                        }
+                        dialog.pick_folder()
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            let _ = weak_view.update(cx, |this, cx| {
+                this.folder_picker_open = false;
+                if let Some(dir) = picked {
+                    this.runtime_root = dir;
+                    this.runtime_free_gib = available_gib(&this.runtime_root);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_vbcable_install(&mut self, cx: &mut Context<Self>) {
@@ -868,10 +954,131 @@ impl EasyRvcApp {
         cx.notify();
     }
 
+    pub fn begin_hotkey_capture(
+        &mut self,
+        target: HotkeyCaptureTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkey_capture = Some(target);
+        self.hotkey_capture_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_hotkey_capture(&mut self, cx: &mut Context<Self>) {
+        if self.hotkey_capture.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn handle_hotkey_capture_keystroke(
+        &mut self,
+        ks: &Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.hotkey_capture else {
+            return;
+        };
+        let key_low = ks.key.trim().to_ascii_lowercase();
+        if key_low == "escape" {
+            self.hotkey_capture = None;
+            cx.notify();
+            return;
+        }
+        if matches!(key_low.as_str(), "control" | "alt" | "shift" | "platform" | "meta") {
+            return;
+        }
+        let s = self.strings();
+        let Some(spec) = format_captured_keystroke(ks) else {
+            self.banner_notice = Some(BannerNotice::error(s.t(
+                "请使用组合键（如 Ctrl+Alt+M、Ctrl+Shift+V）或 F1–F12 功能键，避免影响日常打字。",
+                "Use a modifier combo (e.g. Ctrl+Alt+M, Ctrl+Shift+V) or F1–F12 so normal typing isn't intercepted.",
+            )));
+            cx.notify();
+            return;
+        };
+        let other = match target {
+            HotkeyCaptureTarget::ToggleVoice => &self.config.hotkeys.stop_sfx,
+            HotkeyCaptureTarget::StopSfx => &self.config.hotkeys.toggle_voice,
+        };
+        if !other.is_empty() && other.eq_ignore_ascii_case(&spec) {
+            self.banner_notice = Some(BannerNotice::error(s.t(
+                "该快捷键已分配给另一项功能，请换一个组合键。",
+                "That shortcut is already assigned to the other action. Pick a different key.",
+            )));
+            cx.notify();
+            return;
+        }
+        match target {
+            HotkeyCaptureTarget::ToggleVoice => self.config.hotkeys.toggle_voice = spec.clone(),
+            HotkeyCaptureTarget::StopSfx => self.config.hotkeys.stop_sfx = spec.clone(),
+        }
+        self.hotkey_capture = None;
+        self.config.save();
+        self.hotkeys.rebind(&self.config.hotkeys);
+        let ok = match target {
+            HotkeyCaptureTarget::ToggleVoice => self.hotkeys.voice_available,
+            HotkeyCaptureTarget::StopSfx => self.hotkeys.stop_available,
+        };
+        self.banner_notice = Some(if ok {
+            BannerNotice::info(if s.is_zh() {
+                format!("已将快捷键设为 {spec}")
+            } else {
+                format!("Shortcut set to {spec}")
+            })
+        } else {
+            BannerNotice::error(if s.is_zh() {
+                format!("快捷键 {spec} 已被其他程序占用，请换一个组合键。")
+            } else {
+                format!("Shortcut {spec} is already in use by another app. Try another combo.")
+            })
+        });
+        cx.notify();
+    }
+
+    pub fn clear_hotkey(&mut self, target: HotkeyCaptureTarget, cx: &mut Context<Self>) {
+        self.hotkey_capture = None;
+        match target {
+            HotkeyCaptureTarget::ToggleVoice => self.config.hotkeys.toggle_voice.clear(),
+            HotkeyCaptureTarget::StopSfx => self.config.hotkeys.stop_sfx.clear(),
+        }
+        self.config.save();
+        self.hotkeys.rebind(&self.config.hotkeys);
+        cx.notify();
+    }
+
+    pub fn set_soundpad_hotkey_modifier(&mut self, modifier: String, cx: &mut Context<Self>) {
+        self.hotkey_capture = None;
+        if self.config.hotkeys.soundpad_modifier == modifier {
+            return;
+        }
+        self.config.hotkeys.soundpad_modifier = modifier;
+        self.config.save();
+        self.hotkeys.rebind(&self.config.hotkeys);
+        cx.notify();
+    }
+
+    pub fn reset_hotkeys(&mut self, cx: &mut Context<Self>) {
+        let s = self.strings();
+        self.hotkey_capture = None;
+        self.config.hotkeys = HotkeyConfig::default();
+        self.config.save();
+        self.hotkeys.rebind(&self.config.hotkeys);
+        self.banner_notice = Some(BannerNotice::info(
+            s.t("已恢复默认快捷键。", "Restored default shortcuts."),
+        ));
+        cx.notify();
+    }
+
     pub fn open_tab(&mut self, tab: ActiveTab, window: &mut Window, cx: &mut Context<Self>) {
         self.show_palette_popover = false;
+        self.hotkey_capture = None;
         let switched = self.active_tab != tab;
         if switched {
+            if self.mic_tester.is_active() {
+                self.mic_tester.stop();
+                self.mic_test_snap = self.mic_tester.snapshot();
+            }
             self.active_tab = tab;
             self.banner_notice = None;
         }
@@ -889,6 +1096,11 @@ impl EasyRvcApp {
 
     pub fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.show_palette_popover = false;
+        self.hotkey_capture = None;
+        if self.active_tab != ActiveTab::Settings && self.mic_tester.is_active() {
+            self.mic_tester.stop();
+            self.mic_test_snap = self.mic_tester.snapshot();
+        }
         self.active_tab = ActiveTab::Settings;
         self.active_settings_section = section;
         self.audio_env = inspect_audio_environment();
@@ -898,6 +1110,13 @@ impl EasyRvcApp {
 
     pub fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if self.active_settings_section != section {
+            self.hotkey_capture = None;
+            if self.active_settings_section == SettingsSection::Microphone
+                && self.mic_tester.is_active()
+            {
+                self.mic_tester.stop();
+                self.mic_test_snap = self.mic_tester.snapshot();
+            }
             self.active_settings_section = section;
             if section == SettingsSection::Microphone {
                 self.audio_env = inspect_audio_environment();

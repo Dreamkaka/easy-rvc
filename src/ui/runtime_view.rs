@@ -2,69 +2,327 @@ use crate::i18n::Strings;
 use crate::runtime_setup::{summarize_runtime_error, SetupPhase};
 use crate::ui::app_view::EasyRvcApp;
 use crate::ui::spectrum::{
-    action_button, status_badge, surface_card, ActionTone, Spectrum, StatusTone,
+    action_button, pill_button, status_badge, surface_card, ActionTone, PillTone, Spectrum,
+    StatusTone,
 };
+use crate::ui::state::truncate_display_path;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::{div, px, Context, Div, FontWeight, IntoElement, ParentElement, Styled};
+use gpui_kit::{
+    div, px, relative, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
+};
 
 impl EasyRvcApp {
+    fn render_runtime_location(
+        &self,
+        slot: usize,
+        s: Strings,
+        sp: Spectrum,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let needed = self
+            .gpu_plan
+            .recommended
+            .map(|b| b.required_gib())
+            .unwrap_or(10);
+        let space = match (s.is_zh(), self.runtime_free_gib) {
+            (true, Some(free)) => format!("可用 {free} GiB / 建议预留 {needed} GiB"),
+            (false, Some(free)) => format!("{free} GiB free / {needed} GiB recommended"),
+            (true, None) => format!("建议预留 {needed} GiB"),
+            (false, None) => format!("{needed} GiB recommended"),
+        };
+        let full_path = self.runtime_root.display().to_string();
+        let display_path = truncate_display_path(&self.runtime_root, 2);
+
+        v_flex()
+            .gap(px(5.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.text_secondary)
+                            .child(s.t("依赖安装位置", "Runtime storage")),
+                    )
+                    .children((!self.runtime_setup.phase.is_busy()).then(|| {
+                        action_button(
+                            ("runtime-choose-folder", slot),
+                            sp,
+                            ActionTone::Soft,
+                            None,
+                            s.t("更改", "Change"),
+                            true,
+                            cx.listener(|this, _, _, cx| this.pick_runtime_folder(cx)),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .id(("runtime-path-display", slot))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(sp.control_bg)
+                    .overflow_hidden()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_primary)
+                    .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
+                    .child(display_path),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_muted)
+                    .child(space),
+            )
+    }
+
     pub(super) fn render_runtime_activity(
         &self,
+        slot: usize,
         s: Strings,
         sp: Spectrum,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let phase = self.runtime_setup.phase;
+        let probing = phase.is_probing();
+        let installing = phase.is_installing();
+        let needs_install = !self.runtime_ready && phase == SetupPhase::NeedsInstall;
+        let can_install = !self.runtime_ready
+            && self.gpu_plan.recommended.is_some()
+            && matches!(
+                phase,
+                SetupPhase::NeedsInstall | SetupPhase::Failed | SetupPhase::Cancelled | SetupPhase::Idle
+            );
+        let can_rescan = !self.runtime_ready && !phase.is_busy();
+
         let (tone, status) = if self.runtime_ready {
             (StatusTone::Positive, s.t("已就绪", "Ready"))
+        } else if phase == SetupPhase::CheckingLocal {
+            (StatusTone::Accent, s.t("检测常见目录", "Checking Local"))
+        } else if phase == SetupPhase::ScanningDisks {
+            (StatusTone::Accent, s.t("全盘扫描中", "Scanning Disks"))
+        } else if installing {
+            (StatusTone::Accent, s.t("安装中", "Installing"))
+        } else if needs_install {
+            (StatusTone::Notice, s.t("未检测到依赖", "Not Installed"))
         } else if phase == SetupPhase::Failed {
-            (StatusTone::Negative, s.t("配置失败", "Setup Failed"))
+            (StatusTone::Negative, s.t("安装失败", "Setup Failed"))
         } else if phase == SetupPhase::Cancelled {
             (StatusTone::Notice, s.t("已取消", "Cancelled"))
         } else {
-            (StatusTone::Neutral, s.t("准备中", "Preparing"))
+            (StatusTone::Neutral, s.t("待检测", "Idle"))
         };
-        let installing = phase.is_busy() && phase != SetupPhase::CheckingLocal;
-        let can_retry =
-            !self.runtime_ready && matches!(phase, SetupPhase::Failed | SetupPhase::Cancelled);
+
+        let gpu_hint = if self.runtime_ready {
+            None
+        } else if let Some(gfx) = self.gpu_plan.rocm_gfx {
+            Some(if s.is_zh() {
+                format!(
+                    "已识别显卡：{}，推荐安装原生 ROCm 7 ({gfx})",
+                    self.gpu_plan.primary_gpu
+                )
+            } else {
+                format!(
+                    "Detected GPU: {}, recommended Native ROCm 7 ({gfx})",
+                    self.gpu_plan.primary_gpu
+                )
+            })
+        } else if let Some(rec) = self.gpu_plan.recommended {
+            Some(if s.is_zh() {
+                format!(
+                    "已识别显卡：{}，推荐安装 {}",
+                    self.gpu_plan.primary_gpu,
+                    rec.short_label()
+                )
+            } else {
+                format!(
+                    "Detected GPU: {}, recommended {}",
+                    self.gpu_plan.primary_gpu,
+                    rec.short_label_en()
+                )
+            })
+        } else {
+            Some(if s.is_zh() {
+                format!(
+                    "当前显卡（{}）不支持自动安装实时变声依赖；若本地已有兼容环境可点重新扫描，本机音效板试听不受影响。",
+                    self.gpu_plan.primary_gpu
+                )
+            } else {
+                format!(
+                    "No supported NVIDIA/AMD GPU detected ({}) for automatic installation. Local Soundpad preview still works.",
+                    self.gpu_plan.primary_gpu
+                )
+            })
+        };
+
+        let progress_text = if probing || installing {
+            let label = phase.label(s.is_zh());
+            let elapsed = self.runtime_setup.elapsed_secs;
+            if elapsed > 0 {
+                Some(format!("{label} ({}:{:02})", elapsed / 60, elapsed % 60))
+            } else {
+                Some(label.to_string())
+            }
+        } else {
+            None
+        };
+
+        let scan_progress_bar = (phase == SetupPhase::ScanningDisks).then(|| {
+            let total = self.runtime_setup.scan_drive_total.max(1);
+            let idx = self.runtime_setup.scan_drive_index.min(total);
+            let dirs = self.runtime_setup.scan_dirs_visited;
+            // Smooth per-drive progress estimate (each drive starts at base fraction and advances smoothly with visited dirs).
+            let within_drive = (dirs as f32 / (dirs as f32 + 1200.0)).clamp(0.05, 0.92);
+            let ratio = if idx == 0 {
+                0.08
+            } else {
+                (((idx - 1) as f32 + within_drive) / total as f32).clamp(0.06, 0.98)
+            };
+            let current = if self.runtime_setup.scan_current_path.is_empty() {
+                self.runtime_setup.last_log.clone()
+            } else {
+                self.runtime_setup.scan_current_path.clone()
+            };
+            let stats_line = if s.is_zh() {
+                if idx > 0 {
+                    format!("第 {idx}/{total} 个磁盘 · 已扫描 {dirs} 个目录")
+                } else {
+                    format!("准备扫描 {total} 个本地磁盘…")
+                }
+            } else if idx > 0 {
+                format!("Drive {idx}/{total} · {dirs} folders scanned")
+            } else {
+                format!("Preparing to scan {total} local drive(s)…")
+            };
+            v_flex()
+                .w_full()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(sp.track_bg)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(ratio)).rounded_full().bg(sp.accent)),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(sp.text_muted)
+                        .child(stats_line)
+                        .children((!current.is_empty()).then(|| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_color(sp.text_muted)
+                                .child(current)
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(sp.text_muted)
+                        .child(s.t(
+                            "如果电脑之前没装过 Python / PyTorch，可直接点击右上角「跳过扫描」立即安装。",
+                            "Never installed Python / PyTorch before? Click Skip Scan to install directly.",
+                        )),
+                )
+        });
+
+        let live_detail = if installing && !self.runtime_setup.last_log.is_empty() {
+            Some(self.runtime_setup.last_log.clone())
+        } else {
+            None
+        };
+
         v_flex()
-            .gap(px(8.0))
+            .w_full()
+            .gap(px(10.0))
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.0))
                     .flex_wrap()
-                    .child(status_badge(sp, tone, true, status))
-                    .children(installing.then(|| {
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(sp.text_secondary)
-                            .child(phase.label(s.is_zh()))
-                    }))
-                    .children(installing.then(|| {
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_wrap()
+                            .child(status_badge(sp, tone, true, status))
+                            .children(progress_text.map(|text| {
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(sp.text_secondary)
+                                    .child(text)
+                            })),
+                    )
+                    .children((probing || installing).then(|| {
                         action_button(
-                            "cancel-runtime-setup",
+                            ("cancel-runtime-setup", slot),
                             sp,
                             ActionTone::Soft,
                             None,
-                            s.t("取消安装", "Cancel Installation"),
-                            false,
-                            cx.listener(|this, _, _, cx| this.cancel_runtime_install(cx)),
-                        )
-                    }))
-                    .children(can_retry.then(|| {
-                        action_button(
-                            "retry-runtime-setup",
-                            sp,
-                            ActionTone::Soft,
-                            Some(IconName::RefreshCw),
-                            s.t("重试", "Retry"),
-                            false,
-                            cx.listener(|this, _, _, cx| this.retry_runtime_setup(cx)),
+                            if probing {
+                                s.t("跳过扫描", "Skip Scan")
+                            } else {
+                                s.t("取消安装", "Cancel Installation")
+                            },
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                if probing {
+                                    this.skip_runtime_scan(cx);
+                                } else {
+                                    this.cancel_runtime_install(cx);
+                                }
+                            }),
                         )
                     })),
             )
+            .children(scan_progress_bar)
+            .children(live_detail.map(|detail| {
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_muted)
+                    .child(detail)
+            }))
+            .children(needs_install.then(|| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_primary)
+                    .child(s.t(
+                        "已检测本地常见目录（含 uv）并完成全盘扫描，未找到可用的 CUDA / ROCm PyTorch 依赖，请点击下方按钮安装。",
+                        "Checked common local directories (including uv) and scanned local drives, but no usable CUDA / ROCm PyTorch runtime was found. Click below to install dependencies.",
+                    ))
+            }))
+            .children((phase == SetupPhase::Cancelled && !self.runtime_ready).then(|| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_secondary)
+                    .child(phase.label(s.is_zh()))
+            }))
+            .children(gpu_hint.map(|hint| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(sp.text_secondary)
+                    .child(hint)
+            }))
             .children(self.runtime_setup.error.as_ref().map(|error| {
                 let detail = if self.gpu_plan.recommended.is_none()
                     && error == "No supported NVIDIA or AMD GPU detected."
@@ -88,6 +346,42 @@ impl EasyRvcApp {
                     .text_color(sp.text_secondary)
                     .child(runtime.summary)
             }))
+            .children(
+                (can_install && !self.runtime_ready)
+                    .then(|| self.render_runtime_location(slot, s, sp, cx)),
+            )
+            .children((can_install || can_rescan).then(|| {
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .children(can_install.then(|| {
+                        pill_button(
+                            ("install-runtime-deps", slot),
+                            sp,
+                            PillTone::Accent,
+                            Some(IconName::Download),
+                            if phase == SetupPhase::Failed {
+                                s.t("重新安装依赖", "Retry Install")
+                            } else {
+                                s.t("安装依赖", "Install Dependencies")
+                            },
+                            false,
+                            cx.listener(|this, _, _, cx| this.start_runtime_install(cx)),
+                        )
+                    }))
+                    .children(can_rescan.then(|| {
+                        action_button(
+                            ("rescan-runtime-setup", slot),
+                            sp,
+                            ActionTone::Soft,
+                            Some(IconName::RefreshCw),
+                            s.t("重新扫描", "Rescan"),
+                            false,
+                            cx.listener(|this, _, _, cx| this.rescan_runtime(cx)),
+                        )
+                    }))
+            }))
     }
 
     pub(super) fn render_runtime_env_card(
@@ -105,6 +399,6 @@ impl EasyRvcApp {
                     .text_color(sp.text_primary)
                     .child(s.t("变声运行环境", "Voice Runtime")),
             )
-            .child(self.render_runtime_activity(s, sp, cx))
+            .child(self.render_runtime_activity(0, s, sp, cx))
     }
 }

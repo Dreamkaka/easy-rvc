@@ -17,6 +17,7 @@ pub enum SettingsSection {
     Runtime,
     Engine,
     Microphone,
+    Hotkeys,
     Appearance,
 }
 
@@ -27,9 +28,16 @@ impl SettingsSection {
             Self::Runtime => 1,
             Self::Engine => 2,
             Self::Microphone => 3,
-            Self::Appearance => 4,
+            Self::Hotkeys => 4,
+            Self::Appearance => 5,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyCaptureTarget {
+    ToggleVoice,
+    StopSfx,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

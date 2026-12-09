@@ -1,5 +1,6 @@
 use crate::engine_bridge::ModelLoadState;
 use crate::i18n::Strings;
+use crate::runtime_setup::SetupPhase;
 use crate::ui::app_view::{EasyRvcApp, SettingsSection, model_load_label};
 use crate::ui::spectrum::{
     ActionTone, PillTone, Spectrum, StatusTone, action_button, hairline, icon_button, kbd_chip,
@@ -52,8 +53,10 @@ impl EasyRvcApp {
     ) -> impl IntoElement {
         let on = self.enabled;
         let status = self.telemetry.model_load;
-        let runtime_busy = self.runtime_setup.phase.is_busy();
-        let needs_runtime = !self.checking_local_runtime() && !self.runtime_ready;
+        let phase = self.runtime_setup.phase;
+        let runtime_probing = phase.is_probing();
+        let runtime_installing = phase.is_installing();
+        let needs_runtime = !runtime_probing && !self.runtime_ready;
         let needs_vbcable = self.runtime_ready && !self.audio_env.has_vbcable();
 
         let title = if status != ModelLoadState::Idle {
@@ -64,12 +67,14 @@ impl EasyRvcApp {
             s.t("音频启动失败", "Audio Startup Failed")
         } else if on {
             s.t("正在启动音频", "Starting Audio")
-        } else if self.checking_local_runtime() {
-            s.t("变声准备中", "Preparing Voice Changer")
-        } else if runtime_busy {
-            s.t("正在配置环境", "Installing Runtime")
+        } else if phase == SetupPhase::ScanningDisks {
+            s.t("正在全盘扫描环境", "Scanning Disks")
+        } else if runtime_probing {
+            s.t("正在检测本地环境", "Checking Local Runtime")
+        } else if runtime_installing {
+            s.t("正在安装依赖", "Installing Dependencies")
         } else if needs_runtime {
-            s.t("待配置运行环境", "Runtime Required")
+            s.t("需安装推理依赖", "Dependencies Needed")
         } else if needs_vbcable {
             s.t("需安装虚拟声卡", "VB-CABLE Required")
         } else {
@@ -79,7 +84,7 @@ impl EasyRvcApp {
         let status_tone = match status {
             ModelLoadState::Ready => StatusTone::Positive,
             ModelLoadState::Failed => StatusTone::Negative,
-            _ if on || runtime_busy => StatusTone::Accent,
+            _ if on || runtime_probing || runtime_installing => StatusTone::Accent,
             _ if needs_runtime || needs_vbcable => StatusTone::Notice,
             _ => StatusTone::Neutral,
         };
@@ -130,10 +135,14 @@ impl EasyRvcApp {
             (s.t("取消加载", "Cancel Loading"), IconName::Power, PillTone::Negative)
         } else if on {
             (s.t("停止实时变声", "Stop Voice Changer"), IconName::Power, PillTone::Negative)
-        } else if self.checking_local_runtime() {
-            (s.t("变声准备中", "Preparing Voice Changer"), IconName::Power, PillTone::Secondary)
-        } else if runtime_busy {
-            (s.t("查看环境安装进度", "View Runtime Setup"), IconName::Download, PillTone::Accent)
+        } else if phase == SetupPhase::ScanningDisks {
+            (s.t("全盘扫描中（查看进度）", "Scanning Disks…"), IconName::Search, PillTone::Secondary)
+        } else if runtime_probing {
+            (s.t("检测本地环境中…", "Checking Runtime…"), IconName::Search, PillTone::Secondary)
+        } else if runtime_installing {
+            (s.t("查看依赖安装进度", "View Install Progress"), IconName::Download, PillTone::Accent)
+        } else if needs_runtime && self.gpu_plan.recommended.is_some() {
+            (s.t("安装推理依赖", "Install Dependencies"), IconName::Download, PillTone::Accent)
         } else if needs_runtime {
             (s.t("查看运行环境", "View Runtime"), IconName::Settings, PillTone::Accent)
         } else if needs_vbcable {
@@ -145,7 +154,7 @@ impl EasyRvcApp {
         };
 
         let precheck_note =
-            if !on && needs_runtime && !runtime_busy && self.gpu_plan.recommended.is_none() {
+            if !on && needs_runtime && !runtime_installing && self.gpu_plan.recommended.is_none() {
                 Some(s.t(
                     "未检测到受支持的 NVIDIA / AMD 独立显卡，点击下方查看硬件要求。",
                     "No supported NVIDIA/AMD GPU detected. Click below for requirements.",
@@ -164,16 +173,19 @@ impl EasyRvcApp {
                     .justify_between()
                     .gap(px(8.0))
                     .child(status_badge(sp, status_tone, true, title))
-                    .child(if self.hotkeys.voice_available {
-                        kbd_chip(sp, "Ctrl+Alt+M")
-                    } else {
-                        status_badge(
-                            sp,
-                            StatusTone::Notice,
-                            false,
-                            s.t("Ctrl+Alt+M 不可用", "Ctrl+Alt+M Unavailable"),
-                        )
-                    }),
+                    .children((!self.config.hotkeys.toggle_voice.trim().is_empty()).then(|| {
+                        let hk = self.config.hotkeys.toggle_voice.clone();
+                        if self.hotkeys.voice_available {
+                            kbd_chip(sp, hk)
+                        } else {
+                            let label = if s.is_zh() {
+                                format!("{hk} 不可用")
+                            } else {
+                                format!("{hk} Unavailable")
+                            };
+                            status_badge(sp, StatusTone::Notice, false, label)
+                        }
+                    })),
             )
             // Current voice preview strip
             .child(
@@ -349,8 +361,6 @@ impl EasyRvcApp {
                     cx.listener(move |this, _, _, cx| {
                         if this.enabled {
                             this.toggle_master_switch(cx);
-                        } else if this.checking_local_runtime() {
-                            // Wait for initial probe
                         } else if !this.runtime_ready {
                             this.open_settings_section(SettingsSection::Runtime, cx);
                         } else if !this.audio_env.has_vbcable() {
@@ -401,6 +411,15 @@ impl EasyRvcApp {
                                 .justify_between(),
                             ),
                     )
+                    .children((on && !self.config.monitor_enabled).then(|| {
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.text_muted)
+                            .child(s.t(
+                                "当前仅输出到虚拟麦克风；想自己试听变声效果请打开上方监听（建议戴耳机防啸叫）",
+                                "Currently sent to virtual mic only. Turn on Monitor above to hear yourself (use headphones).",
+                            ))
+                    }))
                     .children((!on).then(|| {
                         v_flex()
                             .w_full()

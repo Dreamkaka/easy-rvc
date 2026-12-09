@@ -68,8 +68,18 @@ impl EasyRvcApp {
                             .text_color(sp.text_primary)
                             .child(s.t("音效板", "Soundpad")),
                     )
-                    .children((!self.hotkeys.stop_available).then(|| {
-                        status_badge(sp, StatusTone::Notice, false, s.t("Ctrl+Alt+0 不可用", "Ctrl+Alt+0 Unavailable"))
+                    .children((!self.config.hotkeys.stop_sfx.trim().is_empty()).then(|| {
+                        let hk = self.config.hotkeys.stop_sfx.clone();
+                        if self.hotkeys.stop_available {
+                            kbd_chip(sp, hk)
+                        } else {
+                            let label = if s.is_zh() {
+                                format!("{hk} 不可用")
+                            } else {
+                                format!("{hk} Unavailable")
+                            };
+                            status_badge(sp, StatusTone::Notice, false, label)
+                        }
                     })),
             )
             .child(
@@ -198,11 +208,11 @@ impl EasyRvcApp {
                     .unwrap_or("VB-CABLE");
                 div().text_size(px(12.0)).text_color(sp.text_muted).child(if s.is_zh() {
                     format!(
-                        "单独发送音效时会临时将系统默认麦克风切到虚拟输出（{target_mic}），仅发送音效给通话应用。"
+                        "单独发送音效时会临时将系统默认麦克风切到虚拟麦克风（{target_mic}），仅通过麦克风输出音效。"
                     )
                 } else {
                     format!(
-                        "Temporarily routes Windows default mic to virtual output ({target_mic}) so only the clip reaches call apps."
+                        "Temporarily routes Windows default mic to virtual mic ({target_mic}) so only the clip goes through the mic."
                     )
                 })
             }))
@@ -514,14 +524,18 @@ impl EasyRvcApp {
                                             clip.group.clone()
                                         }),
                                 )
-                                .children(hotkey_slot.map(|slot| {
-                                    let shortcut = format!("Ctrl+Alt+{}", slot + 1);
-                                    if self.hotkeys.sound_available[slot] {
+                                .children(hotkey_slot.and_then(|slot| {
+                                    let shortcut = self.config.hotkeys.soundpad_slot_label(slot)?;
+                                    Some(if self.hotkeys.sound_available[slot] {
                                         kbd_chip(sp, shortcut)
                                     } else {
-                                        let label = if s.is_zh() { format!("{shortcut} 不可用") } else { format!("{shortcut} Unavailable") };
+                                        let label = if s.is_zh() {
+                                            format!("{shortcut} 不可用")
+                                        } else {
+                                            format!("{shortcut} Unavailable")
+                                        };
                                         status_badge(sp, StatusTone::Notice, false, label)
-                                    }
+                                    })
                                 })),
                         );
 

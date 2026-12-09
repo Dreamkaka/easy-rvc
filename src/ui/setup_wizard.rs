@@ -23,6 +23,8 @@ impl EasyRvcApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let vb_ok = self.audio_env.has_vbcable();
+        let rt_ok = self.runtime_ready;
+        let all_ready = vb_ok && rt_ok;
 
         block_mouse_events(
             div()
@@ -41,16 +43,16 @@ impl EasyRvcApp {
                 v_flex()
                     .id("runtime-setup-card")
                     .role(Role::Dialog)
-                    .aria_label(s.t("虚拟麦克风设置", "Virtual Microphone Setup"))
+                    .aria_label(s.t("首次环境检测与配置", "First-Run Environment Setup"))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
                             cx.stop_propagation();
                             this.dismiss_setup_wizard(window, cx);
                         }
                     }))
-                    .w(px(580.0))
+                    .w(px(600.0))
                     .max_w_full()
-                    .max_h(px(640.0))
+                    .max_h(px(680.0))
                     .overflow_hidden()
                     .rounded(px(16.0))
                     .bg(sp.layer_2)
@@ -98,26 +100,52 @@ impl EasyRvcApp {
                                             .text_size(px(16.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(sp.text_primary)
-                                            .child(s.t("虚拟麦克风设置", "Virtual Microphone Setup")),
+                                            .child(s.t("首次环境检测与配置", "First-Run Environment Setup")),
                                     ),
                             )
                             .child(icon_button(
-                                    "wizard-close-x",
-                                    sp,
-                                    s.t("关闭向导", "Close Setup"),
-                                    false,
-                                    true,
-                                    28.0,
-                                    Icon::new(IconName::X)
-                                        .size(px(14.0))
-                                        .text_color(sp.text_secondary),
-                                    cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.dismiss_setup_wizard(window, cx);
-                                    }),
-                                )),
+                                "wizard-close-x",
+                                sp,
+                                s.t("关闭向导", "Close Setup"),
+                                false,
+                                true,
+                                28.0,
+                                Icon::new(IconName::X)
+                                    .size(px(14.0))
+                                    .text_color(sp.text_secondary),
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss_setup_wizard(window, cx);
+                                }),
+                            )),
                     )
-                    // Step 1: VB-CABLE Virtual Audio Driver
+                    // Step 1: GPU PyTorch Inference Runtime
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p(px(16.0))
+                            .rounded(px(8.0))
+                            .bg(sp.layer_1)
+                            .border(px(0.5))
+                            .border_color(if rt_ok {
+                                sp.positive
+                            } else {
+                                sp.border_subtle
+                            })
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sp.text_primary)
+                                    .child(s.t(
+                                        "显卡推理依赖（PyTorch CUDA / ROCm）",
+                                        "GPU Inference Dependencies (PyTorch CUDA / ROCm)",
+                                    )),
+                            )
+                            .child(self.render_runtime_activity(1, s, sp, cx)),
+                    )
+                    // Step 2: VB-CABLE Virtual Audio Driver
                     .child(
                         v_flex()
                             .w_full()
@@ -175,13 +203,13 @@ impl EasyRvcApp {
                                                     .text_color(sp.text_muted)
                                                     .child(if vb_ok {
                                                         s.t(
-                                                            "已检测到虚拟声卡，可一键接管系统麦克风",
-                                                            "Virtual cable detected and ready for routing",
+                                                            "已检测到虚拟麦克风驱动，开启变声后会自动接管系统默认麦克风",
+                                                            "Virtual cable detected and ready for automatic mic routing",
                                                         )
                                                     } else {
                                                         s.t(
-                                                            "用于将变声输出发送给游戏、语音软件与直播工具",
-                                                            "Routes transformed voice to games and chat apps",
+                                                            "用于将变声后的声音输出到虚拟麦克风（游戏、语音软件与直播工具使用）",
+                                                            "Routes transformed voice to a virtual microphone for games and voice apps",
                                                         )
                                                     }),
                                             ),
@@ -225,8 +253,8 @@ impl EasyRvcApp {
                             .text_size(px(12.0))
                             .text_color(sp.text_secondary)
                             .child(s.t(
-                                "正在下载官方驱动包，请留意 Windows 管理员权限提示。",
-                                "Downloading the official driver. Watch for the Windows administrator prompt.",
+                                "正在下载官方驱动包，请留意管理员权限弹窗，并在弹出的安装窗口中点击「Install Driver」。",
+                                "Downloading the official driver. Approve the Windows UAC prompt, then click 'Install Driver' in the popup.",
                             ))
                     }))
                     .children(
@@ -247,14 +275,35 @@ impl EasyRvcApp {
                         h_flex()
                             .w_full()
                             .justify_end()
-                            .child(action_button(
-                                "wizard-dismiss", sp, ActionTone::Soft, None,
-                                s.t("返回主界面", "Back to Main Window"), false,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.dismiss_setup_wizard(window, cx);
-                                }),
-                            )),
+                            .child(if all_ready {
+                                pill_button(
+                                    "wizard-dismiss",
+                                    sp,
+                                    PillTone::Accent,
+                                    Some(IconName::Check),
+                                    s.t("开始使用", "Start Using Easy-RVC"),
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_setup_wizard(window, cx);
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                action_button(
+                                    "wizard-dismiss",
+                                    sp,
+                                    ActionTone::Soft,
+                                    None,
+                                    s.t("返回主界面", "Back to Main Window"),
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_setup_wizard(window, cx);
+                                    }),
+                                )
+                                .into_any_element()
+                            }),
                     ),
             )
             .focus_trap("setup-wizard-focus", &self.setup_wizard_focus),
