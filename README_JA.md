@@ -116,3 +116,9 @@ $env:PYTHONPATH = "engine"
 ## 謝辞とライセンス
 
 Rust [GPUI](https://www.gpui.rs/) および最適化版 [Applio / RVC](https://github.com/IAHispano/Applio) をベースに開発されています。詳細は [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) をご覧ください。
+
+---
+
+## ライセンス
+
+本プロジェクトは [MIT License](./LICENSE) の下で公開されています。
