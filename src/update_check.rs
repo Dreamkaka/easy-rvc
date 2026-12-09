@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const GITHUB_LATEST_URL: &str =
+const GITHUB_LATEST_API_URL: &str =
     "https://api.github.com/repos/lumia1998/easy-rvc/releases/latest";
+const GITHUB_REPO_WEB_BASE: &str = "https://github.com/lumia1998/easy-rvc";
+const GITHUB_LATEST_WEB_URL: &str = "https://github.com/lumia1998/easy-rvc/releases/latest";
 const GITHUB_RELEASES_FALLBACK: &str = "https://github.com/lumia1998/easy-rvc/releases";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,8 +351,94 @@ pub fn launch_installer(_installer_path: &Path) -> Result<(), String> {
     Err("Installer launch is only supported on Windows.".into())
 }
 
+pub fn parse_installer_name_from_sums(sums_text: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        let base = Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name);
+        let lower = base.to_ascii_lowercase();
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && lower.starts_with("easy-rvc-setup-")
+            && lower.ends_with(".exe")
+        {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+pub fn parse_release_tag_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let marker = "/releases/tag/";
+    let idx = trimmed.find(marker)?;
+    let rest = &trimmed[idx + marker.len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() || parse_semver(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
 fn fetch_latest_release(current_version: &str) -> Result<Option<ReleaseUpdate>, String> {
-    let body = http_get_text(GITHUB_LATEST_URL, current_version, 256 * 1024)?;
+    // Primary path: follow GitHub's web /releases/latest 302 redirect.
+    // Unlike api.github.com (60 req/hr per IP, frequently HTTP 403 behind shared proxies/NAT),
+    // the web redirect has no REST API rate limit and transfers only response headers.
+    match fetch_latest_release_via_redirect(current_version) {
+        Ok(res) => Ok(res),
+        Err(redirect_err) => fetch_latest_release_via_api(current_version).map_err(|api_err| {
+            if api_err.contains("HTTP 403") {
+                redirect_err
+            } else {
+                api_err
+            }
+        }),
+    }
+}
+
+fn fetch_latest_release_via_redirect(current_version: &str) -> Result<Option<ReleaseUpdate>, String> {
+    let location = http_head_redirect_location(GITHUB_LATEST_WEB_URL, current_version)?;
+    let tag = parse_release_tag_from_location(&location)
+        .ok_or_else(|| "No published release found.".to_string())?;
+    if !is_newer_version(&tag, current_version) {
+        return Ok(None);
+    }
+
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let url = format!("{GITHUB_REPO_WEB_BASE}/releases/tag/{tag}");
+    let sums_url = format!("{GITHUB_REPO_WEB_BASE}/releases/download/{tag}/SHA256SUMS.txt");
+
+    let (installer_name, checksums_url) = match http_get_text(&sums_url, current_version, 64 * 1024)
+    {
+        Ok(sums_text) => {
+            let name = parse_installer_name_from_sums(&sums_text)
+                .unwrap_or_else(|| format!("Easy-RVC-Setup-{version}.exe"));
+            (name, Some(sums_url))
+        }
+        Err(_) => (format!("Easy-RVC-Setup-{version}.exe"), None),
+    };
+    let installer_url =
+        format!("{GITHUB_REPO_WEB_BASE}/releases/download/{tag}/{installer_name}");
+
+    Ok(Some(ReleaseUpdate {
+        version,
+        url,
+        installer_name: Some(installer_name),
+        installer_url: Some(installer_url),
+        checksums_url,
+    }))
+}
+
+fn fetch_latest_release_via_api(current_version: &str) -> Result<Option<ReleaseUpdate>, String> {
+    let body = http_get_text(GITHUB_LATEST_API_URL, current_version, 256 * 1024)?;
     let json: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub response: {e}"))?;
     let tag = json
@@ -578,12 +666,133 @@ where
 }
 
 #[cfg(windows)]
+fn http_head_redirect_location(url: &str, current_version: &str) -> Result<String, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts,
+    };
+    use windows::core::PCWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain([0]).collect()
+    }
+
+    struct HandleGuard(*mut core::ffi::c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let (host, port, path) = parse_https_url(url)?;
+    unsafe {
+        let ua = wide(&format!("Easy-RVC/{current_version}"));
+        let session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHTTP initialization failed.".into());
+        }
+        let _session_guard = HandleGuard(session);
+        let _ = WinHttpSetTimeouts(session, 5000, 6000, 6000, 8000);
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let _ = WinHttpSetOption(
+            Some(session),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy.to_ne_bytes()),
+        );
+
+        let host_w = wide(&host);
+        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
+        if connect.is_null() {
+            return Err("Could not connect to GitHub.".into());
+        }
+        let _connect_guard = HandleGuard(connect);
+
+        let verb_w = wide("HEAD");
+        let path_w = wide(&path);
+        let request = WinHttpOpenRequest(
+            connect,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if request.is_null() {
+            return Err("Could not open HTTP request.".into());
+        }
+        let _req_guard = HandleGuard(request);
+
+        WinHttpSendRequest(request, None, None, 0, 0, 0)
+            .map_err(|e| format!("Network request failed: {e}"))?;
+        WinHttpReceiveResponse(request, std::ptr::null_mut())
+            .map_err(|e| format!("No response from server: {e}"))?;
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut core::ffi::c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && !(300..400).contains(&status_code)
+        {
+            return Err(format!("GitHub returned HTTP {status_code}"));
+        }
+
+        let mut loc_buf = vec![0u16; 1024];
+        let mut loc_bytes = (loc_buf.len() * std::mem::size_of::<u16>()) as u32;
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut loc_bytes,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "GitHub redirect did not include a Location header.".to_string())?;
+        let char_len = (loc_bytes as usize) / std::mem::size_of::<u16>();
+        let location = String::from_utf16_lossy(&loc_buf[..char_len.min(loc_buf.len())])
+            .trim_end_matches('\0')
+            .to_string();
+        if location.is_empty() {
+            return Err("Empty redirect Location from GitHub.".into());
+        }
+        Ok(location)
+    }
+}
+
+#[cfg(windows)]
 fn http_get_text(url: &str, current_version: &str, max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::with_capacity(4096);
+    let accept = if url.starts_with("https://api.github.com/") {
+        "Accept: application/vnd.github+json\r\n"
+    } else {
+        "Accept: */*\r\n"
+    };
     winhttp_stream(
         url,
         current_version,
-        "Accept: application/vnd.github+json\r\n",
+        accept,
         8000,
         |chunk, _| {
             if buf.len() + chunk.len() > max_bytes {
@@ -628,6 +837,11 @@ where
     file.sync_all()
         .map_err(|e| format!("Failed to flush installer: {e}"))?;
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn http_head_redirect_location(_url: &str, _current_version: &str) -> Result<String, String> {
+    Err("Update check is only supported on Windows.".into())
 }
 
 #[cfg(not(windows))]
@@ -826,5 +1040,42 @@ mod tests {
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         assert_eq!(parse_expected_sha256(text, "other.exe"), None);
+        assert_eq!(
+            parse_installer_name_from_sums(text).as_deref(),
+            Some("Easy-RVC-Setup-0.2.1.exe")
+        );
+    }
+
+    #[test]
+    fn parses_release_tag_from_github_redirect_location() {
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/lumia1998/easy-rvc/releases/tag/v0.2.1"
+            )
+            .as_deref(),
+            Some("v0.2.1")
+        );
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/lumia1998/easy-rvc/releases/tag/v0.2.2?foo=1"
+            )
+            .as_deref(),
+            Some("v0.2.2")
+        );
+        assert_eq!(
+            parse_release_tag_from_location("https://github.com/lumia1998/easy-rvc/releases"),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "hits live GitHub releases/latest redirect over the network"]
+    fn live_github_redirect_check_bypasses_api_rate_limit() {
+        let update = fetch_latest_release("0.2.0")
+            .expect("redirect check should succeed even if api.github.com returns 403")
+            .expect("should detect v0.2.1 as newer than 0.2.0");
+        assert!(is_newer_version(&update.version, "0.2.0"));
+        assert!(update.installer_url.as_deref().is_some_and(|u| u.ends_with(".exe")));
+        assert!(update.checksums_url.as_deref().is_some_and(|u| u.ends_with("SHA256SUMS.txt")));
     }
 }
