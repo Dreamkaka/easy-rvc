@@ -121,3 +121,9 @@ $env:PYTHONPATH = "engine"
 ## Acknowledgments & License
 
 Built on Rust [GPUI](https://www.gpui.rs/) and a streamlined [Applio / RVC](https://github.com/IAHispano/Applio) real-time engine. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full third-party attributions.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](./LICENSE).
