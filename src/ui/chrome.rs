@@ -14,7 +14,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, Toggled, div, px,
+    StatefulInteractiveElement, Styled, Toggled, div, img, px,
 };
 
 impl EasyRvcApp {
@@ -50,15 +50,10 @@ impl EasyRvcApp {
             ),
         ];
 
-        let brand_badge = div()
+        let brand_badge = img("brand/easy-rvc-icon.png")
             .size(px(32.0))
-            .rounded(px(9.0))
-            .bg(sp.accent)
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .child(Icon::new(IconName::AudioWaveform).size(px(16.0)).text_color(sp.on_accent));
+            .rounded(px(8.0))
+            .flex_shrink_0();
 
         let toggle_label = if collapsed { s.t("展开侧栏", "Expand Sidebar") } else { s.t("收起侧栏", "Collapse Sidebar") };
         let collapse_btn = icon_button(

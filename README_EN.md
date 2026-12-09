@@ -1,4 +1,8 @@
-# Easy-RVC
+<p align="center">
+  <img src="assets/icon.png" width="96" height="96" alt="Easy-RVC Icon" />
+</p>
+
+<h1 align="center">Easy-RVC</h1>
 
 <p align="center">
   <a href="./README.md">简体中文</a> · <b>English</b> · <a href="./README_JA.md">日本語</a>

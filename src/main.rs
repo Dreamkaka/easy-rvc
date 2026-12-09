@@ -71,10 +71,15 @@ icon_assets!(
     ]
 );
 
+const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/icon_128.png");
+
 struct EasyRvcAssets;
 
 impl AssetSource for EasyRvcAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "brand/easy-rvc-icon.png" {
+            return Ok(Some(Cow::Borrowed(BRAND_ICON_PNG)));
+        }
         if let Ok(Some(bytes)) = AppIcons.load(path) {
             return Ok(Some(bytes));
         }

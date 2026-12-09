@@ -23,8 +23,8 @@ pub use crate::ui::state::{ActiveTab, BannerAction, BannerNotice, SettingsSectio
 use crate::ui::theme;
 use crate::ui::tray::{TrayAction, TrayController};
 use crate::win_audio::{
-    AudioEnvironment, apply_recording_route, capture_recording_route, inspect_audio_environment,
-    set_vbcable_render_visible, show_window,
+    AudioEnvironment, apply_recording_route, apply_window_icon, capture_recording_route,
+    inspect_audio_environment, set_vbcable_render_visible, show_window,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -194,6 +194,7 @@ impl EasyRvcApp {
         let tray = TrayController::new(initial_strings);
         let hotkeys = GlobalHotkeyListener::start(&config.hotkeys);
         let hwnd_raw = Self::extract_hwnd(window);
+        apply_window_icon(hwnd_raw);
 
         let initial_soundpad_output = config.soundpad_output;
         let initial_pitch = config.pitch_for_model(config.selected_model_path.as_deref()) as f32;

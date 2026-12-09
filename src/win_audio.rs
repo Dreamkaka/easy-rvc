@@ -126,7 +126,7 @@ mod win_impl {
     use windows::Win32::Devices::FunctionDiscovery::{
         PKEY_DeviceInterface_FriendlyName, PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName,
     };
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
         IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
@@ -137,9 +137,12 @@ mod win_impl {
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
         STGM_READ,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+        GetSystemMetrics, LoadImageW, SendMessageW, SetForegroundWindow, ShowWindow, ICON_BIG,
+        ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_SETICON,
     };
     use windows_core::{interface, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -522,6 +525,46 @@ mod win_impl {
         }
     }
 
+    pub fn apply_window_icon(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let Ok(hmodule) = GetModuleHandleW(None) else {
+                return;
+            };
+            let hinstance = HINSTANCE(hmodule.0);
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            let icon_res = PCWSTR(1usize as *const u16);
+
+            let big_w = GetSystemMetrics(SM_CXICON).max(32);
+            let big_h = GetSystemMetrics(SM_CYICON).max(32);
+            if let Ok(handle) = LoadImageW(
+                Some(hinstance),
+                icon_res,
+                IMAGE_ICON,
+                big_w,
+                big_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            ) {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(handle.0 as isize)));
+            }
+
+            let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+            if let Ok(handle) = LoadImageW(
+                Some(hinstance),
+                icon_res,
+                IMAGE_ICON,
+                sm_w,
+                sm_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            ) {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(handle.0 as isize)));
+            }
+        }
+    }
+
     /// Downloads the complete vendor package and waits for its interactive installer.
     pub fn launch_vbcable_installer() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
@@ -794,10 +837,10 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    apply_recording_route, apply_vbcable_friendly_names_elevated, capture_recording_route,
-    hide_window, inspect_audio_environment,
-    launch_vbcable_installer, launch_vbcable_organizer, open_folder, open_url,
-    restore_recording_route, set_vbcable_render_visible, show_window,
+    apply_recording_route, apply_vbcable_friendly_names_elevated, apply_window_icon,
+    capture_recording_route, hide_window, inspect_audio_environment, launch_vbcable_installer,
+    launch_vbcable_organizer, open_folder, open_url, restore_recording_route,
+    set_vbcable_render_visible, show_window,
 };
 
 #[cfg(not(windows))]
@@ -829,6 +872,8 @@ pub fn restore_recording_route(_backup: &MicRouteBackup) -> Result<(), String> {
 pub fn hide_window(_hwnd_raw: isize) {}
 #[cfg(not(windows))]
 pub fn show_window(_hwnd_raw: isize) {}
+#[cfg(not(windows))]
+pub fn apply_window_icon(_hwnd_raw: isize) {}
 #[cfg(not(windows))]
 pub fn open_folder(_path: &str) {}
 #[cfg(not(windows))]
