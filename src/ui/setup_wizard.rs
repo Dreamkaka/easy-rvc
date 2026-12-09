@@ -167,6 +167,8 @@ impl EasyRvcApp {
                                     .gap(px(10.0))
                                     .child(
                                         v_flex()
+                                            .flex_1()
+                                            .min_w_0()
                                             .gap(px(4.0))
                                             .child(
                                                 h_flex()

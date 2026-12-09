@@ -1,39 +1,93 @@
 # Easy-RVC
 
-基于 **Rust + GPUI** 与裁剪版 **Applio RVC 引擎** 的实时变声器和 Soundpad 音效板。项目使用导出的 RVC 音色模型进行推理。
+基于 **Rust + GPUI** 原生桌面前端与深度优化 **RVC 实时推理引擎** 的轻量级实时变声器与 Soundpad 音效板。无需浏览器内核，开箱自动检测显卡与本地环境，兼顾极低延迟与极简上手体验。
+
+![Easy-RVC 实时变声主界面（浅色 · 暖陶）](docs/screenshots/home-light.png)
+
+---
 
 ## 核心特性
 
-- **极致轻量原生前端（GPUI）**：启动秒开，无需浏览器内核；收进系统托盘后停止界面刷新，GPU 占用归零。
-- **一键切换麦克风**：变声就绪后，Windows 默认录音切换至 VB-CABLE。停止、引擎失败或崩溃重启时，按原先的系统默认和通信默认恢复。
-- **多级目录自动扫描**：设置页只需指定模型目录，自动递归发现所有子目录中的 `.pth`（自动过滤训练底模 `G_*/D_*`），并自动配对同目录 `.index`，且**按模型记住上次调好的音调（Pitch）**。
-- **分贝门限 + VAD 杂音过滤**：实时可视化音量条 + 门限红线 + 智能人声检测（VAD），自动拦截呼吸声、键盘声和无人声时的背景杂音并跳过推理。
-- **内置 Soundpad 音效板 + 全局热键**：本地音效（WAV/MP3/FLAC/OGG/M4A）默认仅在本机试听。顶部可选择播放到扬声器和麦克风、仅扬声器或仅麦克风。右键音效可为本次播放单独选择输出。全屏游戏和托盘后台也可以使用全局热键：
-  - `Ctrl + Alt + M`：一键开启/关闭实时变声
-  - `Ctrl + Alt + 1` ~ `9`：直接播放音效板前 9 个音效
-  - `Ctrl + Alt + 0`：立即停止播放音效
+- **原生 GPUI 桌面前端 + 14 套工作室主题**：启动秒开、低内存占用；支持 **7 套配色（暖陶 / 松烟 / 琥珀 / 墨岩 / 钴蓝 / 绛红 / 绛紫）× 浅色 / 深色 / 跟随系统**，全部满足 WCAG AA 对比度标准；收进托盘后自动暂停 GPU 监控与高频刷新，待机占用近乎为零。
+- **全链路 GPU 实时推理加速**：
+  - **纯 PyTorch HuBERT / ContentVec**：摆脱重型 `transformers` 依赖，冷启动导入提速 **140×+**，100% 兼容标准 RVC v1/v2 `.pth` 与 `.index` 模型；
+  - **GPU 常驻 `.index` 检索 + 全链路 CUDA / HIP Graph**：开启音色相似度融合（Index）时依然全程运行在 GPU 与 CUDA Graph / SOLA Graph 中，消除 CPU↔GPU 反复同步；
+  - 支持 **FCPE（低延迟聊天）** 与 **RMVPE（唱歌/转音）** 双音高提取算法，以及 `160ms / 280ms / 440ms` 三档延迟预设。
+- **智能环境检测与一键安装（NVIDIA CUDA + AMD 原生 ROCm 7）**：
+  - 首次启动先检测本地常见目录（含 **`uv`、`Conda`、系统 Python 与虚拟环境**）以及 **VB-CABLE** 虚拟声卡驱动；
+  - 常见目录未命中时自动**多线程并行全盘扫描**（实时展示磁盘进度与目录数，支持一键「跳过扫描」）；
+  - 若已有 GPU 版 PyTorch 仅缺音频小依赖，自动 `.pth` 复用并补齐；若全盘均未安装，弹窗提示并提供 **「安装依赖」** 按钮，自动复用本机 `uv` 与缓存。
+- **一键接管麦克风 & 崩溃安全恢复**：开启变声后自动切换 Windows 默认麦克风至 VB-CABLE；停止、异常退出或重启时自动还原原默认麦克风，不留脏状态。
+- **分贝门限 + WebRTC VAD 杂音过滤**：实时电平表与降噪门限红线 `1:1` 对齐，自动过滤呼吸声、键盘声和背景杂音并在静音时跳过推理。
+- **内置 Soundpad 音效板 + 应用音源 + 自定义全局快捷键**：
+  - 支持 WAV / MP3 / FLAC / OGG / M4A 本地音效与任意软件音频捕获（如音乐播放器/浏览器）；
+  - 三种清晰去向：**扬声器和麦克风** / **仅扬声器（免装推理环境即可试听）** / **仅麦克风**；
+  - 所有全局热键均可在 **「设置 → 快捷键」** 中直接按键录制并实时生效（默认 `Ctrl+Alt+M` 开关变声、`Ctrl+Alt+0` 停止音效、`Ctrl+Alt+1~9` 播放音效）。
 
-- **应用音源**：让音乐软件开始播放，再在音效板点「选择应用」。右键应用可选择本次输出。「仅麦克风」会将该应用切到虚拟声卡，并在断开时尝试恢复原设备。该模式的应用音量由 Windows 混音器控制。
-- **首次关闭友好弹窗**：第一次点击关闭按钮时弹窗询问「最小化到后台（托盘）」还是「直接退出」，支持记住选择并在设置中随时修改。
+---
 
-## 直接运行与打包单文件安装程序
+## 界面预览
 
-- **自动检测与一键安装推理环境**：
-  - 启动后先检测本地常见目录（含 `uv`、Conda、系统 Python）以及 VB-CABLE 驱动；若未找到则并行全盘扫描本地磁盘（支持查看进度和一键跳过）。
-  - 找到完整环境直接使用；找到可用的显卡版 PyTorch 时自动补齐缺失的轻量音频依赖；若全盘均未找到，则弹窗提示并提供「安装依赖」按钮，默认安装到 `%LOCALAPPDATA%\EasyRVC\runtime`（可自由更改目录，并自动复用本机 `uv` 与缓存）。
-    - **NVIDIA 显卡**：现代 RTX / GTX 16 使用 CUDA 12.8，老款 GTX 10 / 9 使用 CUDA 12.6（PyTorch 2.7.1）。
-    - **支持的 AMD 显卡**：按型号匹配 Windows ROCm 7 架构。
-- **一键打包标准单文件安装程序 `Easy-RVC-Setup-<version>.exe`**：
-  ```powershell
-  # 若本机未装 Inno Setup 6，先执行一次：winget install JRSoftware.InnoSetup
-  .\scripts\build_installer.ps1
-  ```
-  编译完成后会在 `dist/` 生成单个标准安装程序，默认装入 `Program Files\Easy-RVC`。
-- **开发调试 / 便携目录运行**：可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat)。
+### 1. 实时变声与多套工作室主题
 
-## 开发构建与首次使用
+| 深色 · 钴蓝（Cobalt） | 深色 · 松烟（Sage） |
+| :---: | :---: |
+| ![深色钴蓝](docs/screenshots/home-dark-cobalt.png) | ![深色松烟](docs/screenshots/home-dark-sage.png) |
 
-### 1. 重新编译 GPUI Release 正式版
+| 快捷明暗 / 配色浮窗 | 外观、配色与关闭行为设置 |
+| :---: | :---: |
+| ![快捷配色浮窗](docs/screenshots/theme-palette-popover.png) | ![外观与配色设置](docs/screenshots/settings-appearance.png) |
+
+### 2. 首次环境检测向导 & Soundpad 音效板
+
+| 首次环境检测与配置（PyTorch + VB-CABLE） | Soundpad 音效板 & 应用音源 |
+| :---: | :---: |
+| ![首次环境检测向导](docs/screenshots/setup-wizard.png) | ![Soundpad 音效板](docs/screenshots/soundpad.png) |
+
+### 3. 偏好设置全览
+
+| 模型与音效目录（内置模型库直达） | 显卡运行环境（CUDA / ROCm 状态） |
+| :---: | :---: |
+| ![模型与音效目录](docs/screenshots/settings-folders.png) | ![运行环境](docs/screenshots/settings-runtime.png) |
+
+| 声音算法、延迟预设与音色相似度 | 麦克风测试、虚拟声卡与路由说明 |
+| :---: | :---: |
+| ![算法与延迟](docs/screenshots/settings-engine.png) | ![麦克风与虚拟声卡](docs/screenshots/settings-microphone.png) |
+
+| 自定义全局快捷键（实时按键录入） |
+| :---: |
+| ![全局快捷键](docs/screenshots/settings-hotkeys.png) |
+
+---
+
+## 硬件与运行环境支持
+
+| 显卡类型 | 自动匹配方案 |
+| :--- | :--- |
+| **NVIDIA RTX 20 / 30 / 40 / 50、GTX 16 系列** | PyTorch CUDA 12.8（`cu128`） |
+| **NVIDIA GTX 10 / 9、MX 等老卡** | PyTorch 2.7.1 + CUDA 12.6（`cu126`） |
+| **AMD RX 9000 (RDNA 4) / RX 7000 (RDNA 3) / Ryzen AI Max (RDNA 3.5)** | Windows 原生 AMD ROCm 7（按 `gfx` 架构自动匹配） |
+| **核显 / 无独显** | 本地 Soundpad 音效板试听与麦克风测试可正常使用 |
+
+> 依赖默认安装在 `%LOCALAPPDATA%\EasyRVC\runtime`（支持在弹窗或「设置 → 运行环境」中自定义更短路径，自动满足 Windows ROCm `MAX_PATH` 安全上限）。
+
+---
+
+## 快速开始
+
+1. 从 [Releases](https://github.com/lumia1998/easy-rvc/releases) 下载 `Easy-RVC-Setup-<version>.exe` 安装并启动。
+2. 首次启动会自动检测本机 PyTorch（含 `uv` / Conda / 全盘扫描）与 VB-CABLE 驱动：
+   - 已有本地 CUDA / ROCm PyTorch 时会自动复用并补齐轻量音频依赖；
+   - 若未检测到依赖，在弹窗或「设置 → 运行环境」点击 **安装依赖** 即可一键完成；
+   - 若尚未安装虚拟麦克风驱动，点击 **安装驱动**，在弹出的 VB-Audio 窗口中点击 `Install Driver`（如提示重启请先重启 Windows）。
+3. 将解压后的 `.pth` 模型（及可选 `.index` 文件）放入模型文件夹（支持多级子目录，按模型自动记忆音调 Pitch）。
+4. 回到 **实时变声** 页选择音色，点击 **开启实时变声**（或按 `Ctrl+Alt+M`）即可生效。若某款游戏或语音软件未跟随系统默认麦克风，在该软件语音设置中将输入设备选为 `CABLE Output` 即可。
+
+---
+
+## 从源码构建与打包安装程序
+
+### 1. 编译 Release 版本
 
 ```powershell
 # GPUI Release 构建需将 Windows SDK 的 fxc.exe 与 cargo 加入 PATH
@@ -42,17 +96,28 @@ $env:PATH = "$fxc;$env:USERPROFILE\.cargo\bin;$env:PATH"
 cargo build --release
 ```
 
-### 2. 首次使用步骤
+### 2. 打包单文件 Windows 安装程序
 
-1. 若系统尚未安装虚拟声卡，在向导中点击 **安装驱动**，按提示确认管理员权限并运行 VB-CABLE 安装程序。按驱动提示重启 Windows 后，Easy-RVC 会自动重新检测。
-2. 在首页选择存放 `.pth` 模型的文件夹，或在「设置」里查看推荐下载地址。模型文件夹支持多级子文件夹。
-3. 回到「首页变声」，选择音色模型，点击 **立即开启** 即可全局生效。
+```powershell
+# 若本机未装 Inno Setup 6，先执行：winget install JRSoftware.InnoSetup
+.\scripts\build_installer.ps1
+```
 
-### 实时推理与显存
+编译完成后会在 `dist/` 生成 `Easy-RVC-Setup-<version>.exe`。开发调试也可直接运行 [`start-easy-rvc.bat`](./start-easy-rvc.bat)。
 
-- 引擎读取模型声明的输出采样率，并统一重采样到 48 kHz 进行实时混音。兼容 40、44.1 和 48 kHz 等使用受支持声码器的 RVC 导出模型。
-- AMD RDNA 4（`gfx120x`）原生 ROCm 默认以 FP16 运行 ContentVec 和 RMVPE 的神经网络。合成器和音频处理采用 FP32。需要对比时，可在 PowerShell 中设定 `$env:EASY_RVC_FP16 = "0"` 后启动程序。
-- 音色索引按需加载到 CPU。FAISS 的 IVF 近似检索每次最多搜索 48 个分区，只把混合后的特征送回 GPU。将索引强度设为 0 会释放索引内存。
-- v1 模型支持 256 维投影索引和与嵌入器匹配的原始 HuBERT 索引。使用原始索引时，先检索再投影到模型所需的 256 维。
-- 麦克风采集和变声推理异步运行。音效板独立播放，模型加载或运行失败期间会静音麦克风通道。
-- 耳返启动时优先选用 Windows 普通默认播放设备，首页显示实际打开的输出设备。音效板单独使用时，播放结束后恢复默认麦克风。
+### 3. 运行测试
+
+```powershell
+# Rust 单元测试（42 项）
+cargo test
+
+# Python 实时音频与声码器单元测试（21 项）
+$env:PYTHONPATH = "engine"
+.\engine\.venv\Scripts\python.exe -m unittest discover -s engine\tests -v
+```
+
+---
+
+## 致谢与第三方声明
+
+核心推理模块基于开源 [Applio / RVC](https://github.com/IAHispano/Applio) 裁剪优化，桌面 UI 基于 Rust [GPUI](https://www.gpui.rs/) 构建。完整开源许可与归属信息请见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
