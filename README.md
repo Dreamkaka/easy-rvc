@@ -74,7 +74,7 @@
 | **AMD RX 9000 (RDNA 4) / RX 7000 (RDNA 3) / Ryzen AI Max (RDNA 3.5)** | Windows 原生 AMD ROCm 7（按 `gfx` 架构自动匹配） |
 | **核显 / 无独显** | 本地 Soundpad 音效板试听与麦克风测试开箱可用 |
 
-> 推理依赖默认安装在 `%LOCALAPPDATA%\EasyRVC\runtime`（可在向导或「设置 → 运行环境」中自定义更短路径，自动满足 Windows ROCm 路径长度安全上限）。
+> 推理依赖默认安装在 `%LOCALAPPDATA%\EasyRVC\runtime`（可在向导或「设置 → 运行环境」中自定义更短路径，自动满足 Windows ROCm 路径长度安全上限）。简体中文系统默认自动启用国内下载加速源（南大 PyTorch / 阿里云 & 清华 PyPI / npmmirror Python / HF-Mirror 权重），可在「设置 → 运行环境」随时切换为 `自动 / 国内镜像 / 官方源`，且任意源失败均会自动回退备用源。
 
 ---
 

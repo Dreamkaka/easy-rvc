@@ -142,3 +142,38 @@ class ModelRateTests(unittest.TestCase):
                 edge_err = torch.sqrt(torch.mean((out[:32] - ideal[:32]) ** 2)).item()
                 self.assertLess(mid_err, 5e-4)
                 self.assertLess(edge_err, 2e-3)
+
+    def test_huggingface_url_candidates_honors_mirror_and_fallbacks(self):
+        import os
+        from rvc.lib.tools.http_download import huggingface_url_candidates
+
+        prev = os.environ.get("EASY_RVC_HF_ENDPOINT")
+        prev_hf = os.environ.get("HF_ENDPOINT")
+        try:
+            os.environ["EASY_RVC_HF_ENDPOINT"] = "https://hf-mirror.com/"
+            urls = huggingface_url_candidates("IAHispano/Applio/resolve/main/Resources/predictors/fcpe.pt")
+            self.assertEqual(
+                urls,
+                [
+                    "https://hf-mirror.com/IAHispano/Applio/resolve/main/Resources/predictors/fcpe.pt",
+                    "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/predictors/fcpe.pt",
+                ],
+            )
+            os.environ["EASY_RVC_HF_ENDPOINT"] = "https://huggingface.co"
+            urls_off = huggingface_url_candidates("IAHispano/Applio/resolve/main/Resources/predictors/fcpe.pt")
+            self.assertEqual(
+                urls_off,
+                [
+                    "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/predictors/fcpe.pt",
+                    "https://hf-mirror.com/IAHispano/Applio/resolve/main/Resources/predictors/fcpe.pt",
+                ],
+            )
+        finally:
+            if prev is None:
+                os.environ.pop("EASY_RVC_HF_ENDPOINT", None)
+            else:
+                os.environ["EASY_RVC_HF_ENDPOINT"] = prev
+            if prev_hf is None:
+                os.environ.pop("HF_ENDPOINT", None)
+            else:
+                os.environ["HF_ENDPOINT"] = prev_hf

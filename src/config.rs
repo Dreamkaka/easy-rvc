@@ -144,6 +144,24 @@ mod tests {
     }
 
     #[test]
+    fn download_mirror_defaults_to_auto_and_roundtrips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.download_mirror, DownloadMirror::Auto);
+        assert!(DownloadMirror::China.use_china_mirrors());
+        assert_eq!(DownloadMirror::China.hf_endpoint(), "https://hf-mirror.com");
+        assert!(!DownloadMirror::Official.use_china_mirrors());
+        assert_eq!(
+            DownloadMirror::Official.hf_endpoint(),
+            "https://huggingface.co"
+        );
+        for mode in DownloadMirror::ALL {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            let decoded: DownloadMirror = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+    }
+
+    #[test]
     fn switch_without_backup_only_clears_matching_process_and_endpoint() {
         let backup = AppOutputBackup::new_for_test(
             4242,
@@ -253,6 +271,45 @@ pub enum CloseAction {
     Ask,
     MinimizeToTray,
     Exit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadMirror {
+    #[default]
+    Auto,
+    China,
+    Official,
+}
+
+impl DownloadMirror {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::China, Self::Official];
+
+    pub fn use_china_mirrors(self) -> bool {
+        match self {
+            Self::China => true,
+            Self::Official => false,
+            Self::Auto => {
+                crate::i18n::LanguageSetting::Auto.resolve() == crate::i18n::ActiveLang::ZhCn
+            }
+        }
+    }
+
+    pub fn hf_endpoint(self) -> &'static str {
+        if self.use_china_mirrors() {
+            "https://hf-mirror.com"
+        } else {
+            "https://huggingface.co"
+        }
+    }
+
+    pub fn label(self, s: Strings) -> &'static str {
+        match self {
+            Self::Auto => s.t("自动", "Auto"),
+            Self::China => s.t("国内镜像", "China Mirrors"),
+            Self::Official => s.t("官方源", "Official"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +464,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub color_scheme: ColorScheme,
     pub language: LanguageSetting,
+    #[serde(default)]
+    pub download_mirror: DownloadMirror,
 }
 
 /// Candidate root directories ordered from the executable's location upward (up to 4 levels),
@@ -554,6 +613,7 @@ impl Default for AppConfig {
             theme_mode: ThemeMode::System,
             color_scheme: ColorScheme::Terracotta,
             language: LanguageSetting::Auto,
+            download_mirror: DownloadMirror::Auto,
         }
     }
 }

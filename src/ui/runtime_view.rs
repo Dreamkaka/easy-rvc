@@ -1,9 +1,10 @@
+use crate::config::DownloadMirror;
 use crate::i18n::Strings;
 use crate::runtime_setup::{summarize_runtime_error, SetupPhase};
 use crate::ui::app_view::EasyRvcApp;
 use crate::ui::spectrum::{
-    action_button, pill_button, status_badge, surface_card, ActionTone, PillTone, Spectrum,
-    StatusTone,
+    action_button, hairline, pill_button, status_badge, surface_card, ActionTone, PillTone,
+    Spectrum, StatusTone,
 };
 use crate::ui::state::truncate_display_path;
 use gpui_kit::assets::IconName;
@@ -15,6 +16,75 @@ use gpui_kit::{
 };
 
 impl EasyRvcApp {
+    fn render_download_mirror_row(
+        &self,
+        slot: usize,
+        s: Strings,
+        sp: Spectrum,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current = self.config.download_mirror;
+        let busy = self.runtime_setup.phase.is_busy();
+        let china_active = current.use_china_mirrors();
+        let hint = if china_active {
+            s.t(
+                "已启用国内加速源（南大 PyTorch / 阿里云 PyPI / HF-Mirror），失败自动回退官方源",
+                "China mirrors active (NJU PyTorch / Aliyun PyPI / HF-Mirror) with automatic official fallback",
+            )
+        } else {
+            s.t(
+                "使用官方源下载，网络异常时自动回退备用镜像",
+                "Using official sources with automatic mirror fallback",
+            )
+        };
+
+        v_flex()
+            .w_full()
+            .gap(px(6.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(sp.text_secondary)
+                            .child(s.t("依赖与模型下载源", "Download mirror")),
+                    )
+                    .child(h_flex().items_center().gap(px(4.0)).children(
+                        DownloadMirror::ALL.into_iter().enumerate().map(|(i, option)| {
+                            let selected = option == current;
+                            pill_button(
+                                ("runtime-mirror", slot * 10 + i),
+                                sp,
+                                if selected {
+                                    PillTone::Accent
+                                } else {
+                                    PillTone::Secondary
+                                },
+                                None,
+                                option.label(s),
+                                selected,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !busy {
+                                        this.set_download_mirror(option, cx);
+                                    }
+                                }),
+                            )
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(sp.text_muted)
+                    .child(hint),
+            )
+    }
+
     fn render_runtime_location(
         &self,
         slot: usize,
@@ -412,6 +482,10 @@ impl EasyRvcApp {
                 (can_install && !self.runtime_ready)
                     .then(|| self.render_runtime_location(slot, s, sp, cx)),
             )
+            .children(
+                (slot == 1 && !self.runtime_ready)
+                    .then(|| self.render_download_mirror_row(slot, s, sp, cx)),
+            )
             .children((can_install || can_rescan).then(|| {
                 h_flex()
                     .items_center()
@@ -480,5 +554,7 @@ impl EasyRvcApp {
                     )),
             )
             .child(self.render_runtime_activity(0, None, s, sp, cx))
+            .child(hairline(sp))
+            .child(self.render_download_mirror_row(0, s, sp, cx))
     }
 }

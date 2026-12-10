@@ -120,3 +120,49 @@ def download_http(
                 raise
             print(f"Retrying download ({attempt + 1}/{retries})…", flush=True)
             time.sleep(0.25 * 2**attempt)
+
+
+def huggingface_url_candidates(repo_path: str) -> list[str]:
+    """Return ordered primary + fallback download URLs honoring EASY_RVC_HF_ENDPOINT / HF_ENDPOINT."""
+    rel = repo_path.lstrip("/")
+    configured = (
+        os.environ.get("EASY_RVC_HF_ENDPOINT")
+        or os.environ.get("HF_ENDPOINT")
+        or ""
+    ).strip().rstrip("/")
+    bases = []
+    if configured.startswith(("https://", "http://")):
+        bases.append(configured)
+    for fallback in ("https://huggingface.co", "https://hf-mirror.com"):
+        if fallback not in bases:
+            bases.append(fallback)
+    return [f"{base}/{rel}" for base in bases]
+
+
+def download_huggingface_file(
+    repo_path: str, destination, progress=None, sha256=None, cancel_event=None
+):
+    """Download a HuggingFace asset with automatic fallback between hf-mirror.com and huggingface.co."""
+    urls = huggingface_url_candidates(repo_path)
+    last_error = None
+    for idx, url in enumerate(urls):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("下载已取消")
+        try:
+            return download_http(
+                url,
+                destination,
+                progress=progress,
+                sha256=sha256,
+                cancel_event=cancel_event,
+            )
+        except InterruptedError:
+            raise
+        except Exception as error:
+            last_error = error
+            if idx + 1 < len(urls):
+                print(
+                    f"Download failed from {url} ({error}); falling back to {urls[idx + 1]}...",
+                    flush=True,
+                )
+    raise last_error

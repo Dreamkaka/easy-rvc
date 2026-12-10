@@ -853,6 +853,10 @@ class RealtimeAudioEngine:
         except Exception:
             pass
 
+        hf_ep = str(cfg.get("hf_endpoint") or "").strip().rstrip("/")
+        if hf_ep.startswith("https://"):
+            os.environ["EASY_RVC_HF_ENDPOINT"] = hf_ep
+
         self.model_path = cfg.get("model_path", "") or ""
         self.index_path = cfg.get("index_path", "") or ""
         self.pitch = int(cfg.get("pitch", 0))

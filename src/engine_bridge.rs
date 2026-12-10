@@ -146,6 +146,7 @@ pub struct StartEngineParams {
     pub voice_enabled: bool,
     pub sfx_volume: f32,
     pub sfx_monitor: bool,
+    pub hf_endpoint: String,
 }
 
 struct ChildHandle {
@@ -165,6 +166,7 @@ pub struct EngineBridge {
     stop_cv: Arc<Condvar>,
     handle: Arc<Mutex<Option<ChildHandle>>>,
     runtime: Mutex<Option<VerifiedRuntime>>,
+    hf_endpoint: Mutex<String>,
 }
 
 impl EngineBridge {
@@ -175,6 +177,15 @@ impl EngineBridge {
             stop_cv: Arc::new(Condvar::new()),
             handle: Arc::new(Mutex::new(None)),
             runtime: Mutex::new(None),
+            hf_endpoint: Mutex::new(
+                crate::config::DownloadMirror::Auto.hf_endpoint().to_string(),
+            ),
+        }
+    }
+
+    pub fn set_hf_endpoint(&self, endpoint: &str) {
+        if let Ok(mut guard) = self.hf_endpoint.lock() {
+            *guard = endpoint.to_string();
         }
     }
 
@@ -252,9 +263,15 @@ impl EngineBridge {
         }
         let cache_dir = crate::config::assets_cache_dir();
         let _ = std::fs::create_dir_all(&cache_dir);
+        let hf_endpoint = self
+            .hf_endpoint
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| crate::config::DownloadMirror::Auto.hf_endpoint().to_string());
         cmd.env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .env("EASY_RVC_CACHE_DIR", &cache_dir)
+            .env("EASY_RVC_HF_ENDPOINT", &hf_endpoint)
             .arg("-u")
             .arg(&script)
             .stdin(Stdio::piped())
@@ -665,6 +682,7 @@ impl EngineBridge {
             "voice_enabled": params.voice_enabled,
             "sfx_volume": params.sfx_volume,
             "sfx_monitor": params.sfx_monitor,
+            "hf_endpoint": params.hf_endpoint,
         }));
         if let Err(error) = &result {
             if let Ok(mut t) = self.telemetry.lock() {
@@ -1235,6 +1253,7 @@ mod tests {
                 voice_enabled: true,
                 sfx_volume: 0.85,
                 sfx_monitor: true,
+                hf_endpoint: "https://huggingface.co".into(),
             })
             .unwrap_err();
         assert!(err.contains("推理环境") || err.contains("runtime"));

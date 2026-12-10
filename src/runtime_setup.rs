@@ -149,6 +149,7 @@ impl RuntimeManager {
         root: PathBuf,
         server: PathBuf,
         extra_roots: Vec<PathBuf>,
+        use_china_mirrors: bool,
     ) {
         self.spawn_setup_worker(root.clone(), SetupPhase::CheckingLocal, move |state, cancel| {
             let _lock = lock_runtime_setup(cancel)?;
@@ -156,8 +157,15 @@ impl RuntimeManager {
                 LocalRuntimeProbe::Ready(runtime) => Ok(WorkerOutcome::Ready(runtime)),
                 LocalRuntimeProbe::ReusableTorch(candidate) => {
                     update_status(state, SetupPhase::Preparing);
-                    run_reuse_pipeline(&candidate, &root, &server, state, cancel)
-                        .map(WorkerOutcome::Ready)
+                    run_reuse_pipeline(
+                        &candidate,
+                        &root,
+                        &server,
+                        use_china_mirrors,
+                        state,
+                        cancel,
+                    )
+                    .map(WorkerOutcome::Ready)
                 }
                 LocalRuntimeProbe::NotFound => Ok(WorkerOutcome::NeedsInstall),
             }
@@ -171,12 +179,21 @@ impl RuntimeManager {
         rocm_gfx: Option<&'static str>,
         root: PathBuf,
         server: PathBuf,
+        use_china_mirrors: bool,
     ) {
         self.spawn_setup_worker(root.clone(), SetupPhase::Preparing, move |state, cancel| {
             let _lock = lock_runtime_setup(cancel)?;
             let backend = backend.ok_or("No supported NVIDIA or AMD GPU detected.")?;
-            run_install_pipeline(backend, rocm_gfx, &root, &server, state, cancel)
-                .map(WorkerOutcome::Ready)
+            run_install_pipeline(
+                backend,
+                rocm_gfx,
+                &root,
+                &server,
+                use_china_mirrors,
+                state,
+                cancel,
+            )
+            .map(WorkerOutcome::Ready)
         });
     }
 
@@ -1613,9 +1630,40 @@ fn paths_share_drive(a: &Path, b: &Path) -> bool {
     }
 }
 
+const PYTHON_BUILD_STANDALONE_CHINA_MIRROR: &str =
+    "https://registry.npmmirror.com/-/binary/python-build-standalone";
+
+pub fn pypi_index_candidates(use_china_mirrors: bool) -> &'static [&'static str] {
+    if use_china_mirrors {
+        &[
+            "https://mirrors.aliyun.com/pypi/simple",
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+            "https://pypi.org/simple",
+        ]
+    } else {
+        &[
+            "https://pypi.org/simple",
+            "https://mirrors.aliyun.com/pypi/simple",
+        ]
+    }
+}
+
+pub fn pytorch_cuda_index_candidates(cu_tag: &str, use_china_mirrors: bool) -> Vec<String> {
+    let tag = cu_tag.trim().trim_matches('/');
+    let nju = format!("https://mirrors.nju.edu.cn/pytorch/whl/{tag}");
+    let sjtu = format!("https://mirror.sjtu.edu.cn/pytorch-wheels/{tag}");
+    let official = format!("https://download.pytorch.org/whl/{tag}");
+    if use_china_mirrors {
+        vec![nju, sjtu, official]
+    } else {
+        vec![official, nju]
+    }
+}
+
 fn ensure_uv(
     tools_dir: &Path,
     download_dir: &Path,
+    use_china_mirrors: bool,
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
@@ -1631,18 +1679,68 @@ fn ensure_uv(
         $ErrorActionPreference = 'Stop'
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $zip = Join-Path $env:EASY_RVC_DOWNLOAD_DIR 'uv.zip'
-        Invoke-WebRequest -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile $zip -UseBasicParsing -TimeoutSec 180
-        Expand-Archive -LiteralPath $zip -DestinationPath $env:EASY_RVC_DOWNLOAD_DIR -Force
-        $exe = Get-ChildItem -LiteralPath $env:EASY_RVC_DOWNLOAD_DIR -Recurse -Filter 'uv.exe' -File | Select-Object -First 1
-        if (!$exe) { throw 'The uv archive is missing uv.exe' }
-        Move-Item -LiteralPath $exe.FullName -Destination $env:EASY_RVC_UV_PATH -Force
+        $extractDir = Join-Path $env:EASY_RVC_DOWNLOAD_DIR 'uv-extract'
+
+        function Try-ExtractUvZip([string]$url) {
+            if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue }
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
+            Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
+            $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'uv.exe' -File | Select-Object -First 1
+            if (!$exe) { throw 'The downloaded uv archive is missing uv.exe' }
+            Move-Item -LiteralPath $exe.FullName -Destination $env:EASY_RVC_UV_PATH -Force
+        }
+
+        function Try-PypiUvWheel([string]$indexUrl) {
+            $base = [Uri]$indexUrl
+            $html = (Invoke-WebRequest -Uri $base -UseBasicParsing -TimeoutSec 20).Content
+            $ms = [regex]::Matches($html, 'href="([^"]*uv-([0-9]+\.[0-9]+\.[0-9]+)-[^"]*win_amd64\.whl[^"]*)"')
+            if ($ms.Count -eq 0) { throw "No win_amd64 wheel found at $indexUrl" }
+            $best = $ms | ForEach-Object {
+                [PSCustomObject]@{
+                    Ver  = [version]$_.Groups[2].Value
+                    Href = ($_.Groups[1].Value -replace '#.*$','')
+                }
+            } | Sort-Object Ver -Descending | Select-Object -First 1
+            $wheelUrl = [Uri]::new($base, $best.Href).AbsoluteUri
+            Try-ExtractUvZip $wheelUrl
+        }
+
+        $china = ($env:EASY_RVC_USE_CHINA_MIRRORS -eq '1')
+        $attempts = if ($china) {
+            @(
+                { Try-PypiUvWheel 'https://mirrors.aliyun.com/pypi/simple/uv/' },
+                { Try-PypiUvWheel 'https://pypi.tuna.tsinghua.edu.cn/simple/uv/' },
+                { Try-ExtractUvZip 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' }
+            )
+        } else {
+            @(
+                { Try-ExtractUvZip 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' },
+                { Try-PypiUvWheel 'https://mirrors.aliyun.com/pypi/simple/uv/' }
+            )
+        }
+
+        $lastErr = $null
+        foreach ($step in $attempts) {
+            try {
+                & $step
+                if (Test-Path -LiteralPath $env:EASY_RVC_UV_PATH) { exit 0 }
+            } catch {
+                $lastErr = $_
+            }
+        }
+        throw "Failed to download uv from all sources: $lastErr"
     "#;
     let mut command = Command::new("powershell.exe");
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("EASY_RVC_DOWNLOAD_DIR", download_dir)
-        .env("EASY_RVC_UV_PATH", &uv);
-    run_hidden(&mut command, Duration::from_secs(210), state, cancel)?;
+        .env("EASY_RVC_UV_PATH", &uv)
+        .env(
+            "EASY_RVC_USE_CHINA_MIRRORS",
+            if use_china_mirrors { "1" } else { "0" },
+        );
+    run_hidden(&mut command, Duration::from_secs(240), state, cancel)?;
     Ok(uv)
 }
 
@@ -1756,11 +1854,49 @@ fn resolve_base_python_for_reuse(python_exe: &Path) -> PathBuf {
     python_exe.to_path_buf()
 }
 
+fn run_uv_pip_across_indices(
+    uv: &Path,
+    base_args: &[&str],
+    index_flag: &str,
+    indices: &[&str],
+    uv_envs: &[(&str, &str)],
+    state: &Arc<Mutex<RuntimeSetupSnapshot>>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for (idx, url) in indices.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Installation cancelled".into());
+        }
+        let mut args: Vec<&str> = Vec::with_capacity(base_args.len() + 2);
+        args.extend_from_slice(&base_args[..2]); // "pip", "install"
+        args.push(index_flag);
+        args.push(url);
+        args.extend_from_slice(&base_args[2..]);
+        match run_hidden_command(uv, &args, uv_envs, state, cancel) {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(err);
+                }
+                last_err = err;
+                if idx + 1 < indices.len() {
+                    if let Ok(mut st) = state.lock() {
+                        st.last_log = format!("镜像源暂不可用，自动切换备用源 ({})…", indices[idx + 1]);
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn install_aux_rvc_deps(
     uv: &Path,
     venv_py_str: &str,
     uv_envs: &[(&str, &str)],
     only_missing: Option<&[String]>,
+    use_china_mirrors: bool,
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -1787,6 +1923,7 @@ fn install_aux_rvc_deps(
             Some(list) => list.iter().any(|m| m.eq_ignore_ascii_case(pkg)),
         }
     };
+    let pypi_mirrors = pypi_index_candidates(use_china_mirrors);
 
     // Install packages that declare a `torch` dependency with `--no-deps` so PyPI can NEVER
     // replace the installed NVIDIA CUDA or AMD ROCm PyTorch build with a CPU wheel.
@@ -1799,7 +1936,15 @@ fn install_aux_rvc_deps(
         }
     }
     if no_deps_count > 0 {
-        run_hidden_command(uv, &no_deps_args, uv_envs, state, cancel)?;
+        run_uv_pip_across_indices(
+            uv,
+            &no_deps_args,
+            "--index-url",
+            pypi_mirrors,
+            uv_envs,
+            state,
+            cancel,
+        )?;
     }
 
     let mut general_args: Vec<&str> = vec![
@@ -1817,7 +1962,15 @@ fn install_aux_rvc_deps(
         }
     }
     if general_count > 0 {
-        run_hidden_command(uv, &general_args, uv_envs, state, cancel)?;
+        run_uv_pip_across_indices(
+            uv,
+            &general_args,
+            "--index-url",
+            pypi_mirrors,
+            uv_envs,
+            state,
+            cancel,
+        )?;
     }
 
     Ok(())
@@ -1837,6 +1990,7 @@ fn prepare_uv_workspace(
     runtime_dir: &Path,
     backend: RuntimeBackend,
     min_free_gib: u64,
+    use_china_mirrors: bool,
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
 ) -> Result<UvWorkspace, String> {
@@ -1868,7 +2022,13 @@ fn prepare_uv_workspace(
     std::fs::create_dir_all(&temp_dir).map_err(|err| err.to_string())?;
 
     update_status(state, SetupPhase::DownloadingUv);
-    let uv = ensure_uv(&runtime_dir.join("tools"), &temp_dir, state, cancel)?;
+    let uv = ensure_uv(
+        &runtime_dir.join("tools"),
+        &temp_dir,
+        use_china_mirrors,
+        state,
+        cancel,
+    )?;
     let _ = std::fs::remove_file(temp_dir.join("uv.zip"));
 
     Ok(UvWorkspace {
@@ -1913,10 +2073,18 @@ fn run_reuse_pipeline(
     candidate: &ReusableLocalTorch,
     runtime_dir: &Path,
     server: &Path,
+    use_china_mirrors: bool,
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
 ) -> Result<VerifiedRuntime, String> {
-    let ws = prepare_uv_workspace(runtime_dir, candidate.backend, 1, state, cancel)?;
+    let ws = prepare_uv_workspace(
+        runtime_dir,
+        candidate.backend,
+        1,
+        use_china_mirrors,
+        state,
+        cancel,
+    )?;
     let base_python = resolve_base_python_for_reuse(&candidate.python);
     let base_py_str = base_python.to_string_lossy();
     let cache = ws.cache_dir.to_string_lossy();
@@ -1964,8 +2132,23 @@ fn run_reuse_pipeline(
     if candidate.missing.iter().any(|m| m.eq_ignore_ascii_case("torchaudio")) {
         update_status(state, SetupPhase::InstallingTorch);
         let ta_spec = format!("torchaudio=={}", candidate.torch_version);
-        let idx_url = if candidate.backend == RuntimeBackend::Rocm {
-            "https://repo.amd.com/rocm/whl-multi-arch/".to_string()
+        if candidate.backend == RuntimeBackend::Rocm {
+            run_hidden_command(
+                &ws.uv,
+                &[
+                    "pip",
+                    "install",
+                    "--python",
+                    &venv_py_str,
+                    "--no-deps",
+                    "--index-url",
+                    "https://repo.amd.com/rocm/whl-multi-arch/",
+                    &ta_spec,
+                ],
+                &uv_envs,
+                state,
+                cancel,
+            )?;
         } else {
             let cu_tag = candidate
                 .torch_version
@@ -1973,19 +2156,30 @@ fn run_reuse_pipeline(
                 .nth(1)
                 .filter(|t| t.starts_with("cu"))
                 .unwrap_or("cu128");
-            format!("https://download.pytorch.org/whl/{cu_tag}")
-        };
-        run_hidden_command(
-            &ws.uv,
-            &["pip", "install", "--python", &venv_py_str, "--no-deps", "--index-url", &idx_url, &ta_spec],
-            &uv_envs,
-            state,
-            cancel,
-        )?;
+            let mirrors = pytorch_cuda_index_candidates(cu_tag, use_china_mirrors);
+            let mirror_refs: Vec<&str> = mirrors.iter().map(String::as_str).collect();
+            run_uv_pip_across_indices(
+                &ws.uv,
+                &["pip", "install", "--python", &venv_py_str, "--no-deps", &ta_spec],
+                "--index-url",
+                &mirror_refs,
+                &uv_envs,
+                state,
+                cancel,
+            )?;
+        }
     }
 
     update_status(state, SetupPhase::InstallingDeps);
-    install_aux_rvc_deps(&ws.uv, &venv_py_str, &uv_envs, Some(&candidate.missing), state, cancel)?;
+    install_aux_rvc_deps(
+        &ws.uv,
+        &venv_py_str,
+        &uv_envs,
+        Some(&candidate.missing),
+        use_china_mirrors,
+        state,
+        cancel,
+    )?;
     finalize_verified_runtime(ws, runtime_dir, candidate.backend, server, state, cancel)
 }
 
@@ -1994,10 +2188,18 @@ fn run_install_pipeline(
     rocm_gfx: Option<&'static str>,
     runtime_dir: &Path,
     server: &Path,
+    use_china_mirrors: bool,
     state: &Arc<Mutex<RuntimeSetupSnapshot>>,
     cancel: &AtomicBool,
 ) -> Result<VerifiedRuntime, String> {
-    let ws = prepare_uv_workspace(runtime_dir, backend, backend.required_gib(), state, cancel)?;
+    let ws = prepare_uv_workspace(
+        runtime_dir,
+        backend,
+        backend.required_gib(),
+        use_china_mirrors,
+        state,
+        cancel,
+    )?;
     let python_dir = runtime_dir.join(".python");
     let py_dir = python_dir.to_string_lossy();
     let cache = ws.cache_dir.to_string_lossy();
@@ -2016,34 +2218,71 @@ fn run_install_pipeline(
     ];
 
     update_status(state, SetupPhase::CreatingVenv);
-    run_hidden_command(
-        &ws.uv,
-        &["venv", "--managed-python", "--python", "3.12", &venv],
-        &uv_envs,
-        state,
-        cancel,
-    )?;
+    if use_china_mirrors {
+        let mut py_mirror_envs = uv_envs.to_vec();
+        py_mirror_envs.push(("UV_PYTHON_INSTALL_MIRROR", PYTHON_BUILD_STANDALONE_CHINA_MIRROR));
+        if let Err(err) = run_hidden_command(
+            &ws.uv,
+            &["venv", "--managed-python", "--python", "3.12", &venv],
+            &py_mirror_envs,
+            state,
+            cancel,
+        ) {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(err);
+            }
+            if let Ok(mut st) = state.lock() {
+                st.last_log = "Python 国内镜像暂不可用，正在自动回退官方源…".into();
+            }
+            let _ = std::fs::remove_dir_all(&ws.venv_dir);
+            run_hidden_command(
+                &ws.uv,
+                &["venv", "--managed-python", "--python", "3.12", &venv],
+                &uv_envs,
+                state,
+                cancel,
+            )?;
+        }
+    } else {
+        run_hidden_command(
+            &ws.uv,
+            &["venv", "--managed-python", "--python", "3.12", &venv],
+            &uv_envs,
+            state,
+            cancel,
+        )?;
+    }
+
     update_status(state, SetupPhase::InstallingTorch);
     match backend {
         RuntimeBackend::Cuda => {
-            run_hidden_command(
+            let mirrors = pytorch_cuda_index_candidates("cu128", use_china_mirrors);
+            let mirror_refs: Vec<&str> = mirrors.iter().map(String::as_str).collect();
+            run_uv_pip_across_indices(
                 &ws.uv,
-                &[
-                    "pip", "install", "--python", &venv_py_str, "--index-url",
-                    "https://download.pytorch.org/whl/cu128", "torch", "torchaudio",
-                ],
+                &["pip", "install", "--python", &venv_py_str, "torch", "torchaudio"],
+                "--index-url",
+                &mirror_refs,
                 &uv_envs,
                 state,
                 cancel,
             )?;
         }
         RuntimeBackend::CudaLegacy => {
-            run_hidden_command(
+            let mirrors = pytorch_cuda_index_candidates("cu126", use_china_mirrors);
+            let mirror_refs: Vec<&str> = mirrors.iter().map(String::as_str).collect();
+            run_uv_pip_across_indices(
                 &ws.uv,
                 &[
-                    "pip", "install", "--python", &venv_py_str, "--index-url",
-                    "https://download.pytorch.org/whl/cu126", "torch==2.7.1", "torchaudio==2.7.1",
+                    "pip",
+                    "install",
+                    "--python",
+                    &venv_py_str,
+                    "torch==2.7.1",
+                    "torchaudio==2.7.1",
                 ],
+                "--index-url",
+                &mirror_refs,
                 &uv_envs,
                 state,
                 cancel,
@@ -2053,14 +2292,24 @@ fn run_install_pipeline(
             let gfx = rocm_gfx.ok_or("A supported AMD GPU is required for ROCm")?;
             let rocm_pkg = format!("rocm[libraries,device-{gfx}]==7.14.1");
             let torch_pkg = format!("torch[device-{gfx}]==2.11.0+rocm7.14.1");
-            run_hidden_command(
+            let pypi_mirrors = pypi_index_candidates(use_china_mirrors);
+            run_uv_pip_across_indices(
                 &ws.uv,
                 &[
-                    "pip", "install", "--python", &venv_py_str, "--index-url",
-                    "https://repo.amd.com/rocm/whl-multi-arch/", "--extra-index-url",
-                    "https://pypi.org/simple", "--index-strategy", "unsafe-best-match",
-                    &rocm_pkg, &torch_pkg, "torchaudio==2.11.0+rocm7.14.1",
+                    "pip",
+                    "install",
+                    "--python",
+                    &venv_py_str,
+                    "--index-url",
+                    "https://repo.amd.com/rocm/whl-multi-arch/",
+                    "--index-strategy",
+                    "unsafe-best-match",
+                    &rocm_pkg,
+                    &torch_pkg,
+                    "torchaudio==2.11.0+rocm7.14.1",
                 ],
+                "--extra-index-url",
+                pypi_mirrors,
                 &uv_envs,
                 state,
                 cancel,
@@ -2069,7 +2318,15 @@ fn run_install_pipeline(
     }
 
     update_status(state, SetupPhase::InstallingDeps);
-    install_aux_rvc_deps(&ws.uv, &venv_py_str, &uv_envs, None, state, cancel)?;
+    install_aux_rvc_deps(
+        &ws.uv,
+        &venv_py_str,
+        &uv_envs,
+        None,
+        use_china_mirrors,
+        state,
+        cancel,
+    )?;
     finalize_verified_runtime(ws, runtime_dir, backend, server, state, cancel)
 }
 
@@ -2291,5 +2548,25 @@ mod tests {
         assert!(!old_managed.exists(), "should clean up superseded Easy-RVC-managed venv");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mirror_candidates_order_china_and_official_with_fallback() {
+        let pypi_cn = pypi_index_candidates(true);
+        assert_eq!(pypi_cn[0], "https://mirrors.aliyun.com/pypi/simple");
+        assert_eq!(*pypi_cn.last().unwrap(), "https://pypi.org/simple");
+
+        let pypi_off = pypi_index_candidates(false);
+        assert_eq!(pypi_off[0], "https://pypi.org/simple");
+        assert!(pypi_off.len() >= 2);
+
+        let pt_cn = pytorch_cuda_index_candidates("cu128", true);
+        assert_eq!(pt_cn[0], "https://mirrors.nju.edu.cn/pytorch/whl/cu128");
+        assert_eq!(pt_cn[1], "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128");
+        assert_eq!(pt_cn[2], "https://download.pytorch.org/whl/cu128");
+
+        let pt_off = pytorch_cuda_index_candidates("cu126", false);
+        assert_eq!(pt_off[0], "https://download.pytorch.org/whl/cu126");
+        assert_eq!(pt_off[1], "https://mirrors.nju.edu.cn/pytorch/whl/cu126");
     }
 }

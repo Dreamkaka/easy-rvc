@@ -1,4 +1,4 @@
-use crate::config::{CloseAction, F0Method, HotkeyConfig, LatencyMode};
+use crate::config::{CloseAction, DownloadMirror, F0Method, HotkeyConfig, LatencyMode};
 use crate::engine_bridge::{EngineBridge, ModelLoadState};
 use crate::i18n::LanguageSetting;
 use crate::model_import::import_paths_into_models_dir;
@@ -362,6 +362,12 @@ impl EasyRvcApp {
         if let Some(rt) = self.engine.verified_runtime() {
             lines.push(format!("Runtime Python: {} ({})", rt.python.display(), rt.summary));
         }
+        lines.push(format!(
+            "Download Mirror: {:?} (china={}, hf={})",
+            self.config.download_mirror,
+            self.config.download_mirror.use_china_mirrors(),
+            self.config.download_mirror.hf_endpoint(),
+        ));
         if let Some(err) = &self.runtime_setup.error {
             lines.push(format!("Runtime Error: {err}"));
         }
@@ -1009,8 +1015,19 @@ impl EasyRvcApp {
             self.runtime_root.clone(),
             EngineBridge::resolve_server_script(),
             self.collect_runtime_probe_roots(),
+            self.config.download_mirror.use_china_mirrors(),
         );
         self.runtime_setup = self.runtime_manager.snapshot();
+        cx.notify();
+    }
+
+    pub fn set_download_mirror(&mut self, mirror: DownloadMirror, cx: &mut Context<Self>) {
+        if self.config.download_mirror == mirror {
+            return;
+        }
+        self.config.download_mirror = mirror;
+        self.config.save();
+        self.engine.set_hf_endpoint(mirror.hf_endpoint());
         cx.notify();
     }
 
@@ -1029,6 +1046,7 @@ impl EasyRvcApp {
             self.gpu_plan.rocm_gfx,
             self.runtime_root.clone(),
             EngineBridge::resolve_server_script(),
+            self.config.download_mirror.use_china_mirrors(),
         );
         self.runtime_setup = self.runtime_manager.snapshot();
         cx.notify();

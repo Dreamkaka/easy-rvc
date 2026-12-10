@@ -295,6 +295,7 @@ impl EasyRvcApp {
             voice_enabled: enable_rvc,
             sfx_volume: self.config.sfx_volume,
             sfx_monitor: self.config.sfx_monitor,
+            hf_endpoint: self.config.download_mirror.hf_endpoint().to_string(),
         };
 
         let started = self.engine.start_stream(params);

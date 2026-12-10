@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from rvc.lib.tools.http_download import download_http
+from rvc.lib.tools.http_download import download_huggingface_file
 
 
 def _resolve_predictor_path(name):
@@ -31,8 +31,8 @@ def predictor_path(name, progress_cb=None, cancel_event=None):
                 mb = received / (1024 * 1024)
                 progress_cb(f"正在下载音高模型 {name} ({mb:.1f} MB)...")
 
-        download_http(
-            f"https://huggingface.co/IAHispano/Applio/resolve/main/Resources/predictors/{name}",
+        download_huggingface_file(
+            f"IAHispano/Applio/resolve/main/Resources/predictors/{name}",
             path,
             progress=_on_progress,
             cancel_event=cancel_event,

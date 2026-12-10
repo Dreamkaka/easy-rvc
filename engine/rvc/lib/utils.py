@@ -313,7 +313,7 @@ def get_hubert_model_class():
 def load_embedding(
     embedder_model, custom_embedder=None, progress_cb=None, cancel_event=None
 ):
-    from rvc.lib.tools.http_download import download_http
+    from rvc.lib.tools.http_download import download_huggingface_file
 
     if embedder_model == "custom":
         if custom_embedder and Path(custom_embedder).is_dir():
@@ -346,10 +346,7 @@ def load_embedding(
         if (bundled_ready or not cache_root)
         else Path(cache_root) / "embedders" / folders[embedder_model]
     )
-    remote = (
-        "https://huggingface.co/IAHispano/Applio/resolve/main/"
-        f"Resources/embedders/{embedder_model}"
-    )
+    remote_repo = f"IAHispano/Applio/resolve/main/Resources/embedders/{embedder_model}"
     for name in ("config.json", "pytorch_model.bin"):
         path = folder / name
         if not path.is_file() or path.stat().st_size == 0:
@@ -363,8 +360,8 @@ def load_embedding(
                     mb = received / (1024 * 1024)
                     progress_cb(f"正在下载 {embedder_model}/{_name} ({mb:.1f} MB)...")
 
-            download_http(
-                f"{remote}/{name}",
+            download_huggingface_file(
+                f"{remote_repo}/{name}",
                 path,
                 progress=_on_progress,
                 cancel_event=cancel_event,

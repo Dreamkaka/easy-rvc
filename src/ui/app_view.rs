@@ -167,6 +167,7 @@ impl EasyRvcApp {
             let _ = set_vbcable_render_visible(false);
         }
         let engine = Arc::new(EngineBridge::new());
+        engine.set_hf_endpoint(config.download_mirror.hf_endpoint());
         let local_sfx = LocalSfxPlayer::new(config.sfx_volume);
         let mic_tester = LocalMicTester::new();
         let gpu_monitor = GpuMonitor::start();
@@ -189,6 +190,7 @@ impl EasyRvcApp {
             runtime_root.clone(),
             EngineBridge::resolve_server_script(),
             extra_probe_roots,
+            config.download_mirror.use_china_mirrors(),
         );
         let initial_strings = Strings::new(config.language.resolve());
         let tray = TrayController::new(initial_strings);

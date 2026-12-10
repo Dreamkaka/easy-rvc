@@ -351,6 +351,15 @@ pub(crate) fn ja_lookup(en: &'static str) -> &'static str {
 
         // Runtime settings & wizard
         "Runtime storage" => "ランタイム保存先",
+        "Download mirror" => "ダウンロードミラー",
+        "China Mirrors" => "中国ミラー",
+        "Official" => "公式ソース",
+        "China mirrors active (NJU PyTorch / Aliyun PyPI / HF-Mirror) with automatic official fallback" => {
+            "中国高速ミラー有効（NJU PyTorch / Aliyun PyPI / HF-Mirror・障害時は公式へ自動切替）"
+        }
+        "Using official sources with automatic mirror fallback" => {
+            "公式ソースを使用（通信エラー時は予備ミラーへ自動切替）"
+        }
         "Change" => "変更",
         "Not Installed" => "未導入",
         "Setup Failed" => "セットアップ失敗",
